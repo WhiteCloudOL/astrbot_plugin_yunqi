@@ -7,10 +7,10 @@
 <p align="center"><strong>让 AstrBot 里的角色有自己的日常，也记得什么时候该来找你。</strong></p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><code>v1.1.15</code></a>
-  <code>AstrBot ≥ 4.30.5</code>
-  <code>Python ≥ 3.12</code>
-  <a href="LICENSE"><code>AGPL-3.0-only</code></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/github/v/release/WhiteCloudOL/astrbot_plugin_yunqi?style=flat-square&amp;logo=github&amp;label=Release&amp;color=625BF6" alt="Release"></a>
+  <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%E2%89%A5%204.30.5-2B8CCA?style=flat-square&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJ3aGl0ZSIgc3Ryb2tlLXdpZHRoPSIyIiBzdHJva2UtbGluZWNhcD0icm91bmQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiPjxwYXRoIGQ9Ik0xMiAydjRNOCAyaDRNNCAxM0gybTIwIDBoLTIiLz48cmVjdCB4PSI0IiB5PSI2IiB3aWR0aD0iMTYiIGhlaWdodD0iMTUiIHJ4PSIzIi8%2BPHBhdGggZD0iTTkgMTFoLjAxTTE1IDExaC4wMU05IDE2aDYiLz48L3N2Zz4%3D" alt="AstrBot ≥ 4.30.5"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-%E2%89%A5%203.12-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python ≥ 3.12"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-2E9B78?style=flat-square&amp;logo=gnu&amp;logoColor=white" alt="AGPL-3.0"></a>
 </p>
 
 <p align="center">
