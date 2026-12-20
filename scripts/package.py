@@ -30,6 +30,7 @@ FILES = (
     "logo.png",
 )
 SOURCE = (
+    "AGENTS.md",
     "ruff.toml",
     ".gitattributes",
     ".gitignore",
