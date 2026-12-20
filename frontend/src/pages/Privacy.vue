@@ -14,7 +14,6 @@ import {
   useDraft,
   useLoad,
   focus,
-  clone,
   type Row,
 } from "../state";
 import { features, permissions } from "../labels";
@@ -25,7 +24,6 @@ import DraftActions from "../components/DraftActions.vue";
 import Toggle from "../components/Toggle.vue";
 import Sheet from "../components/Sheet.vue";
 import Tags from "../components/Tags.vue";
-import { contactDefault } from "../contactPolicy";
 const props = defineProps<{ presetOnly?: boolean }>();
 const global =
   props.presetOnly ||
@@ -80,28 +78,10 @@ const featuresChanged = computed(() =>
 function restoreFeatures() {
   c.value.features = [...defaultFeatures.value];
   const recommendation = selectedPreset.value || defaults.value;
-  c.value.proactive_delivery = recommendation.proactive_delivery;
   c.value.creative.auto_draw = recommendation.creative.auto_draw;
   c.value.creative.auto_space = recommendation.creative.auto_space;
   if (global && selectedPreset.value) draft.form.auto_plan = true;
-  if (selectedPreset.value) {
-    const p = selectedPreset.value;
-    c.value.account_cap = p.account_cap;
-    Object.assign(c.value.rules, clone(p.rules));
-    Object.assign(c.value.rules.contacts, p.contacts || {});
-    c.value.preset = p.key;
-  } else {
-    c.value.account_cap = defaults.value.account_cap;
-    for (const k of data.value?.preset_fields || [])
-      c.value.rules[k] = clone(defaults.value.rules[k]);
-    for (const key of Object.keys(proactive)) {
-      if (Object.hasOwn(defaults.value.rules.contacts, key))
-        c.value.rules.contacts[key] = defaults.value.rules.contacts[key];
-      else delete c.value.rules.contacts[key];
-    }
-    c.value.preset = defaults.value.preset;
-    c.value.base_preset = defaults.value.base_preset || "";
-  }
+  c.value.preset = "custom";
 }
 const presetChanged = computed(() => {
   const p = selectedPreset.value || defaults.value;
@@ -109,72 +89,11 @@ const presetChanged = computed(() => {
     !!p &&
     !!c.value &&
     (featuresChanged.value ||
-      c.value.account_cap !== p.account_cap ||
-      c.value.proactive_delivery !== p.proactive_delivery ||
       c.value.creative.auto_draw !== p.creative.auto_draw ||
       c.value.creative.auto_space !== p.creative.auto_space ||
-      (global && !!selectedPreset.value && !draft.form.auto_plan) ||
-      (data.value?.preset_fields || []).some(
-        (key: string) => c.value.rules[key] !== p.rules[key],
-      ) ||
-      Object.keys(proactive).some(
-        (key) => activeContact(key) !== presetContact(key),
-      ))
+      (global && !!selectedPreset.value && !draft.form.auto_plan))
   );
 });
-const proactive: Record<string, { title: string; help: string }> = {
-  private: {
-    title: "主动私聊",
-    help: "角色可对已允许相关用途的私聊用户主动联系。",
-  },
-  group_open: {
-    title: "主动群聊",
-    help: "根据群聊兴趣，主动分享适合公开的角色活动。",
-  },
-  observe: {
-    title: "群消息观察",
-    help: "短时观察群消息。未单独设置时随主动接话或读空气开启，可按群限制。",
-  },
-  group_reply: {
-    title: "群聊主动接话",
-    help: "允许角色独立主动回应。读空气模式默认跟随开启，规则模式可单独开启。",
-  },
-  air_model: {
-    title: "群聊语境交给模型",
-    help: "读空气模式中默认跟随开启，明确关闭和上级限制始终生效。",
-  },
-};
-const activeContact = (key: string) =>
-  c.value.rules.contacts[key] ?? contactDefault(c.value.rules, key);
-const presetContact = (key: string) => {
-  const preset = selectedPreset.value;
-  const rules = defaults.value?.rules;
-  return (
-    preset?.contacts?.[key] ??
-    rules?.contacts[key] ??
-    contactDefault(
-      {
-        ...rules,
-        air: preset?.rules.air ?? rules?.air ?? "off",
-        contacts: preset?.contacts ?? rules?.contacts,
-      },
-      key,
-    )
-  );
-};
-const presetContactValue = (key: string) =>
-  selectedPreset.value?.contacts?.[key] ?? defaults.value?.rules.contacts[key];
-function resetContact(key: string) {
-  const value = presetContactValue(key);
-  if (value === undefined) delete c.value.rules.contacts[key];
-  else c.value.rules.contacts[key] = value;
-  c.value.preset = "custom";
-}
-function setContact(key: string, enabled: boolean) {
-  if (selectedPreset.value) c.value.base_preset = selectedPreset.value.key;
-  c.value.rules.contacts[key] = enabled;
-  c.value.preset = "custom";
-}
 const revision = computed(() =>
   global ? data.value?.global_revision : data.value?.revision,
 );
@@ -344,10 +263,10 @@ async function submit() {
       </div>
       <button
         v-if="ready"
-        class="link"
+        class="secondary"
         @click="go('policy', { level: global ? 'global' : 'world' })"
       >
-        联系策略<ChevronRight />
+        <b>主动联系与群聊参与设置</b><ChevronRight />
       </button>
     </div>
     <RolePresets
@@ -413,38 +332,7 @@ async function submit() {
           </div>
         </section>
         <section>
-          <h3>主动互动</h3>
-          <div class="perm">
-            <div class="grow">
-              <b>{{ global ? "全局主动消息默认" : "角色主动消息" }}</b>
-              <HelpTip
-                text="对继承全局设置的角色生效，仍须符合会话授权及运行限制。"
-              />
-            </div>
-            <Toggle
-              v-model="c.proactive_delivery"
-              label="主动消息"
-              @update:model-value="
-                c.preset = 'custom';
-                if (!global) draft.form.delivery_inherit = false;
-              "
-            />
-            <ResetButton
-              label="主动消息"
-              :disabled="
-                c.proactive_delivery === recommended.proactive_delivery &&
-                (global ||
-                  !!selectedPreset ||
-                  source.delivery_override == null ||
-                  draft.form.delivery_inherit)
-              "
-              @reset="
-                c.proactive_delivery = recommended.proactive_delivery;
-                if (!global) draft.form.delivery_inherit = !selectedPreset;
-                c.preset = 'custom';
-              "
-            />
-          </div>
+          <h3>生活与创作</h3>
           <div v-if="global" class="perm">
             <div class="grow"><b>自动生成日程</b></div>
             <Toggle
@@ -456,24 +344,6 @@ async function submit() {
               label="自动生成日程"
               :disabled="draft.form.auto_plan"
               @reset="draft.form.auto_plan = true"
-            />
-          </div>
-          <div class="perm" v-for="(row, key) in proactive" :key="key">
-            <div class="grow">
-              <b>{{ row.title }}</b><HelpTip
-                :label="row.title"
-                :text="row.help"
-              />
-            </div>
-            <Toggle
-              :label="row.title"
-              :model-value="activeContact(key)"
-              @update:model-value="setContact(key, $event)"
-            />
-            <ResetButton
-              :label="row.title"
-              :disabled="c.rules.contacts[key] === presetContactValue(key)"
-              @reset="resetContact(key)"
             />
           </div>
           <div
@@ -511,26 +381,6 @@ async function submit() {
                   !c.features.includes('public_wall') &&
                   c.features.push('public_wall');
               "
-            />
-          </div>
-          <div v-if="!global" class="perm">
-            <div class="grow">
-              <b>新活动可用于群聊分享</b>
-              <HelpTip
-                text="允许新规划的日常活动供群聊主动分享与接话使用。已经发生的私人活动保持原有可见范围。"
-              />
-            </div>
-            <Toggle
-              label="新活动可用于群聊分享"
-              :model-value="c.plan_visibility === 'public'"
-              @update:model-value="
-                c.plan_visibility = $event ? 'public' : 'character'
-              "
-            />
-            <ResetButton
-              label="活动可见范围"
-              :disabled="c.plan_visibility !== 'public'"
-              @reset="c.plan_visibility = 'character'"
             />
           </div>
         </section>
@@ -608,13 +458,6 @@ async function submit() {
           "
         >
           管理全局限制
-        </button>
-        <button
-          v-if="ready"
-          class="link"
-          @click="go('policy', { focus: 'delivery' })"
-        >
-          主动消息开关<ChevronRight />
         </button>
         <button
           v-if="ready"

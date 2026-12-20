@@ -72,7 +72,10 @@ def profile_context(
     catalog = GROUP_FIELDS if group else USER_FIELDS
     result: Row = {}
     remaining = limit
-    for key, label in catalog.items():
+    fields = list(catalog.items())
+    if group and purpose == "air":
+        fields.sort(key=lambda item: item[0] not in STYLE_FIELDS)
+    for key, label in fields:
         value = profile.get(key)
         if not value or (
             member
@@ -92,7 +95,7 @@ def profile_context(
             "contact_preference",
             "support_preference",
         ):
-            if purpose in ("air", "outreach"):
+            if purpose == "outreach":
                 pass
             else:
                 cue = CONTEXT_CUES.get(key, "")

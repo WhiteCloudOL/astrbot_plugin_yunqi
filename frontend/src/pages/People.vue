@@ -7,7 +7,14 @@ import HelpTip from "../components/HelpTip.vue";
 import OutputLinks from "../components/OutputLinks.vue";
 import ResetButton from "../components/ResetButton.vue";
 import { capabilities, contactRules, same } from "../contactPolicy";
-import { ref, computed, watch, nextTick, defineAsyncComponent } from "vue";
+import {
+  ref,
+  computed,
+  watch,
+  nextTick,
+  defineAsyncComponent,
+  onBeforeUnmount,
+} from "vue";
 import {
   ChevronLeft,
   ChevronRight,
@@ -241,14 +248,44 @@ const templates = useLoad(
   async () => (tab.value === "relation" ? api("world", {}, true) : {}),
   () => tab.value,
 );
-function load(p: Row, fresh = false) {
+function load(p: Row, fresh = false, target = true) {
   draft.open("person/" + p.id, values(p), fresh);
   if (!choices.value.includes(tab.value)) tab.value = "profile";
-  if (state.args.focus) focus(state.args.focus);
+  if (target && state.args.focus) focus(state.args.focus);
 }
-watch(person, (p) => {
-  if (p) load(p);
+watch(person, (p, prev) => {
+  if (p) load(p, false, p.id !== prev?.id);
 });
+let refreshingRelation = false;
+const relationRefresh = window.setInterval(async () => {
+  if (
+    tab.value !== "relation" ||
+    !person.value ||
+    draft.dirty ||
+    state.busy ||
+    current.loading.value ||
+    document.hidden ||
+    refreshingRelation
+  )
+    return;
+  const selected = id.value;
+  refreshingRelation = true;
+  try {
+    const latest = await api("person", { id: selected }, true);
+    if (
+      id.value === selected &&
+      !draft.dirty &&
+      !state.busy &&
+      latest.revision !== person.value?.revision
+    )
+      current.data.value = latest;
+  } catch {
+    // A transient background refresh can be retried on the next interval.
+  } finally {
+    refreshingRelation = false;
+  }
+}, 30000);
+onBeforeUnmount(() => window.clearInterval(relationRefresh));
 watch(
   () => [list.search, kind.value, modified.value, adapter.value],
   () => {
@@ -577,7 +614,7 @@ const title: Record<string, string> = {
             class="pending"
             @click="go('outreach', { contact: id })"
           >
-            <span><MessageCircleMore /></span>待处理
+            <span><MessageCircleMore /></span>主动消息
           </button>
           <button
             class="pause"

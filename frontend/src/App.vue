@@ -457,7 +457,7 @@ function refresh() {
               >
                 {{
                   name === "outreach"
-                    ? "待处理"
+                    ? "会话"
                     : name === "settings"
                       ? "全部设置"
                       : titles[name]

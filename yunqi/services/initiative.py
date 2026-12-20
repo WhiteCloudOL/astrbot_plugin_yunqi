@@ -445,7 +445,7 @@ def consider(c: DB, now: int) -> list[tuple[str, str, str]]:
 
 
 def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
-    """Consider private and group opportunities independently in each cycle."""
+    """Consider each eligible conversation independently in the same cycle."""
     stored, cfg = settings(c, w)
     if not stored["delivery"]:
         return []
@@ -476,17 +476,20 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
     }
     results = []
     for group in (False, True):
-        eligible = [ident for ident in recipients if (ident in groups) == group]
-        if not eligible or any((ident in groups) == group for ident in pending):
-            continue
-        results.extend(_nominate(c, w, now, epoch, cfg.timezone, eligible, group))
+        eligible = [
+            ident
+            for ident in recipients
+            if ident not in pending and (ident in groups) == group
+        ]
+        if eligible:
+            results.extend(_nominate(c, w, now, epoch, cfg.timezone, eligible, group))
     return results
 
 
 def _nominate(
     c: DB, w: str, now: int, epoch: int, timezone: str, recipients: list[str], group: bool
 ) -> list[tuple[str, str, str]]:
-    """Choose one meaningful share or a natural start within one conversation type."""
+    """Rank meaningful shares across eligible recipients and fill remaining conversations."""
     # Prefer near-term, concrete events. A previously prepared, cancelled or
     # delivered event cannot be nominated again by this periodic scan.
     events = rows(
@@ -499,7 +502,7 @@ def _nominate(
            AND NOT EXISTS(SELECT 1 FROM candidate k
                WHERE k.world_id=e.world_id AND k.event_id=e.id)
            AND NOT EXISTS(SELECT 1 FROM share_intent i WHERE i.world_id=e.world_id
-               AND i.event_id=e.id AND i.reason IN ('delivery_off','binding_changed','already_mentioned'))
+               AND i.event_id=e.id AND i.reason IN ('delivery_off','binding_changed'))
            ORDER BY json_extract(e.detail,'$.importance') DESC,
                abs(e.ends_at-?),e.id LIMIT 6""",
         (w, group, now - 12 * 3600, now + 12 * 3600, now),
@@ -541,7 +544,14 @@ def _nominate(
         )
         results.append((decision, reason, evidence[0] if evidence else "none"))
         if jid:
-            return results
+            chosen = value(
+                c,
+                "SELECT contact_id FROM candidate WHERE world_id=? AND job_id=?",
+                (w, jid),
+            )
+            recipients = [ident for ident in recipients if ident != chosen]
+            if not recipients:
+                return results
 
     # A continuing relationship can start a fresh conversation even between
     # life milestones. Use explicitly known topics, never invented shared history.
@@ -688,5 +698,4 @@ def _nominate(
                 "idle_contact",
             )
         )
-        break
     return results

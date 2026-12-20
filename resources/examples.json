@@ -9,7 +9,9 @@
           {"user_id": "10001", "nickname": "甲"},
           "这次大家都做了什么杯子呀",
           "",
-          0
+          0,
+          "user",
+          "current"
         ]
       ],
       "contribution": "自己的猫耳杯刚出窑"

@@ -22,19 +22,22 @@ const scopes = computed(() => {
   if (props.detail?.kind !== "group")
     sections.push({ title: "私聊", keys: direct });
   if (props.detail?.kind !== "private")
-    sections.push({ title: "群聊", keys: groups });
+    sections.push({
+      title: "群聊主动消息",
+      keys: groups.filter((k) => k === "group_open"),
+    });
   return sections;
 });
 const titles: Record<string, string> = {
   private: "主动私聊",
-  group_open: "主动群聊",
+  group_open: "主动开启群聊话题",
   observe: "群消息观察",
   group_reply: "主动接话",
   air_model: "群聊语境交给模型",
 };
 const notes: Record<string, string> = {
   private: "控制此范围的主动私聊。角色主动消息开关、暂停与本人授权仍然生效。",
-  group_open: "分享与群聊兴趣或限定话题匹配的公开活动。主动接话另行控制。",
+  group_open: "在合适时机主动开启或延续群聊话题，可以分享公开活动。",
   observe:
     "开启群聊主动接话或读空气时，未单独设置的观察权限自动跟随参与方式。可按群单独关闭。",
   group_reply:

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { ShieldCheck } from "@lucide/vue";
 import {
   api,
   state,
@@ -18,6 +17,8 @@ import DraftActions from "./DraftActions.vue";
 import OutputLinks from "./OutputLinks.vue";
 import HelpTip from "./HelpTip.vue";
 import PolicyEditor from "./PolicyEditor.vue";
+import SearchSelect from "./SearchSelect.vue";
+import ResetButton from "./ResetButton.vue";
 
 const level = ref<"global" | "world">(
   state.args.level === "global" ? "global" : "world",
@@ -44,6 +45,7 @@ const base = computed(() => {
     ? {
         ...inherited,
         account_cap: preset.account_cap,
+        proactive_delivery: preset.proactive_delivery,
         rules: {
           ...inherited.rules,
           ...preset.rules,
@@ -55,6 +57,17 @@ const base = computed(() => {
 const revision = computed(() =>
   global.value ? world.value?.global_revision : world.value?.revision,
 );
+const savedDelivery = computed(() =>
+  global.value
+    ? source.value?.proactive_delivery
+      ? "on"
+      : "off"
+    : source.value?.delivery_override == null
+      ? "inherit"
+      : source.value.delivery_override
+        ? "on"
+        : "off",
+);
 const enable = ref(false);
 function fresh(discard = false) {
   if (!source.value) return;
@@ -64,49 +77,67 @@ function fresh(discard = false) {
       revision: revision.value,
       rules: source.value.rules,
       cap: source.value.account_cap,
+      delivery_mode: savedDelivery.value,
     },
     discard,
   );
   if (state.args.focus) focus(state.args.focus);
 }
 watch([world, level], () => fresh());
-async function save() {
+const defaultDelivery = computed(() =>
+  global.value ? (base.value?.proactive_delivery ? "on" : "off") : "inherit",
+);
+const deliveryChanged = computed(
+  () => draft.form.delivery_mode !== defaultDelivery.value,
+);
+function restorePolicy() {
+  editor.value?.restore();
+  draft.form.delivery_mode = defaultDelivery.value;
+}
+async function save(confirmed = false) {
+  const next =
+    draft.form.delivery_mode === "inherit"
+      ? !!world.value?.role_defaults?.proactive_delivery
+      : draft.form.delivery_mode === "on";
+  if (
+    !confirmed &&
+    next &&
+    !(global.value ? source.value.proactive_delivery : world.value?.delivery)
+  ) {
+    enable.value = true;
+    return;
+  }
   const updated = {
     ...source.value,
     rules: draft.form.rules,
     account_cap: draft.form.cap,
+    ...(global.value ? { proactive_delivery: next } : {}),
   };
   const revision = draft.form.revision;
   await action(async () => {
     if (global.value)
       await api("global_save", { revision, role_defaults: updated });
-    else await api("world_save", { revision, config: updated });
+    else
+      await api("world_save", {
+        revision,
+        config: updated,
+        ...(draft.form.delivery_mode === savedDelivery.value
+          ? {}
+          : draft.form.delivery_mode === "inherit"
+            ? { delivery_inherit: true }
+            : { delivery: next, confirm: true }),
+      });
+    enable.value = false;
     draft.discard();
     state.version++;
     await sync();
-  }, "联系策略已保存");
-}
-async function toggleDelivery() {
-  const w = world.value!;
-  await action(
-    async () => {
-      await api("world_save", {
-        revision: w.revision,
-        delivery: !w.delivery,
-        confirm: true,
-      });
-      enable.value = false;
-      state.version++;
-      await sync();
-    },
-    w.delivery ? "主动消息已关闭" : "主动消息已开启",
-  );
+  }, "已保存主动联系与群聊参与设置");
 }
 </script>
 <template>
   <div class="policy-layout">
     <aside class="card stack small-panel">
-      <h2>联系策略</h2>
+      <h2>主动联系与群聊参与</h2>
       <div class="segmented" role="group" aria-label="策略范围">
         <button
           :class="{ active: global }"
@@ -136,40 +167,37 @@ async function toggleDelivery() {
         <template v-else>
           <h3>{{ worldTitle(current) }}</h3>
           <OutputLinks level="world" channel="direct" />
-          <hr />
-          <div id="delivery" class="stack tight" tabindex="-1">
-            <div class="row between">
-              <strong
-                >角色主动消息<HelpTip
-                  label="主动消息范围"
-                  text="开关对这个角色的全部平台和已授权会话生效。"
-              /></strong>
-              <span
-                :class="[
-                  'badge',
-                  world.delivery && !state.host.guard ? 'good' : 'brand',
-                ]"
-              >
-                {{ world.delivery && !state.host.guard ? "已开启" : "已关闭" }}
-              </span>
-            </div>
-            <p v-if="state.host.guard" class="warm-text">全局已禁止外发</p>
-            <button
-              class="secondary full"
-              :disabled="
-                !!state.busy ||
-                draft.dirty ||
-                (!world.delivery && state.host.guard)
-              "
-              @click="enable = true"
-            >
-              <ShieldCheck />{{
-                world.delivery ? "关闭主动消息" : "开启主动消息"
-              }}
-            </button>
-            <small v-if="draft.dirty">请先保存或还原联系策略。</small>
-          </div>
         </template>
+        <hr />
+        <div
+          id="delivery"
+          class="stack tight"
+          tabindex="-1"
+          v-if="draft.form.rules"
+        >
+          <div class="row between">
+            <b
+              >{{ global ? "主动消息默认状态" : "当前角色主动消息"
+              }}<HelpTip
+                text="控制角色是否可以主动发起私聊、群聊及参与接话。具体会话设置和联系频率继续生效。"
+            /></b>
+            <ResetButton
+              label="主动消息"
+              :disabled="!deliveryChanged"
+              @reset="draft.form.delivery_mode = defaultDelivery"
+            />
+          </div>
+          <SearchSelect
+            v-model="draft.form.delivery_mode"
+            label="主动消息状态"
+            :options="
+              global
+                ? { on: '开启', off: '关闭' }
+                : { inherit: '继承全局', on: '开启', off: '关闭' }
+            "
+          />
+          <p v-if="state.host.guard" class="warm-text">全局外发已暂停</p>
+        </div>
       </template>
     </aside>
     <section class="card stack">
@@ -192,9 +220,9 @@ async function toggleDelivery() {
           :draft="draft"
           :revision="revision"
           label="保存策略"
-          :defaults-changed="!!editor?.custom"
-          @defaults="editor?.restore()"
-          @save="save"
+          :defaults-changed="!!editor?.custom || deliveryChanged"
+          @defaults="restorePolicy"
+          @save="save()"
           @reset="fresh(true)"
         />
       </template>
@@ -203,18 +231,15 @@ async function toggleDelivery() {
   <Sheet
     v-if="enable && world"
     center
-    :title="world.delivery ? '关闭主动消息' : '开启主动消息'"
-    :sub="worldTitle(current)"
+    title="开启主动消息"
+    :sub="global ? '全局默认' : worldTitle(current)"
     @close="enable = false"
   >
-    <p v-if="world.delivery">
-      停止提交新主动消息，已发出的内容无法撤回。云笺单次跟进需由本人重新申请。
-    </p>
-    <p v-else>这个角色的已授权消息可能立即发出，模型调用可能产生费用。</p>
+    <p>开启后，符合联系策略的会话可能在保存后收到主动消息。</p>
     <template #footer>
       <button class="secondary" @click="enable = false">返回</button>
-      <button class="primary" :disabled="!!state.busy" @click="toggleDelivery">
-        {{ world.delivery ? "确认关闭" : "确认允许外发" }}
+      <button class="primary" :disabled="!!state.busy" @click="save(true)">
+        确认开启
       </button>
     </template>
   </Sheet>

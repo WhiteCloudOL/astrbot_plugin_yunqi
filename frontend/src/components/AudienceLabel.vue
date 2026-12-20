@@ -19,19 +19,21 @@ const { info } = entry;
     :image="info.avatar"
     :group="person.kind === 'group'"
   />
-  <span class="grow" :ref="entry.anchor"
-    ><strong class="truncate">{{ info.title }}</strong>
-    <small class="truncate">{{
-      [
-        places[person.kind],
-        person.kind === "member" ? info.groupName : "",
-        info.remark && info.platformName !== info.title
-          ? info.platformName
-          : "",
-        source ? "原范围" : grouped ? "" : person.adapter || current?.adapter,
-      ]
-        .filter(Boolean)
-        .join(" · ")
-    }}</small></span
+  <span class="grow" :ref="entry.anchor">
+    <slot :info="info"
+      ><strong class="truncate">{{ info.title }}</strong>
+      <small class="truncate">{{
+        [
+          places[person.kind],
+          person.kind === "member" ? info.groupName : "",
+          info.remark && info.platformName !== info.title
+            ? info.platformName
+            : "",
+          source ? "原范围" : grouped ? "" : person.adapter || current?.adapter,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      }}</small></slot
+    ></span
   >
 </template>

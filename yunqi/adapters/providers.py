@@ -496,12 +496,8 @@ class Providers:
             if trial and instruction is not None:
                 active[slot] = (instruction, 0)
             request = self.prompts.compile(slot, data, active, persona=persona)
-            if slot in ("group_line", "outreach"):
-                # A chat-style instruction must never displace the object envelope.
-                suffix = '\n只返回一个 JSON 对象 {"text":"聊天正文"}。段落换行用 JSON 转义，放弃发言时返回 {"text":""}。'
-                request = replace(
-                    request, dynamic=request.dynamic + "\n" + output_hint + suffix
-                )
+            if slot in ("group_line", "outreach") and output_hint:
+                request = replace(request, dynamic=request.dynamic + "\n" + output_hint)
             return (
                 b,
                 cfg,
@@ -557,6 +553,10 @@ class Providers:
                 "plan": 8192,
                 "persona_profile": 6144,
                 "persona_books": 4096,
+                "air": 1536,
+                "timing": 1536,
+                "group_line": 1024,
+                "outreach": 1536,
             }.get(slot, 2048)
             call = usage.Call(
                 w,

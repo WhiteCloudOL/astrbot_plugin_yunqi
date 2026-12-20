@@ -233,8 +233,8 @@ def main() -> None:
     outputs = [
         bundle(version, source=False),
         bundle(version, source=True),
-        market_preview(version),
     ]
+    market_preview(version)
     (DIST / "SHA256SUMS.txt").write_text(
         "".join(
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in outputs

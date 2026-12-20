@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass
 from itertools import zip_longest
 
 from .. import RESOURCES
 from ..domain.core import IDENTITY_GUIDANCE, Conflict, Problem, Row, pack
 from ..domain.outputs import SCHEMAS, parse
-from ..storage.database import DB, audit, need, rows
+from ..storage.database import DB, audit, need, rows, value
 
 GROUPS = ("relationship", "dialogue", "life_stage", "proactive_purpose", "address")
 _IDENTITY_TASKS = {"air", "group_line", "outreach", "timing", "contact_profile"}
+MESSAGE_ENVELOPE = '只返回一个 JSON 对象 {"text":"聊天正文"}。段落换行用 JSON 转义，放弃发言时返回 {"text":""}。'
 TITLES = {
     "relationship": "关系",
     "dialogue": "对话",
@@ -124,7 +126,7 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
 
 
 def estimate(text: str) -> int:
-    """A display-only heuristic, never used as a provider billing guarantee."""
+    """Approximate input size for local budgeting, never actual provider usage."""
     if not text:
         return 0
     wide = sum(ord(ch) > 127 for ch in text)
@@ -147,7 +149,7 @@ def prune_duplicates(payload: Row, existing: tuple[str, ...]) -> None:
             text == block or (len(text) >= 8 and text in block) for block in existing
         )
 
-    for key in ("style", "book", "expression", "shared_topics", "memory"):
+    for key in ("style", "tone", "book", "expression", "shared_topics", "memory"):
         items = payload.get(key)
         if not isinstance(items, list):
             continue
@@ -232,6 +234,9 @@ class Prompts:
         self.grammar = {}
         self.field_order: dict[str, tuple[str, ...]] = {}
         self._fixed: dict[str, str] = {}
+        self._active: OrderedDict[
+            tuple[str, str], tuple[int, dict[str, tuple[str, int]]]
+        ] = OrderedDict()
         for slot, t in self.templates.items():
             self.default[slot] = t["instruction"]
             self.titles[slot] = t["title"]
@@ -248,6 +253,7 @@ class Prompts:
                     t["instruction"],
                     *([IDENTITY_GUIDANCE] if slot in _IDENTITY_TASKS else []),
                     "输出 JSON Schema\n" + self.grammar[slot],
+                    *([MESSAGE_ENVELOPE] if slot in ("group_line", "outreach") else []),
                 )
             )
         if not all(isinstance(v, str) and v.strip() for v in self.default.values()):
@@ -264,6 +270,19 @@ class Prompts:
 
     def active(self, c: DB, w: str, scope: str = "") -> dict[str, tuple[str, int]]:
         """Apply the latest override at each scope in a deterministic hierarchy."""
+        # Only cache committed read snapshots. Writers may preview an override
+        # that later rolls back; a runtime restore creates a new Prompts instance.
+        version = (
+            value(c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,))
+            if value(c, "PRAGMA query_only")
+            else None
+        )
+        key = (w, scope)
+        if version is not None:
+            cached = self._active.get(key)
+            if cached and cached[0] == version:
+                self._active.move_to_end(key)
+                return cached[1].copy()
         result = {k: (v, 0) for k, v in self.default.items()}
         for r in rows(
             c,
@@ -275,6 +294,11 @@ class Prompts:
         ):
             if r["slot"] in result and r["instruction"]:
                 result[r["slot"]] = (r["instruction"], r["revision"])
+        if version is not None:
+            self._active[key] = (version, result.copy())
+            self._active.move_to_end(key)
+            if len(self._active) > 128:
+                self._active.popitem(last=False)
         return result
 
     def compile(
@@ -305,6 +329,30 @@ class Prompts:
                 body.pop("viewpoint")
         instruction, version = active[slot]
         common = active["background.fixed_instruction"][0]
+        if slot in ("outreach", "group_line"):
+            # The profile usually already contains several voice and boundary
+            # notes. Omit exact repeats while retaining the declared field.
+            key = "tone" if slot == "group_line" else "style"
+            if isinstance(body.get(key), list):
+                hints = {key: body[key]}
+                prune_duplicates(hints, (persona, common, instruction))
+                body[key] = hints.get(key, [])
+        if slot == "group_line" and isinstance(body.get("public_thread"), str):
+            # The transient evidence uses JSON lines internally. Send records
+            # directly rather than nesting escaped JSON inside a JSON string.
+            try:
+                messages = [
+                    json.loads(line)
+                    for line in body["public_thread"].splitlines()
+                    if line.strip()
+                ]
+            except (ValueError, TypeError):
+                messages = []
+            if messages and all(
+                isinstance(item, dict) and {"role", "sender", "text"} <= item.keys()
+                for item in messages
+            ):
+                body["public_thread"] = messages
         fixed = self._fixed[slot]
         if (
             common != self.default["background.fixed_instruction"]
@@ -316,6 +364,7 @@ class Prompts:
                     instruction,
                     *([IDENTITY_GUIDANCE] if slot in _IDENTITY_TASKS else []),
                     "输出 JSON Schema\n" + self.grammar[slot],
+                    *([MESSAGE_ENVELOPE] if slot in ("group_line", "outreach") else []),
                 )
             )
         # pack canonicalizes nested maps while preserving the order of evidence arrays.

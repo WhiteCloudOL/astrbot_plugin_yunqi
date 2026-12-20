@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import DialogRow from "./DialogRow.vue";
 import { computed } from "vue";
-import { capabilities, same } from "../contactPolicy";
+import { capabilities, contactDefault, same } from "../contactPolicy";
 import { kinds } from "../labels";
 import { clone, state, zone, type Row } from "../state";
 import DateField from "./DateField.vue";
@@ -90,12 +90,70 @@ const airFields = [
   { key: "air_daily", title: "每日接话上限", min: 0, max: 100 },
 ];
 const modes: Record<string, string> = {
-  off: "规则接话",
+  disabled: "关闭",
+  rules: "规则接话",
   watch: "仅观察",
   quiet: "读空气 · 克制",
   natural: "读空气 · 自然",
   active: "读空气 · 活跃",
 };
+const participationKeys = ["observe", "group_reply", "air_model"];
+function participationAllowed(key: string) {
+  const effect = props.detail?.effects?.[key];
+  if (effect?.hard && effect.source !== "本群") return false;
+  const local = props.detail ? props.form.permissions[key]?.effect : undefined;
+  if (local && local !== "inherit") return local === "allow";
+  return (
+    (props.detail ? props.base.contacts[key] : rules.value.contacts[key]) ??
+    contactDefault(rules.value, key)
+  );
+}
+const participation = computed({
+  get() {
+    if (!participationAllowed("observe")) return "disabled";
+    if (!participationAllowed("group_reply") || rules.value.air === "watch")
+      return "watch";
+    if (rules.value.air === "off") return "rules";
+    return participationAllowed("air_model") ? rules.value.air : "watch";
+  },
+  set(mode: string) {
+    rules.value.air = mode === "disabled" || mode === "rules" ? "off" : mode;
+    if (props.form.pinned && !props.form.pinned.includes("air"))
+      props.form.pinned.push("air");
+    for (const key of participationKeys) {
+      const allowed =
+        mode !== "disabled" && (key === "observe" || mode !== "watch");
+      if (props.detail) {
+        props.form.permissions[key] = {
+          effect: allowed ? "allow" : "deny",
+          expires_at: null,
+        };
+      } else rules.value.contacts[key] = allowed;
+    }
+  },
+});
+const participationChanged = computed(
+  () =>
+    changed("air") ||
+    participationKeys.some((key) =>
+      props.detail
+        ? !!props.form.permissions[key] &&
+          props.form.permissions[key].effect !== "inherit"
+        : rules.value.contacts[key] !== props.base.contacts[key],
+    ),
+);
+function resetParticipation() {
+  reset("air");
+  for (const key of participationKeys) {
+    if (props.detail) {
+      if (props.detail.permissions[key])
+        props.form.permissions[key] = { effect: "inherit", expires_at: null };
+      else delete props.form.permissions[key];
+    } else if (Object.hasOwn(props.base.contacts, key))
+      rules.value.contacts[key] = props.base.contacts[key];
+    else delete rules.value.contacts[key];
+  }
+}
 const initiativeLevels = {
   quiet: "克制 · 重要进展与明确延续",
   natural: "自然 · 日常分享和兴趣话题",
@@ -214,23 +272,23 @@ function setLimit(key: string, ev: Event) {
       >
         <div class="row between">
           <h3>
-            群聊接话方式<HelpTip
-              label="群聊接话方式"
-              text="规则接话依据呼唤、兴趣和公开邀请；读空气按合并后的群聊窗口交由模型判断一次。未单独设置的权限随参与方式启用，明确关闭与限制始终有效。"
+            群聊参与方式<HelpTip
+              label="群聊参与方式"
+              text="关闭时不主动接话；仅观察时收集群聊节奏；规则接话依据呼唤、兴趣、邀请及自然延续；读空气结合近期群聊历史、群友发言和角色自身消息判断是否参与。"
             />
           </h3>
           <ResetButton
-            label="群聊接话方式"
-            :disabled="!changed('air')"
-            @reset="reset('air')"
+            label="群聊参与方式"
+            :disabled="!participationChanged"
+            @reset="resetParticipation"
           />
         </div>
         <SearchSelect
-          v-model="rules.air"
-          label="群聊接话方式"
+          v-model="participation"
+          label="群聊参与方式"
           :options="modes"
         />
-        <div v-if="rules.air === 'off'" class="stack tight">
+        <div v-if="participation === 'rules'" class="stack tight">
           <small class="muted">规则触发</small>
           <div class="row between" v-for="item in ruleTriggers" :key="item.key">
             <span>{{ item.title }}</span>
@@ -244,10 +302,10 @@ function setLimit(key: string, ev: Event) {
             </div>
           </div>
         </div>
-        <div v-else-if="rules.air !== 'watch'" class="fineprint">
-          读空气对合并窗口判断一次。模型语境权限默认跟随开启，明确关闭或成员拒绝时暂停接话。
-        </div>
-        <div class="fields">
+        <div
+          v-if="!['disabled', 'watch'].includes(participation)"
+          class="fields"
+        >
           <InheritedField
             v-for="field in topicFields"
             :key="field.key"
@@ -260,7 +318,10 @@ function setLimit(key: string, ev: Event) {
             <Tags v-model="rules[field.key]" :placeholder="field.placeholder" />
           </InheritedField>
         </div>
-        <div class="fields">
+        <div
+          v-if="!['disabled', 'watch'].includes(participation)"
+          class="fields"
+        >
           <InheritedField
             v-for="field in airFields"
             :key="field.key"

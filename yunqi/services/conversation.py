@@ -399,7 +399,12 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
         if not s.group and ctx.allows("relation"):
             if POSITIVE.search(inc.text):
                 people.evidence(
-                    c, s.world, s.subject, "feedback:" + sent["job_id"], "feedback", now
+                    c,
+                    s.world,
+                    s.subject,
+                    digest("feedback", inc.fingerprint),
+                    "feedback",
+                    now,
                 )
             if sent["event_id"]:
                 c.execute(
@@ -1602,18 +1607,34 @@ def fulfill(c: DB, s: Scope, j: Row, now: int) -> None:
 
 
 def sent(
-    c: DB, turn: Turn, reply: str, now: int, *, image: bool = False, uncertain: bool = False
+    c: DB,
+    turn: Turn,
+    reply: str,
+    now: int,
+    *,
+    image: bool = False,
+    uncertain: bool = False,
+    interaction_confirmed: bool = False,
 ) -> list[tuple[str, Row]]:
     """Use verified host output as evidence. A question alone never closes a promise."""
     s = turn.scope
     binding(c, s.world, s.epoch)
     ctx = access(c, s.world, s.subject, now)
+    if ctx.version != s.policy or not ctx.allows("record") or not ctx.allows("reference"):
+        return []
     if (
-        ctx.version != s.policy
-        or turn.stage == "task"
-        or not ctx.allows("record")
-        or not ctx.allows("reference")
+        (interaction_confirmed or not uncertain and bool(reply.strip()))
+        and len(turn.text.strip()) >= 2
+        and turn.stage not in ("closing", "repair")
     ):
+        people.evidence(
+            c, s.world, s.subject, digest("conversation", now // 1800), "conversation", now
+        )
+        if not s.group and POSITIVE.search(turn.text):
+            people.evidence(
+                c, s.world, s.subject, digest("feedback", turn.fingerprint), "feedback", now
+            )
+    if turn.stage == "task":
         return []
     analysis = (
         not s.group
@@ -1693,10 +1714,6 @@ def sent(
                 """INSERT OR IGNORE INTO audience_progress VALUES(?,?,?,'mentioned',?)""",
                 (s.world, s.audience, turn.fact_id, now),
             )
-    if turn.stage not in ("closing", "repair") and len(turn.text) > 3:
-        people.evidence(
-            c, s.world, s.subject, digest("conversation", now // 1800), "conversation", now
-        )
     if analysis:
         turns = [["m1", "本人", turn.text[:300]]]
         if PROMISE.search(turn.text):

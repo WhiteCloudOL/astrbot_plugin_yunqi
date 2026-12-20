@@ -647,9 +647,13 @@ def evidence(c: DB, w: str, contact: str, key: str, kind: str, at: int) -> bool:
     """Increase bounded axes only on verified interactions, not on message counts."""
     ctx = access(c, w, contact, at)
     t = ctx.contact
-    if not t["person_id"] or not ctx.allows("relation") or not ctx.allows("record"):
+    if not t["person_id"] or not all(
+        ctx.allows(k) for k in ("relation", "record", "reference")
+    ):
         return False
     old = relation(c, t)
+    if old["locked"]:
+        return False
     profile = Profile.model_validate(unpack(t["profile"]))
     r = Relation.model_validate({k: old[k] for k in Relation.model_fields})
     if kind == "conversation":
@@ -660,17 +664,32 @@ def evidence(c: DB, w: str, contact: str, key: str, kind: str, at: int) -> bool:
                 "SELECT count(*) FROM relation_evidence WHERE world_id=? AND contact_id=? AND kind='conversation' AND created_at>=?",
                 (w, contact, start),
             )
-            >= 2
+            >= 4
         ):
             return False
-        r.familiarity = min(r.familiarity + 1, profile.relation_max)
+        r.familiarity = min(r.familiarity + 3, profile.relation_max)
     elif kind == "project":
         r.shared = min(r.shared + 3, profile.relation_max)
     elif kind == "feedback":
+        start, _ = day_bounds(at, ctx.tz)
+        if (
+            value(
+                c,
+                "SELECT count(*) FROM relation_evidence WHERE world_id=? AND contact_id=? AND kind='feedback' AND created_at>=?",
+                (w, contact, start),
+            )
+            >= 2
+        ):
+            return False
         r.trust = min(r.trust + 1, profile.relation_max)
     else:
         return False
     if any(getattr(r, k) < old[k] for k in ("familiarity", "shared", "trust")):
+        return False
+    if (
+        all(getattr(r, k) == old[k] for k in ("familiarity", "shared", "trust"))
+        and old["attitude"]["start"] <= old["score"] <= old["attitude"]["end"]
+    ):
         return False
     if not update_relation(c, t, r, at, kind=kind, key=key):
         return False

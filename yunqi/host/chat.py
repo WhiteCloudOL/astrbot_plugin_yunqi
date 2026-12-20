@@ -13,7 +13,7 @@ from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.core.agent.message import TextPart
 
 from ..diagnostics import aggregate
-from ..domain.core import Problem, clock, digest, unpack
+from ..domain.core import Incoming, Problem, clock, digest, unpack
 from ..domain.decisions import job_row
 from ..domain.policy import access
 from ..runtime import INTAKE, TURN, Runtime
@@ -490,11 +490,48 @@ async def after_sent(rt: Runtime, event: Any) -> None:
             c, s.world, s.audience, s.epoch
         ):
             raise Problem("本轮人设已经改变。")
-        return conversation.sent(
-            c, turn, plain[:1600], clock(), image=image, uncertain=uncertain
+        now = clock()
+        ctx = access(c, s.world, s.subject, now)
+        history_allowed = (
+            s.group
+            and ctx.version == s.policy
+            and all(ctx.allows(k) for k in ("record", "reference", "observe"))
         )
+        return conversation.sent(
+            c,
+            turn,
+            plain[:1600],
+            now,
+            image=image,
+            uncertain=uncertain,
+            interaction_confirmed=bool(
+                plain.strip() or (evidence is not None and evidence.text)
+            ),
+        ), history_allowed
 
-    for kind, payload in await rt.db.write(apply):
+    work, history_allowed = await rt.db.write(apply)
+    if (
+        history_allowed
+        and plain.strip()
+        and (not uncertain or evidence is not None and evidence.text)
+    ):
+        rt.air.remember(
+            s,
+            Incoming(
+                target,
+                s.umo,
+                target.bot_account,
+                target.persona_name,
+                s.group,
+                "",
+                digest("host-reply", turn.fingerprint),
+                clock(),
+                plain,
+                wake=False,
+                bot=True,
+            ),
+        )
+    for kind, payload in work:
         rt.effect(kind, s, payload)
     turn.text = ""
     turn.payload.clear()

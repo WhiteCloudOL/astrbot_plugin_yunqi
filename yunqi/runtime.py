@@ -674,8 +674,10 @@ class Runtime:
                             self.stats["joined"],
                         )
                 if delay:
-                    self.air.feed(s, inc, delay)
+                    self.air.feed(s, inc, delay, remember=ctx.allows("reference"))
                     self.wake.set()
+                elif inc.group and ctx.allows("observe") and ctx.allows("reference"):
+                    self.air.remember(s, inc)
                 if (
                     inc.wake
                     and not inc.command

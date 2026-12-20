@@ -131,13 +131,91 @@ def jobs(c: DB, w: str, p: ListQuery) -> Row:
         c,
         f"""SELECT j.id,j.revision,j.origin,j.state,j.next_at,j.expires_at,k.contact_id,k.topic,k.kind,k.starts_at,k.created_at,
         k.reason,t.name,t.profile,t.person_id,k.asset_id,k.event_id,
+        json_extract(k.details,'$.sent_text') AS sent_text,
+        (SELECT s.at FROM submission s WHERE s.world_id=j.world_id AND s.job_id=j.id) AS sent_at,
         {changed_at if p.status == "history" else "NULL"} AS changed_at FROM {source}
         WHERE {" AND ".join(terms)} ORDER BY {order} LIMIT ?""",
         [*args, p.limit + 1],
     )
+    can_read = False
+    if p.contact and p.status == "history":
+        try:
+            ctx = access(c, w, p.contact, clock())
+            can_read = ctx.allows("record") and ctx.allows("reference")
+        except Problem:
+            pass
+    if not can_read:
+        for item in items:
+            item.pop("sent_text", None)
     return {
         "items": [_label(r) for r in items[: p.limit]],
         "next": items[p.limit - 1]["id"] if len(items) > p.limit else "",
+    }
+
+
+def outreach_sessions(c: DB, w: str, p: ListQuery) -> Row:
+    """List proactive conversations with their pending counts and latest activity."""
+    terms = ["j.world_id=?", "t.hidden=0"]
+    args = [w]
+    if p.q:
+        terms.append(
+            "(instr(lower(t.name),lower(?)) OR instr(lower(json_extract(t.profile,'$.label')),lower(?)) OR instr(lower(k.topic),lower(?)))"
+        )
+        args.extend([p.q] * 3)
+    if p.kind:
+        terms.append("k.kind=?")
+        args.append(p.kind)
+    if p.contact:
+        terms.append("t.id=?")
+        args.append(p.contact)
+    common = f"""WITH activity AS (
+        SELECT j.id AS job_id,k.contact_id,k.topic,k.reason,j.state,
+          j.state IN ('ready','waiting','running','prepared') AS pending,
+          max(j.next_at,k.starts_at) AS due,
+          coalesce((SELECT max(d.at) FROM decision_log d WHERE d.world_id=j.world_id AND d.job_id=j.id),k.created_at) AS at
+        FROM job j JOIN candidate k ON j.world_id=k.world_id AND j.id=k.job_id
+        JOIN {SUPPORTED_CONTACTS} t ON t.world_id=k.world_id AND t.id=k.contact_id
+        WHERE {" AND ".join(terms)}
+    ), summary AS (
+        SELECT contact_id,sum(pending) AS pending,count(*)-sum(pending) AS history,
+          min(CASE WHEN pending THEN due END) AS next_at,max(at) AS last_at
+        FROM activity GROUP BY contact_id
+    ), ranked AS (
+        SELECT *,row_number() OVER(PARTITION BY contact_id ORDER BY pending DESC,
+          CASE WHEN pending THEN due ELSE -at END,job_id) AS rank FROM activity
+    ), sessions AS (
+        SELECT t.id,t.name,t.profile,t.person_id,CASE WHEN t.person_id IS NULL THEN 'group' ELSE 'private' END AS kind,t.revision,d.platform,d.adapter,s.pending,s.history,s.next_at,s.last_at,
+          r.topic,r.reason,r.state,r.job_id,-(s.pending>0) AS sorter,
+          coalesce(s.next_at,0) AS due_sort,-s.last_at AS last_sort
+        FROM summary s JOIN contact t ON t.world_id=? AND t.id=s.contact_id
+        JOIN ranked r ON r.contact_id=s.contact_id AND r.rank=1
+        LEFT JOIN audience_endpoint d ON d.world_id=t.world_id AND d.audience_id=t.audience_id
+    )"""
+    args.append(w)
+    totals = need(
+        c,
+        common
+        + " SELECT count(*) AS sessions,coalesce(sum(pending),0) AS pending FROM sessions",
+        args,
+    )
+    cursor = ""
+    if p.after:
+        cursor = "WHERE (sorter,due_sort,last_sort,id)>(SELECT sorter,due_sort,last_sort,id FROM sessions WHERE id=?)"
+        args.append(p.after)
+    items = rows(
+        c,
+        common
+        + f" SELECT * FROM sessions {cursor} ORDER BY sorter,due_sort,last_sort,id LIMIT ?",
+        [*args, p.limit + 1],
+    )
+    for item in items:
+        item["remark"] = unpack(item["profile"]).get("label", "")
+        for key in ("sorter", "due_sort", "last_sort"):
+            item.pop(key)
+    return {
+        "items": [_label(r) for r in items[: p.limit]],
+        "next": items[p.limit - 1]["id"] if len(items) > p.limit else "",
+        "summary": totals,
     }
 
 
@@ -319,6 +397,9 @@ def job(c: DB, w: str, jid: str, now: int, *, available: bool = True) -> Row:
         "output_plan": plan,
         "checks": checks,
         "approved_text": details.get("approved_text", "") if t.allows("reference") else "",
+        "sent_text": details.get("sent_text", "")
+        if t.allows("record") and t.allows("reference")
+        else "",
         "shared": details.get("shared", "")
         if t.allows("reference") and not t.contact["group_id"]
         else "",

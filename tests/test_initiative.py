@@ -452,6 +452,62 @@ def test_pending_private_contact_does_not_block_group_opening(tmp_path):
         assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 1
 
 
+def test_multiple_private_and_group_conversations_schedule_independently(tmp_path):
+    """A single scheduler cycle can nominate several independent conversations."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, _ = _world(c)
+        for user in ("owner", "friend"):
+            s = people.ingest(
+                c,
+                Incoming(
+                    TARGET,
+                    "bot:FriendMessage:" + user,
+                    user,
+                    "",
+                    "",
+                    "",
+                    uid(),
+                    NOW - 5 * 3600,
+                ),
+            )
+            c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (w, s.person))
+        for group in ("g1", "g2"):
+            s = people.ingest(
+                c,
+                Incoming(
+                    TARGET,
+                    "bot:GroupMessage:" + group,
+                    "member",
+                    "",
+                    group,
+                    "群",
+                    uid(),
+                    NOW - 3600,
+                ),
+            )
+            people.edit(
+                c,
+                w,
+                people.Edit(
+                    contact=s.contact,
+                    revision=people.detail(c, w, s.contact, NOW)["revision"],
+                    permissions={"group_open": {"effect": "allow"}},
+                ),
+                NOW,
+            )
+        initiative.nominate(c, w, NOW)
+        assert value(c, "SELECT count(*) FROM candidate WHERE kind='daily'") == 2
+        assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 2
+        assert value(c, "SELECT count(DISTINCT contact_id) FROM candidate") == 4
+        initiative.nominate(c, w, NOW + 900)
+        assert value(c, "SELECT count(*) FROM candidate") == 4
+        listing = operations.execute(
+            c, "outreach_sessions", w, 1, forms.ListQuery(), NOW, prompts=None
+        )
+        assert listing["summary"] == {"sessions": 4, "pending": 4}
+        assert all(item["pending"] == 1 for item in listing["items"])
+
+
 def test_presets_and_unanswered_contact_backoff(tmp_path):
     """Existing presets get independent initiative levels; unrelated group traffic cannot reset decay."""
     assert (
@@ -697,6 +753,185 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
             assert not await db.read(lambda c: service.valid(c, j, NOW))
             await db.write(lambda c: leases.recover(c, NOW + 1))
             assert await db.read(lambda c: job_row(c, w, jid)["state"]) == "cancelled"
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mode", ["natural", "off"])
+def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
+    """An adjacent short answer to the role's own question can start a follow-up."""
+    clock_at = [NOW]
+    monkeypatch.setattr(air, "clock", lambda: clock_at[0])
+    db = Database(tmp_path)
+    calls = []
+
+    class Model:
+        async def run(self, world, slot, data, **kwargs):
+            await db.read(kwargs["check"])
+            calls.append(data)
+            return {"action": "reply", "ref": "m0", "reason": "follow_up", "tone": "light"}
+
+    def setup(c):
+        w, _ = _world(c)
+        s = people.ingest(
+            c, Incoming(TARGET, "bot:GroupMessage:g", "one", "", "g", "", uid(), NOW - 3600)
+        )
+        people.edit(
+            c,
+            w,
+            people.Edit.model_validate(
+                {
+                    "contact": s.contact,
+                    "revision": 1,
+                    "rules": {"air": mode},
+                    "permissions": {
+                        k: {"effect": "allow"}
+                        for k in ("group_open", "observe", "group_reply", "air_model")
+                    },
+                }
+            ),
+            NOW - 60,
+        )
+        previous = Incoming(
+            TARGET,
+            "bot:GroupMessage:g",
+            "one",
+            "群友",
+            "g",
+            "",
+            uid(),
+            NOW - 850,
+            "最近在玩游戏",
+            wake=False,
+        )
+        old_scope = people.ingest(c, previous, observing=True)
+        jid = outreach.create_job(
+            c,
+            w,
+            outreach.Plan(
+                contact=s.contact,
+                kind="group_open",
+                topic="群内自然话题",
+                start=NOW - 30,
+                end=NOW + 3600,
+            ),
+            NOW - 30,
+            origin="life",
+            source=uid(),
+            reason="idle_contact",
+        )
+        leased = leases.claim(c, w, jid, NOW - 20)
+        assert leased and leases.reserve(c, leased, NOW - 20)
+        leases.finish(c, w, jid, "submitted", NOW - 10)
+        c.execute(
+            "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE job_id=?",
+            ("你们有没有那种玩了好久还舍不得通关的游戏", jid),
+        )
+        return w, jid, old_scope, previous
+
+    async def exercise():
+        await db.open()
+        try:
+            w, opening, old_scope, previous = await db.write(setup)
+            service = air.Air(db, Model())
+            service.remember(old_scope, previous)
+            inc = Incoming(
+                TARGET,
+                "bot:GroupMessage:g",
+                "one",
+                "",
+                "g",
+                "",
+                uid(),
+                NOW - 4,
+                "原神",
+                wake=False,
+            )
+            s = await db.write(lambda c: people.ingest(c, inc, observing=True))
+            service.feed(s, inc, 3)
+            await service.evaluate(service.take(NOW)[0], allow_model=True)
+            jid = await db.read(
+                lambda c: value(c, "SELECT job_id FROM candidate WHERE kind='group_reply'")
+            )
+            assert jid
+            assert "原神" in service.line(jid, s.generation)["public_thread"]
+            assert "舍不得通关" in service.line(jid, s.generation)["public_thread"]
+            assert bool(calls) == (mode == "natural")
+            if calls:
+                assert calls[0]["contribution"]["角色上一条发言编号"] == "h1"
+                assert pack(calls[0]).count("舍不得通关") == 1
+                assert [(item[2], item[5], item[6]) for item in calls[0]["thread"]] == [
+                    ("最近在玩游戏", "user", "history"),
+                    ("你们有没有那种玩了好久还舍不得通关的游戏", "assistant", "history"),
+                    ("原神", "user", "current"),
+                ]
+            assert (
+                await db.read(
+                    lambda c: people.detail(c, w, s.subject, NOW)["relation"]["score"]
+                )
+                > 0
+            )
+            assert (
+                await db.read(
+                    lambda c: value(
+                        c, "SELECT responded_at FROM submission WHERE job_id=?", (opening,)
+                    )
+                )
+                == inc.at
+            )
+
+            # The second turn is a reply to the actual first continuation, and
+            # should be eligible before the ordinary unsolicited-message gap.
+            def submit(c):
+                leased = leases.claim(c, w, jid, NOW)
+                assert leased and leases.reserve(c, leased, NOW)
+                leases.finish(c, w, jid, "submitted", NOW + 1)
+                c.execute(
+                    "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE job_id=?",
+                    ("游戏里的猫和狗你更喜欢哪个？", jid),
+                )
+
+            await db.write(submit)
+            clock_at[0] = NOW + 15
+            reply = Incoming(
+                TARGET,
+                "bot:GroupMessage:g",
+                "one",
+                "群友",
+                "g",
+                "",
+                uid(),
+                NOW + 11,
+                "猫",
+                wake=False,
+            )
+            next_scope = await db.write(lambda c: people.ingest(c, reply, observing=True))
+            service.feed(next_scope, reply, 3)
+            await service.evaluate(service.take(clock_at[0])[0], allow_model=True)
+            second = await db.read(
+                lambda c: value(
+                    c,
+                    "SELECT job_id FROM candidate WHERE kind='group_reply' AND job_id<>?",
+                    (jid,),
+                )
+            )
+            assert second
+            assert (
+                "游戏里的猫和狗你更喜欢哪个"
+                in service.line(second, next_scope.generation)["public_thread"]
+            )
+            assert (
+                await db.read(
+                    lambda c: value(
+                        c,
+                        "SELECT count(*) FROM relation_evidence WHERE contact_id=? AND kind='conversation'",
+                        (s.subject,),
+                    )
+                )
+                == 1
+            )
         finally:
             await db.close()
 

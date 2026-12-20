@@ -407,6 +407,9 @@ def frequency(
     )
     if kind == "group_reply":
         delay = 30 + margin // 2
+        opening = j.get("opening_job") or unpack(j.get("details")).get("opening_job")
+        if opening and previous and previous[0]["job_id"] == opening:
+            delay = 8 + margin // 10
     else:
         delay = ctx.rules.interval * 60
         delay += min(3600, delay * margin // 200)

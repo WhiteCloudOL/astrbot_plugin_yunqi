@@ -158,7 +158,7 @@ function adjust(event: Event) {
       <h3 class="row">
         <Heart />亲密度<HelpTip
           label="亲密度"
-          text="由熟悉度 45%、信任 35% 和共同经历 20% 合成。调整亲密度会同步修改这三项，仍可逐项微调。"
+          text="由熟悉度 45%、信任 35% 和共同经历 20% 合成。有效交流每天最多累计四次熟悉度变化，互动反馈与共同经历也会影响关系；锁定后停止自动调整。"
         />
       </h3>
       <span class="row status">

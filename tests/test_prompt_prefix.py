@@ -1,9 +1,13 @@
 """Keep volatile material out of stable instructions and count each input once."""
 
+import asyncio
 import json
 
-from yunqi.services.prompts import Prompts, prune_duplicates
+from yunqi.domain.core import Target, pack
+from yunqi.services import air, bindings
+from yunqi.services.prompts import Prompts, estimate, prune_duplicates
 from yunqi.services.usage import normalize_usage
+from yunqi.storage.database import Database
 
 
 def test_background_fixed_prefix_survives_changes_in_role_and_facts():
@@ -43,6 +47,105 @@ def test_temporary_material_suppresses_only_covered_facts():
         "book": ["A second cup"],
         "promise": {"condition": "The kiln is still running."},
     }
+
+
+def test_group_input_budget_preserves_latest_turn_and_own_question():
+    """Long older messages cannot displace the actual reply target."""
+    thread = [
+        [
+            f"h{i}",
+            {"user_id": "100", "nickname": "群友"},
+            "早先的长话题" * 40,
+            "",
+            -90 + i,
+            "user",
+            "history",
+        ]
+        for i in range(12)
+    ]
+    thread[2][1] = {"user_id": "bot", "nickname": "角色"}
+    thread[2][2] = "游戏里你最喜欢谁？"
+    thread[2][5] = "assistant"
+    thread.extend(
+        [f"m{i}", {"user_id": "101"}, "现在正在讨论" * 40, "h2", i, "user", "current"]
+        for i in range(11)
+    )
+    thread.append(["m11", {"user_id": "101"}, "猫", "h2", 11, "user", "current"])
+    chosen = air._bounded_thread(thread, "h2")
+    assert len(chosen) < len(thread)
+    assert sum(item[6] == "current" for item in chosen) == 12
+    assert chosen[-1][0] == "m11" and chosen[-1][2] == "猫"
+    assert any(item[0] == "h2" and item[5] == "assistant" for item in chosen)
+    assert estimate(pack(chosen)) <= air.THREAD_BUDGET + 2
+    assert air._clip("旧内容" * 150 + "你喜欢谁？", 240).endswith("你喜欢谁？")
+
+
+def test_group_reply_compiles_history_once_and_deduplicates_role_hints():
+    prompts = Prompts()
+    active = {key: (value, 0) for key, value in prompts.default.items()}
+    role_hint = "喜欢简短自然地表达感受"
+    messages = [
+        {"role": "assistant", "sender": {"user_id": "bot"}, "text": "你喜欢谁？"},
+        {"role": "user", "sender": {"user_id": "guest"}, "text": "猫"},
+    ]
+    data = {
+        "persona": role_hint,
+        "public_thread": "\n".join(pack(item) for item in messages),
+        "contribution": {},
+        "tone": [role_hint, "light", "light"],
+    }
+    request = prompts.compile("group_line", data, active)
+    compiled = json.loads(request.dynamic)
+    assert compiled["public_thread"] == messages
+    assert compiled["tone"] == ["light"]
+    assert estimate(request.dynamic) < estimate(pack(data))
+
+
+def test_cached_prompt_revisions_follow_saves_and_restore(tmp_path):
+    """Readers reuse committed templates without retaining mutable overrides."""
+
+    async def exercise():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            world = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "demo", "bot", "account", "persona", "角色"),
+                    "",
+                    "Asia/Shanghai",
+                    10000,
+                )
+            )
+            prompts = Prompts()
+
+            def active(c):
+                return prompts.active(c, world)
+
+            def read_repeated(c):
+                queries = []
+                c.set_trace_callback(queries.append)
+                try:
+                    first = active(c)
+                    assert active(c) == first
+                finally:
+                    c.set_trace_callback(None)
+                assert sum("FROM template_revision" in query for query in queries) == 1
+                return first
+
+            original = await db.read(read_repeated)
+            original["air"] = ("临时修改", 100)
+            assert (await db.read(active))["air"] == (prompts.default["air"], 0)
+            await db.write(
+                lambda c: prompts.save(c, world, "", "air", 0, "新的判断规则", 10001)
+            )
+            assert (await db.read(active))["air"] == ("新的判断规则", 1)
+            await db.write(lambda c: prompts.save(c, world, "", "air", 1, "", 10002))
+            assert (await db.read(active))["air"] == (prompts.default["air"], 0)
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())
 
 
 def test_cache_evidence_is_distinct_from_default_zero_and_stream_snapshots():

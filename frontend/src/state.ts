@@ -55,7 +55,7 @@ export const bridge = () => window.AstrBotPluginView;
 export const titles: Record<string, string> = {
   today: "今天",
   outreach: "主动消息",
-  policy: "联系策略",
+  policy: "主动互动设置",
   decisions: "决定记录",
   people: "用户与群聊",
   calendar: "日程与兴趣",

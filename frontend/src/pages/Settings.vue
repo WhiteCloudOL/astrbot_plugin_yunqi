@@ -41,7 +41,7 @@ const groups = computed(() => [
       { title: "语音合成与试听", icon: AudioLines, page: "speech" },
       { title: "主要用户", icon: UserRoundStar, page: "primary", role: true },
       {
-        title: "全局联系策略",
+        title: "主动联系与群聊参与",
         icon: Send,
         page: "policy",
         args: { level: "global" },

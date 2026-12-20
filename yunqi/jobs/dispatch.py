@@ -159,13 +159,14 @@ class Dispatch:
         kind = j["kind"]
         opts = unpack(j["details"])
 
-        async def generate(slot: str, data: Row, deadline: int = 48) -> Row:
+        async def generate(
+            slot: str, data: Row, deadline: int = 48, *, cue: str = ""
+        ) -> Row:
             selected = []
             if slot in ("group_line", "outreach") and ctx.allows("reference"):
-                cue = data.get("public_thread") or j["topic"]
                 selected = await self.db.read(
                     lambda c: lexicon.select(
-                        c, ctx, cue, self.now(), j["generation"], self.catalog
+                        c, ctx, cue or j["topic"], self.now(), j["generation"], self.catalog
                     )
                 )
                 if selected:
@@ -253,7 +254,7 @@ class Dispatch:
                 "当前活动": activity["milestone"][:120] if activity else "",
             }
 
-        state = await self.db.read(current_life)
+        state = await self.db.read(current_life) if kind != "group_reply" else {}
         fact = {"topic": j["topic"], "角色当地": local, "生活状态": state}
         if ctx.allows("reference"):
             recipient = {
@@ -337,9 +338,6 @@ class Dispatch:
             )
         if not event and j["origin"] == "life" and kind in ("daily", "group_open"):
             fact["mode"] = "topic_start"
-            fact["依据"] = (
-                "先看 recent_dialogue 是否有自然可延续的未完话题；否则自主从角色此刻的天气、时间、节日、生活状态或已知兴趣选择自然新话题。仅谈可确认的事实，不推断对方当地天气。"
-            )
         if event:
             fact.update(
                 activity=event["milestone"], status=event["status"], result=event["facts"]
@@ -355,45 +353,42 @@ class Dispatch:
             )
         )
         profile = unpack(ctx.contact["profile"]) if ctx.allows("reference") else {}
-        profile_hints = profile_context(
-            profile,
-            group=bool(j["group"]),
-            purpose="air" if kind == "group_reply" else "outreach",
-            focus=j["topic"],
-        )
         if kind == "group_reply":
             window = self.air.line(jid, j["generation"])
             if not window:
                 return Decision("source_missing", action="stop")
+            cue = window.get("cue", "")
+            profile_hints = profile_context(
+                profile, group=True, purpose="air", focus=cue, limit=600
+            )
             tone = [
-                window["tone"],
                 prompts["host.proactive_purpose.group_reply"][0],
                 prompts["host.dialogue.group"][0],
                 ctx.rules.persona_style,
                 ctx.config.boundaries,
                 profile.get("group_rules"),
                 pack(profile_hints) if profile_hints else "",
+                window["tone"],
             ]
+            contribution = {"身份范围": window.get("identity_scope", {})}
+            if window["contribution"]:
+                contribution["公开经历"] = window["contribution"]
+            if re.search(
+                r"天气|气温|温度|下雨|下雪|刮风|冷不冷|热不热|几点|周几|节日|放假|日期|当地时间",
+                cue,
+            ):
+                contribution["角色当地"] = local
             return (
                 await generate(
                     "group_line",
                     {
                         "persona": persona,
                         "public_thread": window["public_thread"],
-                        "contribution": {
-                            **(
-                                {"公开经历": window["contribution"]}
-                                if window["contribution"]
-                                else {
-                                    "依据": "只回应当下群聊。给一个具体建议或观察，不要虚构本人经历。"
-                                }
-                            ),
-                            "角色当地": local,
-                            "身份范围": window.get("identity_scope", {}),
-                        },
+                        "contribution": contribution,
                         "tone": [t for t in tone if t],
                     },
                     16,
+                    cue=cue,
                 )
             )["text"]
         if ctx.rules.use_timing and kind not in ("ritual", "promise"):
@@ -401,11 +396,21 @@ class Dispatch:
             penalty, _ = await self.db.read(
                 lambda c: engagement(c, ctx, kind, now, exclude=jid)
             )
+            timing_fact = {**fact, "角色当地": {"日期": local["日期"]}}
+            if recent := fact.get("recent_dialogue"):
+                tail = recent[-4:]
+                if not any(role == "对方" for role, _ in tail):
+                    last_user = next(
+                        (item for item in reversed(recent) if item[0] == "对方"), None
+                    )
+                    if last_user:
+                        tail = [last_user, *tail[-3:]]
+                timing_fact["recent_dialogue"] = tail
             result = await generate(
                 "timing",
                 {
                     "kind": kind,
-                    "progress": fact,
+                    "progress": timing_fact,
                     "last_turn": {
                         "角色": j["target"].persona_name,
                         "互动": "最近一小时内聊过"
@@ -440,6 +445,9 @@ class Dispatch:
                     "next_chat": Decision("next_chat", j["expires_at"], "next_chat"),
                     "drop": Decision("empty", action="stop"),
                 }[result["action"]]
+        profile_hints = profile_context(
+            profile, group=bool(j["group"]), purpose="outreach", focus=j["topic"], limit=750
+        )
         style = [
             ctx.rules.persona_style,
             ctx.config.boundaries,
@@ -768,9 +776,30 @@ class Dispatch:
                 )
             if sealed:
                 result = {"cancelled": "blocked", "partial": "unknown"}.get(phase, phase)
-                await self.db.write(
-                    lambda c: leases.finish(c, w, jid, result, self.now(), trace=trace)
+                submitted_text = (
+                    "\n".join(
+                        part.visible
+                        for part in plan.parts
+                        if part.status == "submitted" and part.visible
+                    )
+                    if plan
+                    else ""
                 )
+
+                def finish(c: DB):
+                    leases.finish(c, w, jid, result, self.now(), trace=trace)
+                    if submitted_text:
+                        try:
+                            ctx = access(c, w, j["contact_id"], self.now())
+                            if ctx.allows("record") and ctx.allows("reference"):
+                                c.execute(
+                                    "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE world_id=? AND job_id=?",
+                                    (submitted_text[:5000], w, jid),
+                                )
+                        except Problem:
+                            pass
+
+                await self.db.write(finish)
                 log = logger.warning if result in ("unknown", "failed") else logger.info
                 log(
                     "Yunqi %s delivery job=%s platform=%s kind=%s result=%s parts=%d elapsed_ms=%d",

@@ -49,6 +49,33 @@ def receive(c, text="", *, at=NOON, group="", user="one"):
     return scope, inc
 
 
+def test_confirmed_turns_update_relationship_without_duplicate_or_locked_changes(world):
+    """Count real interaction even for task or segmented replies and respect locks."""
+    c, w = world
+    for i in range(6):
+        at = NOON + i * 1800
+        s, inc = receive(c, "详细告诉我怎么做", at=at)
+        turn = conversation.prepare(c, s, inc, Prompts())
+        turn.stage = "task"
+        conversation.sent(
+            c, turn, "当然可以", at, uncertain=True, interaction_confirmed=True
+        )
+        conversation.sent(
+            c, turn, "当然可以", at, uncertain=True, interaction_confirmed=True
+        )
+    record = people.detail(c, w, s.subject, at)["relation"]
+    assert record["familiarity"] == 12
+    assert record["score"] > 5
+    people.update_relation(
+        c, access(c, w, s.subject, at).contact, Relation(familiarity=12, locked=True), at
+    )
+    later = at + 86400
+    s, inc = receive(c, "你好呀", at=later)
+    turn = conversation.prepare(c, s, inc, Prompts())
+    conversation.sent(c, turn, "你好", later)
+    assert people.detail(c, w, s.subject, later)["relation"]["familiarity"] == 12
+
+
 def test_scoped_preferences_and_member_refusal(world):
     """One account's private name and member permissions must never leak to another room."""
     c, w = world

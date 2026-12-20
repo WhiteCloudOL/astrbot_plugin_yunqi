@@ -19,7 +19,7 @@ import {
   PenLine,
   ChevronRight,
   ChevronLeft,
-  CalendarCheck,
+  Settings2,
   Image as ImageIcon,
   Plus,
   ArrowRight,
@@ -54,6 +54,8 @@ import Sheet from "../components/Sheet.vue";
 import More from "../components/More.vue";
 import Filter from "../components/Filter.vue";
 import Avatar from "../components/Avatar.vue";
+import AudienceLabel from "../components/AudienceLabel.vue";
+import { useDirectory } from "../directory";
 import DecisionTrace from "../components/DecisionTrace.vue";
 import Picker from "../components/Picker.vue";
 const cadence: Record<string, string> = {
@@ -86,20 +88,86 @@ const deliveryStates: Record<string, string> = {
 };
 const Policy = defineAsyncComponent(() => import("../components/Policy.vue"));
 const selected = ref<string>(state.args.id || "");
-const historical = ref(false),
-  kind = ref(""),
+const selectedContact = ref<string>(state.args.contact || "");
+const kind = ref(""),
   logKind = ref<string>(state.args.kind || "");
 const history = state.page === "decisions",
   policy = state.page === "policy";
 const list = useList(
-  history ? "decisions" : "jobs",
+  history ? "decisions" : "outreach_sessions",
   () => ({
     kind: history ? logKind.value : kind.value,
-    status: historical.value ? "history" : "",
-    contact: state.args.contact || "",
+    limit: history ? 24 : 60,
   }),
   120,
   () => !policy,
+);
+const pendingList = useList(
+  "jobs",
+  () => ({
+    contact: selectedContact.value,
+    q: list.search.trim(),
+    kind: kind.value,
+    limit: 60,
+  }),
+  120,
+  () => !policy && !history && !!selectedContact.value,
+);
+const historyList = useList(
+  "jobs",
+  () => ({
+    contact: selectedContact.value,
+    q: list.search.trim(),
+    kind: kind.value,
+    status: "history",
+    limit: 30,
+  }),
+  120,
+  () => !policy && !history && !!selectedContact.value,
+);
+const contact = computed(() =>
+  list.rows.find((r: Row) => r.id === selectedContact.value),
+);
+const { data: contactDetail } = useLoad(
+  () =>
+    selectedContact.value && !history && !policy
+      ? api("person", { id: selectedContact.value }, true)
+      : Promise.resolve({}),
+  () => selectedContact.value,
+);
+const { info: contactInfo } = useDirectory(
+  () =>
+    contactDetail.value?.id === selectedContact.value
+      ? contactDetail.value
+      : contact.value,
+  { detail: true },
+);
+const contactName = computed(() =>
+  selectedContact.value ? contactInfo.value.title : "当前会话",
+);
+const contactGroup = computed(
+  () => contact.value?.group ?? contactDetail.value?.kind === "group",
+);
+function selectContact(id: string) {
+  savedScroll.value = window.scrollY;
+  selected.value = "";
+  selectedContact.value = id;
+  if (state.narrow) nextTick(() => window.scrollTo({ top: 0 }));
+}
+function newForContact() {
+  state.planSeed = {
+    id: selectedContact.value,
+    label: contactName.value,
+    kind: contactGroup.value ? "group" : "private",
+  };
+  state.newPlan = true;
+}
+watch(
+  () => [pendingList.end, pendingList.loading, pendingList.error],
+  () => {
+    if (!pendingList.loading && !pendingList.error && pendingList.end)
+      pendingList.load(true, true);
+  },
 );
 async function feedback(item: Row, choice: string) {
   await action(async () => {
@@ -117,28 +185,40 @@ const edit = ref(""),
   asset = ref("");
 const savedScroll = ref(0);
 function select(id: string) {
-  savedScroll.value = window.scrollY;
   selected.value = id;
-  if (state.narrow) nextTick(() => window.scrollTo({ top: 0 }));
 }
 watch(
   () => [list.search, kind.value],
   () => {
     selected.value = "";
+    selectedContact.value = "";
   },
 );
 watch(
   () => list.rows,
   (rows) => {
-    if (!state.narrow && !selected.value && !history && !policy && rows[0])
-      selected.value = rows[0].id;
+    if (
+      !state.narrow &&
+      !selectedContact.value &&
+      !selected.value &&
+      !history &&
+      !policy &&
+      rows[0]
+    )
+      selectedContact.value = rows[0].id;
   },
 );
 watch(
   () => state.narrow,
   (n) => {
-    if (!n && !selected.value && !history && list.rows.length)
-      selected.value = list.rows[0].id;
+    if (
+      !n &&
+      !selectedContact.value &&
+      !selected.value &&
+      !history &&
+      list.rows.length
+    )
+      selectedContact.value = list.rows[0].id;
   },
 );
 const {
@@ -160,7 +240,7 @@ const showOverview = computed(
   () =>
     !history &&
     !policy &&
-    !historical.value &&
+    !selectedContact.value &&
     !selected.value &&
     !list.error &&
     !list.rows.length &&
@@ -298,13 +378,8 @@ const tag = computed(() => {
   if (guarded.value) return "paused";
   return r.decision.allowed ? reason(r) : r.decision.code;
 });
-function toggleHistory() {
-  selected.value = "";
-  historical.value = !historical.value;
-}
 watch(j, (r) => {
-  if (r && r.id === state.args.id && !active.value && r.state !== "prepared")
-    historical.value = true;
+  if (r && !selectedContact.value) selectedContact.value = r.contact_id;
 });
 function begin(mode: string) {
   const x = j.value!;
@@ -379,8 +454,9 @@ function resolve() {
   else if (name === "模型与用量")
     go(tag.value === "quota" ? "limits" : "models");
   else
-    go("policy", {
+    go(tag.value === "account_cap" ? "policy" : "people", {
       id: tag.value === "account_cap" ? "" : j.value?.contact_id,
+      tab: "policy",
       focus:
         name === "调整时段"
           ? "quiet"
@@ -396,6 +472,7 @@ function resolve() {
     });
 }
 function back() {
+  selectedContact.value = "";
   selected.value = "";
   nextTick(() => window.scrollTo({ top: savedScroll.value }));
 }
@@ -413,14 +490,17 @@ async function change() {
     edit.value = "";
     state.version++;
     if (op === "skip" || op === "cancel") {
-      if (state.narrow) back();
-      else selected.value = "";
+      selected.value = "";
     }
   }, "已更新安排");
 }
 function refresh() {
   if (document.hidden || state.busy || edit.value || history || policy) return;
-  if (list.rows.length <= 24) list.load(false, true);
+  list.load(false, true);
+  if (selectedContact.value) {
+    pendingList.load(false, true);
+    historyList.load(false, true);
+  }
   if (selected.value) reload(true);
   if (showOverview.value) reloadOverview(true);
 }
@@ -489,14 +569,14 @@ onBeforeUnmount(() => clearInterval(timer));
             : '暂无联系记录'
       "
       :description="
-        logKind === 'air' ? '请先在本群联系策略中启用读空气和观察权限。' : ''
+        logKind === 'air' ? '在群聊的联系策略中设置群聊参与方式。' : ''
       "
     />
   </section>
   <div
     v-else
     class="split outreach"
-    :class="{ drilled: !!selected, 'with-overview': showOverview }"
+    :class="{ drilled: !!selectedContact, 'with-overview': showOverview }"
   >
     <section class="card list-pane">
       <button
@@ -511,7 +591,7 @@ onBeforeUnmount(() => clearInterval(timer));
       </button>
       <Filter v-model="list.search" placeholder="搜索用户、群聊或主题" />
       <div class="row between list-caption">
-        <b>{{ historical ? "已结束" : "待处理" }}</b>
+        <b>会话 · {{ list.summary.sessions || 0 }}</b>
         <label class="select-quiet"
           ><SearchSelect
             v-model="kind"
@@ -519,80 +599,52 @@ onBeforeUnmount(() => clearInterval(timer));
             :options="{ '': '全部类型', ...kinds }"
         /></label>
       </div>
-      <div class="list-rows">
+      <div class="queue-summary" v-if="list.summary.pending">
+        {{ list.summary.pending }} 条待发送安排
+      </div>
+      <div class="list-rows conversation-list">
         <button
-          v-for="(r, index) in list.rows"
-          class="list-row"
-          :class="{ selected: selected === r.id }"
-          :aria-current="selected === r.id ? 'true' : undefined"
+          v-for="r in list.rows"
           :key="r.id"
-          @click="select(r.id)"
+          class="list-row conversation-row"
+          :class="{ selected: selectedContact === r.id }"
+          :aria-current="selectedContact === r.id ? 'true' : undefined"
+          @click="selectContact(r.id)"
         >
-          <Avatar :label="r.label" :group="r.group" />
-          <span class="grow"
-            ><span class="row between"
-              ><strong class="truncate">{{ r.label }}</strong
-              ><time>{{
-                historical ? when(r.changed_at || r.created_at) : nextTime(r)
-              }}</time></span
+          <AudienceLabel :person="r" v-slot="{ info }">
+            <span class="row between"
+              ><strong class="truncate">{{ info.title }}</strong
+              ><time>{{ when(r.pending ? r.next_at : r.last_at) }}</time></span
             >
             <span class="clamp">{{ r.topic }}</span>
-            <small :class="['state-line', tint(reason(r))]"
-              ><i /><span
-                v-if="
-                  !index &&
-                  !historical &&
-                  !list.search &&
-                  !kind &&
-                  !state.args.contact
-                "
-                class="next-mark"
-                >下一条</span
-              >{{
-                r.reason === "delivery_off" ? "主动已关闭" : shortReason(r)
-              }}</small
+            <small class="row between"
+              ><span
+                >{{ r.group ? "群聊" : "私聊" }} · {{ r.history }} 条历史</span
+              ><span v-if="r.pending" class="badge brand"
+                >{{ r.pending }} 待发送</span
+              ></small
             >
-          </span>
+          </AudienceLabel>
         </button>
         <More
           :list="list"
-          :empty="
-            list.search
-              ? '没有匹配的安排'
-              : historical
-                ? '还没有结束的安排'
-                : '暂无待处理的安排'
-          "
-          :description="
-            !enabled && !historical ? '开启主动消息后可新建联系安排。' : ''
-          "
+          :empty="list.search ? '没有匹配的会话' : '暂无主动消息会话'"
         >
           <button
-            v-if="enabled && !historical && !list.search"
+            v-if="enabled && !list.search"
             class="soft"
             @click="state.newPlan = true"
           >
             <Plus />新建安排
           </button>
-          <button
-            v-else-if="!enabled && !historical"
-            class="soft"
-            @click="openPolicy"
-          >
-            联系策略<ChevronRight />
-          </button>
         </More>
       </div>
-      <button class="history-button" @click="toggleHistory">
-        <CalendarCheck />{{ historical ? "返回待处理" : "查看已结束的安排"
-        }}<ChevronRight />
-      </button>
     </section>
     <section class="card detail-pane">
-      <button v-if="selected" class="link mobile back" @click="back">
+      <button v-if="selectedContact" class="link mobile back" @click="back">
         <ChevronLeft />返回列表
       </button>
-      <template v-if="!j && showOverview">
+      <template v-if="showOverview">
         <Feedback
           v-if="!overview?.status || overviewError"
           :loading="overviewLoading || !overview?.status"
@@ -664,7 +716,7 @@ onBeforeUnmount(() => clearInterval(timer));
                 overviewStatus === "guarded" ||
                 overviewStatus === "model_guarded"
                   ? "运行设置"
-                  : "当前角色联系策略"
+                  : "主动互动设置"
               }}<ChevronRight />
             </button>
             <button class="secondary" @click="go('primary')">
@@ -691,242 +743,315 @@ onBeforeUnmount(() => clearInterval(timer));
           <p v-else class="fine">近七天暂未产生分享决定。</p>
         </div>
       </template>
-      <Feedback
-        v-else-if="!j"
-        :loading="!!selected && loading"
-        :error="error"
-        :empty="list.rows.length ? '选择一项安排' : '暂无安排'"
-        @retry="reload()"
-      />
-      <template v-else>
-        <div class="row between align-start">
-          <h2>{{ j.topic }}</h2>
-          <span :class="['badge', tint(tag)]">{{
-            reasons[tag] || "待检查"
-          }}</span>
-        </div>
-        <p class="byline">
-          <button class="link" @click="go('people', { id: j.contact_id })">
-            {{ j.label }}
-          </button>
-          · {{ kinds[j.kind] }} ·
-          {{ origins[j.origin] }}
-          <HelpTip
-            v-if="j.origin === 'yunjian'"
-            label="云笺单次跟进"
-            text="每次授权只发送一条文字消息。"
-          />
-        </p>
-        <div class="stats-strip">
-          <div>
-            <small>联系时段 · {{ zoneName(j.timezone) }}</small
-            ><strong>{{ dates(j) }}</strong>
+      <template v-else-if="selectedContact">
+        <header class="conversation-header row between wrap">
+          <div class="row grow">
+            <Avatar
+              :label="contactName"
+              :group="contactGroup"
+              :image="contactInfo.avatar"
+            />
+            <div class="grow">
+              <h2>{{ contactName }}</h2>
+              <small>{{ contactGroup ? "群聊" : "私聊" }} · 主动消息</small>
+            </div>
           </div>
-          <div>
-            <small
-              >{{ active ? "下次处理" : "最后更新"
-              }}<HelpTip
-                v-if="active"
-                label="下次处理时间"
-                text="到时会根据对方的许可、勿扰时段和最近互动决定是否发送。"
-            /></small>
-            <strong>{{
-              active
-                ? nextTime(j)
-                : when(j.trace[0]?.at || j.created_at, j.timezone)
-            }}</strong>
-          </div>
-          <div>
-            <small>重复</small>
-            <strong>{{ cadence[j.repeat] || "仅一次" }}</strong>
-          </div>
-        </div>
-        <DialogRow
-          v-if="j.output_plan"
-          title="发送明细"
-          :summary="deliveryStates[j.output_plan.state] || '处理中'"
-        >
-          <div class="stack tight">
-            <p v-if="j.output_plan.message" class="fine">
-              {{ j.output_plan.message }}
-            </p>
-            <div
-              class="row between wrap"
-              v-for="part in j.output_plan.parts"
-              :key="part.idx"
+          <div class="row wrap">
+            <button
+              class="secondary"
+              @click="go('people', { id: selectedContact, tab: 'policy' })"
             >
-              <span
-                >{{ part.idx + 1 }} ·
-                {{ deliveryKinds[part.kind] || "消息" }}</span
-              >
-              <small v-if="part.fallback">已回退文字</small>
-              <small v-else-if="part.narration === 'failed'">合成未成功</small>
-              <time v-if="part.submitted_at">{{
-                when(part.submitted_at)
-              }}</time>
-              <span
-                :class="['badge', part.state === 'submitted' ? 'good' : 'warm']"
-                >{{ deliveryStates[part.state] || "处理中" }}</span
-              >
-            </div>
-            <p
-              v-if="['partial', 'unknown'].includes(j.output_plan.state)"
-              class="fine"
-            >
-              为避免重复打扰，本次不再重发。
-            </p>
-          </div>
-        </DialogRow>
-        <h3 class="story-title">
-          {{ active ? "当前决定" : "联系结果" }}
-        </h3>
-        <ol class="story">
-          <li v-if="j.intent">
-            <span class="mini-icon brand"><Sparkles /></span>
-            <div class="grow">
-              <strong>分享缘由</strong>
-              <p>
-                {{
-                  j.intent.evidence.join("，") || "这次生活有了值得分享的变化。"
-                }}
-              </p>
-              <button
-                v-if="j.event"
-                class="link"
-                @click="
-                  go('calendar', {
-                    id: j.event_id,
-                    date: day(j.event.starts_at),
-                  })
-                "
-              >
-                {{ j.event.title }}<ChevronRight />
-              </button>
-            </div>
-            <time>{{ when(j.created_at) }}</time>
-          </li>
-          <li v-if="j.approval">
-            <span
-              :class="[
-                'mini-icon',
-                ['active', 'done', 'submitted'].includes(j.approval)
-                  ? 'good'
-                  : 'warm',
-              ]"
-              ><Clock
-                v-if="
-                  !['active', 'done', 'submitted'].includes(j.approval)
-                " /><Check v-else
-            /></span>
-            <div class="grow">
-              <strong>{{ approvalText[j.approval] || "约定已记录" }}</strong>
-              <p v-if="j.approval === 'proposed'">
-                对方可在原私聊发送「/云栖 确认 {{ j.id.slice(0, 8) }}」。
-              </p>
-              <p v-else>
-                {{ kinds[j.kind] }} · {{ when(j.starts_at, j.timezone) }} 开始
-              </p>
-            </div>
-            <time>{{ when(j.created_at) }}</time>
-          </li>
-          <li>
-            <span :class="['mini-icon', tint(tag)]"
-              ><Check v-if="good.has(tag)" /><Clock v-else
-            /></span>
-            <div class="grow">
-              <strong>{{ why }}</strong>
-              <p v-if="active && material && tag !== 'asset'">
-                还缺少可用的图片素材。
-              </p>
-              <p v-if="j.event">
-                {{ j.event.title }} · {{ status[j.event.status] }}
-              </p>
-              <p class="quote" v-if="j.approved_text">{{ j.approved_text }}</p>
-              <DialogRow v-if="j.shared" title="私聊共同经历" compact>
-                <p>{{ j.shared }}</p>
-              </DialogRow>
-              <button
-                v-if="active && material"
-                class="link"
-                @click="begin('asset')"
-              >
-                <ImageIcon />选择素材
-              </button>
-            </div>
-            <button v-if="active && !material" class="link" @click="resolve">
-              {{ nextSettings }}
+              <Settings2 />会话设置
             </button>
-            <time v-else-if="j.trace[0]">{{ when(j.trace[0].at) }}</time>
-          </li>
-          <li v-if="j.submission">
-            <span class="mini-icon good"><Check /></span>
-            <div class="grow">
-              <strong>{{
-                j.submission.receipt_at
-                  ? "平台已确认送达"
-                  : "已提交给 AstrBot，送达待确认"
-              }}</strong>
-              <p v-if="j.submission.responded_at">
-                已收到回应 · {{ when(j.submission.responded_at) }}
-              </p>
+            <button class="primary" :disabled="!enabled" @click="newForContact">
+              <Plus />新建安排
+            </button>
+          </div>
+        </header>
+        <section class="session-timeline pending-timeline">
+          <div class="row between">
+            <h3>待发送</h3>
+            <small>{{ pendingList.rows.length }} 条</small>
+          </div>
+          <button
+            v-for="r in pendingList.rows"
+            :key="r.id"
+            class="timeline-item pending-item"
+            @click="select(r.id)"
+          >
+            <span class="row between wrap"
+              ><span class="badge brand">{{ nextTime(r) }}</span
+              ><small>{{ kinds[r.kind] }}</small></span
+            >
+            <strong>{{ r.topic }}</strong>
+            <span class="state-line" :class="tint(reason(r))"
+              ><i />{{ shortReason(r) }}</span
+            >
+          </button>
+          <More :list="pendingList" empty="暂无待发送安排" />
+        </section>
+        <section class="session-timeline sent-timeline">
+          <h3>主动历史</h3>
+          <button
+            v-for="r in historyList.rows"
+            :key="r.id"
+            class="timeline-item history-item"
+            @click="select(r.id)"
+          >
+            <time>{{ when(r.sent_at || r.changed_at || r.created_at) }}</time>
+            <div class="history-bubble">
+              <p v-if="r.sent_text">{{ r.sent_text }}</p>
+              <p v-else>{{ r.topic }}</p>
+              <small class="row wrap" :class="tint(reason(r))"
+                >{{ shortReason(r) }}<span v-if="!r.sent_text"> · 话题记录</span
+                ><span> · {{ kinds[r.kind] }}</span></small
+              >
             </div>
-            <time>{{ when(j.submission.at) }}</time>
-          </li>
-        </ol>
-        <div class="outreach-actions" v-if="j.origin !== 'yunjian'">
-          <OutputLinks
-            :key="j.id"
-            :contact="j.contact_id"
-            embedded
-            :caption="j.label"
-            :channel="
-              j.kind === 'group_reply'
-                ? 'air'
-                : j.kind === 'group_open'
-                  ? 'broadcast'
-                  : 'direct'
-            "
-          />
-        </div>
-        <DialogRow
-          v-if="j.trace.length"
-          title="最近决定"
-          :summary="j.trace.length + ' 条'"
-        >
-          <DecisionTrace :items="j.trace" embedded />
-        </DialogRow>
-        <footer
-          class="detail-footer row wrap"
-          v-if="active"
-          :class="{ 'has-repeat': j.repeat !== 'once' }"
-        >
-          <button
-            class="link danger-text"
-            @click="begin('cancel')"
-            aria-label="取消这条安排"
-          >
-            <span class="long-word">取消这条安排</span
-            ><span class="mobile-word">取消</span>
           </button>
-          <span class="grow" />
-          <button
-            v-if="j.repeat !== 'once'"
-            class="link"
-            @click="begin('skip')"
-          >
-            <SkipForward />跳过一次
-          </button>
-          <button
-            v-if="j.origin !== 'yunjian' && j.kind !== 'group_reply'"
-            class="primary"
-            @click="begin('reschedule')"
-          >
-            <PenLine />改时间
-          </button>
-        </footer>
+          <More :list="historyList" empty="暂无主动历史" />
+        </section>
       </template>
+      <Feedback
+        v-else
+        :empty="list.rows.length ? '选择一个会话' : '暂无安排'"
+      />
     </section>
   </div>
+  <Sheet
+    v-if="selected && !edit"
+    wide
+    title="主动消息详情"
+    :sub="j?.label"
+    @close="selected = ''"
+  >
+    <Feedback v-if="!j" :loading="loading" :error="error" @retry="reload()" />
+    <template v-else>
+      <div class="row between align-start">
+        <h2>{{ j.topic }}</h2>
+        <span :class="['badge', tint(tag)]">{{
+          reasons[tag] || "待检查"
+        }}</span>
+      </div>
+      <p class="byline">
+        <button
+          class="link"
+          @click="go('people', { id: j.contact_id, tab: 'policy' })"
+        >
+          {{ j.label }}
+        </button>
+        · {{ kinds[j.kind] }} ·
+        {{ origins[j.origin] }}
+        <HelpTip
+          v-if="j.origin === 'yunjian'"
+          label="云笺单次跟进"
+          text="每次授权只发送一条文字消息。"
+        />
+      </p>
+      <div class="stats-strip">
+        <div>
+          <small>联系时段 · {{ zoneName(j.timezone) }}</small
+          ><strong>{{ dates(j) }}</strong>
+        </div>
+        <div>
+          <small
+            >{{ active ? "下次处理" : "最后更新"
+            }}<HelpTip
+              v-if="active"
+              label="下次处理时间"
+              text="到时会根据对方的许可、勿扰时段和最近互动决定是否发送。"
+          /></small>
+          <strong>{{
+            active
+              ? nextTime(j)
+              : when(j.trace[0]?.at || j.created_at, j.timezone)
+          }}</strong>
+        </div>
+        <div>
+          <small>重复</small>
+          <strong>{{ cadence[j.repeat] || "仅一次" }}</strong>
+        </div>
+      </div>
+      <DialogRow
+        v-if="j.output_plan"
+        title="发送明细"
+        :summary="deliveryStates[j.output_plan.state] || '处理中'"
+      >
+        <div class="stack tight">
+          <p v-if="j.output_plan.message" class="fine">
+            {{ j.output_plan.message }}
+          </p>
+          <div
+            class="row between wrap"
+            v-for="part in j.output_plan.parts"
+            :key="part.idx"
+          >
+            <span
+              >{{ part.idx + 1 }} ·
+              {{ deliveryKinds[part.kind] || "消息" }}</span
+            >
+            <small v-if="part.fallback">已回退文字</small>
+            <small v-else-if="part.narration === 'failed'">合成未成功</small>
+            <time v-if="part.submitted_at">{{ when(part.submitted_at) }}</time>
+            <span
+              :class="['badge', part.state === 'submitted' ? 'good' : 'warm']"
+              >{{ deliveryStates[part.state] || "处理中" }}</span
+            >
+          </div>
+          <p
+            v-if="['partial', 'unknown'].includes(j.output_plan.state)"
+            class="fine"
+          >
+            为避免重复打扰，本次不再重发。
+          </p>
+        </div>
+      </DialogRow>
+      <h3 class="story-title">
+        {{ active ? "当前决定" : "联系结果" }}
+      </h3>
+      <ol class="story">
+        <li v-if="j.intent">
+          <span class="mini-icon brand"><Sparkles /></span>
+          <div class="grow">
+            <strong>分享缘由</strong>
+            <p>
+              {{
+                j.intent.evidence.join("，") || "这次生活有了值得分享的变化。"
+              }}
+            </p>
+            <button
+              v-if="j.event"
+              class="link"
+              @click="
+                go('calendar', {
+                  id: j.event_id,
+                  date: day(j.event.starts_at),
+                })
+              "
+            >
+              {{ j.event.title }}<ChevronRight />
+            </button>
+          </div>
+          <time>{{ when(j.created_at) }}</time>
+        </li>
+        <li v-if="j.approval">
+          <span
+            :class="[
+              'mini-icon',
+              ['active', 'done', 'submitted'].includes(j.approval)
+                ? 'good'
+                : 'warm',
+            ]"
+            ><Clock
+              v-if="
+                !['active', 'done', 'submitted'].includes(j.approval)
+              " /><Check v-else
+          /></span>
+          <div class="grow">
+            <strong>{{ approvalText[j.approval] || "约定已记录" }}</strong>
+            <p v-if="j.approval === 'proposed'">
+              对方可在原私聊发送「/云栖 确认 {{ j.id.slice(0, 8) }}」。
+            </p>
+            <p v-else>
+              {{ kinds[j.kind] }} · {{ when(j.starts_at, j.timezone) }} 开始
+            </p>
+          </div>
+          <time>{{ when(j.created_at) }}</time>
+        </li>
+        <li>
+          <span :class="['mini-icon', tint(tag)]"
+            ><Check v-if="good.has(tag)" /><Clock v-else
+          /></span>
+          <div class="grow">
+            <strong>{{ why }}</strong>
+            <p v-if="active && material && tag !== 'asset'">
+              还缺少可用的图片素材。
+            </p>
+            <p v-if="j.event">
+              {{ j.event.title }} · {{ status[j.event.status] }}
+            </p>
+            <p class="quote" v-if="j.sent_text || j.approved_text">
+              {{ j.sent_text || j.approved_text }}
+            </p>
+            <DialogRow v-if="j.shared" title="私聊共同经历" compact>
+              <p>{{ j.shared }}</p>
+            </DialogRow>
+            <button
+              v-if="active && material"
+              class="link"
+              @click="begin('asset')"
+            >
+              <ImageIcon />选择素材
+            </button>
+          </div>
+          <button v-if="active && !material" class="link" @click="resolve">
+            {{ nextSettings }}
+          </button>
+          <time v-else-if="j.trace[0]">{{ when(j.trace[0].at) }}</time>
+        </li>
+        <li v-if="j.submission">
+          <span class="mini-icon good"><Check /></span>
+          <div class="grow">
+            <strong>{{
+              j.submission.receipt_at
+                ? "平台已确认送达"
+                : "已提交给 AstrBot，送达待确认"
+            }}</strong>
+            <p v-if="j.submission.responded_at">
+              已收到回应 · {{ when(j.submission.responded_at) }}
+            </p>
+          </div>
+          <time>{{ when(j.submission.at) }}</time>
+        </li>
+      </ol>
+      <div class="outreach-actions" v-if="j.origin !== 'yunjian'">
+        <OutputLinks
+          :key="j.id"
+          :contact="j.contact_id"
+          embedded
+          :caption="j.label"
+          :channel="
+            j.kind === 'group_reply'
+              ? 'air'
+              : j.kind === 'group_open'
+                ? 'broadcast'
+                : 'direct'
+          "
+        />
+      </div>
+      <DialogRow
+        v-if="j.trace.length"
+        title="最近决定"
+        :summary="j.trace.length + ' 条'"
+      >
+        <DecisionTrace :items="j.trace" embedded />
+      </DialogRow>
+      <footer
+        class="detail-footer row wrap"
+        v-if="active"
+        :class="{ 'has-repeat': j.repeat !== 'once' }"
+      >
+        <button
+          class="link danger-text"
+          @click="begin('cancel')"
+          aria-label="取消这条安排"
+        >
+          <span class="long-word">取消这条安排</span
+          ><span class="mobile-word">取消</span>
+        </button>
+        <span class="grow" />
+        <button v-if="j.repeat !== 'once'" class="link" @click="begin('skip')">
+          <SkipForward />跳过一次
+        </button>
+        <button
+          v-if="j.origin !== 'yunjian' && j.kind !== 'group_reply'"
+          class="primary"
+          @click="begin('reschedule')"
+        >
+          <PenLine />改时间
+        </button>
+      </footer>
+    </template>
+  </Sheet>
   <Sheet
     v-if="edit && j"
     center
@@ -996,6 +1121,88 @@ onBeforeUnmount(() => clearInterval(timer));
   </Sheet>
 </template>
 <style scoped>
+.conversation-row {
+  min-height: 76px;
+  padding: 12px;
+  align-items: center;
+}
+.conversation-row small,
+.conversation-row time {
+  font-size: 12px;
+  color: var(--muted);
+}
+.queue-summary {
+  margin: 0 4px 8px;
+  font-size: 13px;
+  color: var(--accent);
+}
+.conversation-header {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.conversation-header h2 {
+  margin: 0 0 4px;
+}
+.conversation-header small {
+  color: var(--muted);
+}
+.session-timeline {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 18px;
+}
+.session-timeline h3 {
+  margin: 0;
+}
+.timeline-item {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  border-radius: 12px;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.pending-item {
+  border: 1px solid var(--line);
+  padding: 14px 16px;
+  background: var(--surface);
+}
+.pending-item:hover,
+.history-item:hover .history-bubble {
+  border-color: var(--accent);
+}
+.sent-timeline {
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+}
+.history-item {
+  gap: 6px;
+  justify-items: end;
+  padding: 5px 0;
+}
+.history-item time {
+  font-size: 12px;
+  color: var(--muted);
+}
+.history-bubble {
+  max-width: min(100%, 580px);
+  border: 1px solid transparent;
+  border-radius: 14px 14px 4px 14px;
+  background: var(--subtle);
+  padding: 12px 16px;
+}
+.history-bubble p {
+  white-space: pre-wrap;
+  line-height: 1.6;
+  margin: 0 0 6px;
+}
+.history-bubble small {
+  color: var(--muted);
+  font-size: 12px;
+}
 .delivery-status {
   width: 100%;
   flex: none;

@@ -398,6 +398,8 @@ def execute(
         return views.today(c, w, now)
     if op == "jobs":
         return views.jobs(c, w, p)
+    if op == "outreach_sessions":
+        return views.outreach_sessions(c, w, p)
     if op == "initiative_status":
         return views.initiative_status(c, w, now)
     if op == "job":

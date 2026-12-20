@@ -120,7 +120,7 @@ def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
         assert slot == "group_line"
         active = await db.read(lambda c: prompts.active(c, world))
         compiled = prompts.compile(slot, data, active)
-        assert "雪花纹" in compiled.dynamic and "角色当地" in compiled.dynamic
+        assert "雪花纹" in compiled.dynamic and "角色当地" not in compiled.dynamic
         assert "内部企划" not in compiled.dynamic and "天气" not in compiled.dynamic
         return {"text": "出窑后有雪花纹了。"}
 
