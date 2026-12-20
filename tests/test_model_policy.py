@@ -1,0 +1,221 @@
+"""Regressions for model selection, single-attempt accounting and local cancellation."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from yunqi.adapters.images import ImageSettings
+from yunqi.adapters.providers import Providers
+from yunqi.domain.core import Problem, Target, clock
+from yunqi.domain.settings import ModelRule, WorldConfig
+from yunqi.services import bindings, retries
+from yunqi.services.clean_output import ModelFailure
+from yunqi.services.prompts import Prompts
+from yunqi.storage.database import Database
+
+
+def test_image_size_accepts_display_multiplication_sign():
+    """A copied resolution must normalize to the exact spelling sent to image providers."""
+    assert ImageSettings(size="1024×1024").size == "1024x1024"
+    assert ImageSettings(size="1536 X 1024").size == "1536x1024"
+    settings = ImageSettings(size="2048x1536", quality="standard")
+    assert settings.size == "2048x1536"
+    assert settings.quality == "standard"
+    with pytest.raises(ValidationError):
+        ImageSettings(size="1024×unknown")
+
+
+def test_air_and_group_line_inherit_text_without_using_vision():
+    """Text-only group decisions and replies resolve independently of image understanding."""
+    defaults = {"vision": "image-model", "text": "chat-model"}
+    service = Providers(None, None, None, lambda: False, defaults=lambda: defaults)
+    cfg = WorldConfig()
+    assert service.configured(cfg, "air")[0] == "chat-model"
+    assert service.configured(cfg, "group_line")[0] == "chat-model"
+    assert service.configured(cfg, "vision")[0] == "image-model"
+    role = cfg.model_copy(update={"models": {"air": "decision-model"}})
+    assert service.configured(role, "air")[0] == "decision-model"
+    defaults.pop("text")
+    assert service.configured(cfg, "air")[0] == ""
+
+
+def test_autonomous_drawing_default_preserves_explicit_role_limits():
+    """Older world snapshots without a cap inherit the new value."""
+    assert WorldConfig().creative.draw_daily == 3
+    assert (
+        WorldConfig.model_validate({"creative": {"auto_draw": True}}).creative.draw_daily
+        == 3
+    )
+    assert (
+        WorldConfig.model_validate({"creative": {"draw_daily": 1}}).creative.draw_daily == 1
+    )
+
+
+def test_limit_and_provider_are_inherited_separately():
+    """An explicit empty alternative must disable an inherited model for just one task."""
+    service = Providers(
+        None,
+        None,
+        None,
+        lambda: False,
+        policies=lambda: {
+            "default": ModelRule(attempts=5),
+            "text": ModelRule(fallback="default-chat"),
+            "plan": ModelRule(fallback="special"),
+        },
+    )
+    role = WorldConfig(
+        model_policy={"background": ModelRule(attempts=2), "vision": ModelRule(fallback="")}
+    )
+    assert service.policy(role, "plan") == retries.ResolvedPolicy(2, "special")
+    assert service.policy(role, "timing") == retries.ResolvedPolicy(5, "default-chat")
+    assert service.policy(role, "vision") == retries.ResolvedPolicy(5, "")
+    assert service.policy(role, "images") == retries.ResolvedPolicy(5, "")
+
+
+def test_physical_attempts_switch_once_and_remain_metered(tmp_path):
+    """A non-retryable response skips a provider. Local revocation stops the entire chain."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            w = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            prompts = Prompts()
+            seen = []
+            responses = iter([RuntimeError("Error code: 404"), TimeoutError(), None])
+
+            async def generate(**kw):
+                seen.append(kw["chat_provider_id"])
+                if error := next(responses):
+                    raise error
+                return SimpleNamespace(
+                    completion_text=json.dumps(prompts.examples["timing"]["output"])
+                )
+
+            services = [
+                SimpleNamespace(meta=lambda k=k: SimpleNamespace(id=k, model=k))
+                for k in ["main", "backup"]
+            ]
+            context = SimpleNamespace(
+                llm_generate=generate, get_all_providers=lambda: services
+            )
+            service = Providers(
+                context,
+                db,
+                prompts,
+                lambda: False,
+                defaults=lambda: {"text": "main"},
+                policies=lambda: {"text": ModelRule(fallback="backup")},
+            )
+            report = {}
+            result = await service.run(
+                w, "timing", prompts.examples["timing"]["input"], report=report
+            )
+            assert result["action"] == "wait" and seen == ["main", "backup", "backup"]
+            assert (
+                report["fallback"]
+                and report["attempts"] == 3
+                and report["provider"] == "backup"
+            )
+            usage = await db.read(
+                lambda c: [
+                    tuple(x)
+                    for x in c.execute(
+                        "SELECT provider_id,error FROM usage_request ORDER BY rowid"
+                    )
+                ]
+            )
+            assert usage == [("main", "http_404"), ("backup", "timeout"), ("backup", None)]
+
+            def revoked(_):
+                raise Problem("revoked", 403)
+
+            with pytest.raises(Problem, match="revoked"):
+                await service.run(
+                    w, "timing", prompts.examples["timing"]["input"], check=revoked
+                )
+            assert len(seen) == 3
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
+
+
+def test_full_day_plan_uses_and_reserves_extended_output_budget(tmp_path):
+    """The provider reserves the full response and retries a sparse plan within policy."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            w = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            prompts = Prompts()
+            attempts = []
+
+            async def generate(**kw):
+                assert kw["max_tokens"] == 8192
+                attempts.append(kw["max_tokens"])
+                return SimpleNamespace(
+                    completion_text=json.dumps(
+                        {"items": []}
+                        if len(attempts) == 1
+                        else prompts.examples["plan"]["output"]
+                    )
+                )
+
+            service = Providers(
+                SimpleNamespace(
+                    llm_generate=generate,
+                    get_all_providers=lambda: [
+                        SimpleNamespace(
+                            meta=lambda: SimpleNamespace(id="main", model="main")
+                        )
+                    ],
+                ),
+                db,
+                prompts,
+                lambda: False,
+                defaults=lambda: {"text": "main"},
+            )
+
+            def coverage(result):
+                if len(result["items"]) < 7:
+                    raise ModelFailure("plan_coverage")
+
+            result = await service.run(
+                w, "plan", prompts.examples["plan"]["input"], validate_output=coverage
+            )
+            assert len(result["items"]) >= 10
+            assert attempts == [8192, 8192]
+            assert await db.read(
+                lambda c: [
+                    tuple(row)
+                    for row in c.execute(
+                        "SELECT output_bound,error FROM usage_request WHERE module='plan' ORDER BY rowid"
+                    )
+                ]
+            ) == [(8192, "plan_coverage"), (8192, None)]
+        finally:
+            await db.close()
+
+    asyncio.run(verify())

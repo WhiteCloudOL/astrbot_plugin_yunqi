@@ -1,0 +1,332 @@
+"""Durable, role-owned facts for the optional versioned memory contract."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..domain.core import Row, Target, digest, pack, unpack
+from ..domain.policy import settings
+from ..storage.database import DB, one, rows, value
+from .air import SENSITIVE
+from .bindings import PERSONA
+
+
+def enabled(c: DB) -> bool:
+    """Read the current installation permission, including older preferences."""
+    return bool(
+        value(
+            c,
+            """SELECT json_extract(settings,'$.enabled')=1
+               AND coalesce(json_extract(settings,'$.yunjian_enabled'),1)=1
+               AND coalesce(json_extract(settings,'$.role_life_memory'),1)=1
+               FROM install_preferences ORDER BY revision DESC LIMIT 1""",
+        )
+    )
+
+
+def discover(c: DB, now: int) -> None:
+    """Seed recently completed sources; triggers retain later edits and new records."""
+    if not enabled(c):
+        return
+    c.execute(
+        """INSERT OR IGNORE INTO role_life_sync(world_id,kind,local_id)
+           SELECT world_id,'event',id FROM life_event e
+           WHERE status='finished' AND visibility IN ('character','public') AND ends_at BETWEEN ? AND ?
+             AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=e.world_id AND s.kind='event' AND s.local_id=e.id)
+           ORDER BY ends_at DESC LIMIT 32""",
+        (now - 86400, now),
+    )
+    c.execute(
+        """INSERT OR IGNORE INTO role_life_sync(world_id,kind,local_id)
+           SELECT world_id,'work',id FROM asset a
+           WHERE visibility IN ('public','character') AND source IN ('generate','edit') AND contact_id IS NULL AND created_at BETWEEN ? AND ?
+             AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=a.world_id AND s.kind='work' AND s.local_id=a.id)
+           ORDER BY created_at DESC LIMIT 32""",
+        (now - 86400, now),
+    )
+    c.execute(
+        """INSERT OR IGNORE INTO role_life_sync(world_id,kind,local_id)
+           SELECT world_id,'diary',id FROM life_note n
+           WHERE kind='diary' AND at BETWEEN ? AND ?
+             AND EXISTS (SELECT 1 FROM diary_fact d WHERE d.world_id=n.world_id AND d.note_id=n.id)
+             AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=n.world_id AND s.kind='diary' AND s.local_id=n.id)
+           ORDER BY at DESC LIMIT 32""",
+        (now - 86400, now),
+    )
+
+
+def fact(c: DB, source: Row, timezone: str, now: int) -> Row | None:
+    """Project only completed, role-owned facts within their original visibility."""
+    kind, key = source["kind"], (source["world_id"], source["local_id"])
+    location = ""
+    extra = {}
+    if kind == "event":
+        r = one(
+            c,
+            """SELECT * FROM life_event WHERE world_id=? AND id=? AND status='finished'
+               AND visibility IN ('character','public')""",
+            key,
+        )
+        if not r or not r["ends_at"] or r["ends_at"] > now:
+            return None
+        title, at, visibility = r["milestone"], r["ends_at"], r["visibility"]
+        summary = r["facts"] or f"我完成了活动「{title}」。"
+        location = unpack(r["detail"]).get("location", "")
+        extra = {"start_at": r["starts_at"], "end_at": at}
+    elif kind == "work":
+        r = one(
+            c,
+            """SELECT * FROM asset WHERE world_id=? AND id=? AND visibility IN ('public','character')
+               AND source IN ('generate','edit') AND contact_id IS NULL""",
+            key,
+        )
+        if not r or r["created_at"] > now:
+            return None
+        detail = unpack(r["detail"])
+        if detail.get("restricted") and not (
+            r["visibility"] == "character"
+            and r["event_id"]
+            and detail.get("scene", {}).get("role_work") is True
+        ):
+            return None
+        if r["event_id"]:
+            event = one(
+                c,
+                """SELECT * FROM life_event WHERE world_id=? AND id=? AND status='finished'
+                   AND visibility IN ('public','character') AND ends_at<=?""",
+                (key[0], r["event_id"], now),
+            )
+            if not event or (
+                r["visibility"] == "public" and event["visibility"] != "public"
+            ):
+                return None
+            location = unpack(event["detail"]).get("location", "")
+        title, at, visibility = r["title"], r["created_at"], r["visibility"]
+        description = detail.get("description", "")
+        summary = f"我完成了作品「{title}」。{description}"
+    else:
+        r = one(
+            c,
+            "SELECT * FROM life_note WHERE world_id=? AND id=? AND kind='diary'",
+            key,
+        )
+        if not r or r["at"] > now or (r["expires_at"] and r["expires_at"] <= now):
+            return None
+        events = rows(
+            c,
+            """SELECT e.milestone,e.facts,e.visibility FROM diary_fact d
+               JOIN life_event e ON e.world_id=d.world_id AND e.id=d.event_id
+               WHERE d.world_id=? AND d.note_id=? AND e.status='finished'
+                 AND e.visibility IN ('character','public') AND e.ends_at<=?
+                 AND e.revision=d.event_version ORDER BY e.ends_at,e.id LIMIT 30""",
+            (*key, now),
+        )
+        if not events:
+            return None
+        # Diary text can include private reflection. Only sync its still-valid
+        # confirmed source activity facts, never the original free-form body.
+        title, at = "生活日记", r["at"]
+        visibility = "character"
+        summary = "我在日记中回顾了：" + "；".join(
+            e["milestone"] + ("：" + e["facts"] if e["facts"] else "") for e in events
+        )
+    text = (title, summary, location)
+    if not all(isinstance(s, str) for s in text) or any(
+        SENSITIVE.search(s) or any(x in s for x in ("[CQ:", "<tool", "<think", "@"))
+        for s in text
+    ):
+        return None
+    if not title.strip() or not summary.strip() or at <= 0:
+        return None
+    return {
+        "source_id": source["source_id"] or digest("role-life", key[0], kind, key[1]),
+        "kind": kind,
+        "visibility": visibility,
+        "occurred_at": at,
+        "timezone": timezone,
+        "title": title[:120],
+        "summary": summary[:2000],
+        "location": location[:120],
+        **extra,
+    }
+
+
+def prepare(c: DB, identity: Any, now: int) -> Row | None:
+    """Durably prepare one revision before network I/O, or defer an unavailable source."""
+    if not enabled(c):
+        return None
+    item = one(
+        c,
+        """SELECT * FROM role_life_sync WHERE next_at<=? AND suppressed=0
+           ORDER BY next_at,world_id,kind,local_id LIMIT 1""",
+        (now,),
+    )
+    if not item:
+        return None
+    key = (item["world_id"], item["kind"], item["local_id"])
+    w = key[0]
+    old_role = unpack(item["role"])
+    b = one(
+        c,
+        """SELECT b.*,s.group_key FROM current_binding b
+           JOIN binding_scope s USING(world_id) WHERE b.world_id=?""",
+        (w,),
+    )
+    role = None
+    payload = None
+    if b and b["state"] == "active":
+        target = Target.from_row(b)
+        person = identity.personas.get(target.persona_name)
+        if (
+            not identity.inventoried
+            or identity.source != target.host_key
+            or not person
+            or not person.reliable
+            or person.key != target.persona_key
+        ):
+            c.execute(
+                "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+                (now + 300, *key),
+            )
+            return {"skip": True}
+        _, cfg = settings(c, w)
+        denied = unpack(value(c, "SELECT permits FROM control WHERE id=1")).get("deny", [])
+        if (
+            not b["group_key"]
+            and "memory" in cfg.features
+            and "memory" not in cfg.denied
+            and "memory" not in denied
+        ):
+            role = {
+                "persona_name": target.persona_name,
+                "persona_key": target.persona_key,
+                "source_world": w,
+                "scope": "persona" if target.platform == PERSONA else "bot",
+            }
+            if target.platform != PERSONA:
+                if not identity.current(target):
+                    c.execute(
+                        "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+                        (now + 300, *key),
+                    )
+                    return {"skip": True}
+                role.update(
+                    platform_id=target.platform,
+                    adapter_id=target.adapter,
+                    bot_id=target.bot_account,
+                )
+            # A source cannot silently become another persona's fact after a
+            # rebind or account replacement. Renames keep the same key.
+            if not old_role or all(
+                role.get(field) == old_role.get(field)
+                for field in ("persona_key", "scope", "platform_id", "adapter_id", "bot_id")
+            ):
+                payload = fact(c, item, cfg.timezone, now)
+    elif b and b["state"] in ("paused", "review"):
+        c.execute(
+            "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+            (now + 300, *key),
+        )
+        return {"skip": True}
+
+    source_id = item["source_id"] or digest("role-life", w, key[1], key[2])
+    if payload:
+        action = "write"
+        fingerprint = digest(role, payload)
+    elif old_role and item["revision"]:
+        role = old_role
+        action = "revoke"
+        fingerprint = digest(action, role, source_id)
+    else:
+        c.execute(
+            """UPDATE role_life_sync SET state='local',next_at=?
+               WHERE world_id=? AND kind=? AND local_id=?""",
+            (now + 86400, *key),
+        )
+        return {"skip": True}
+
+    unchanged = item["fingerprint"] == fingerprint
+    if unchanged and item["state"] in ("synced", "revoked", "blocked"):
+        c.execute(
+            "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+            (now + 86400, *key),
+        )
+        return {"skip": True}
+    revision = item["revision"] if unchanged else item["revision"] + 1
+    attempts = item["attempts"] if unchanged else 0
+    c.execute(
+        """UPDATE role_life_sync SET source_id=?,revision=?,role=?,fingerprint=?,action=?,
+           state='pending',attempts=?,next_at=? WHERE world_id=? AND kind=? AND local_id=?""",
+        (source_id, revision, pack(role), fingerprint, action, attempts, now + 60, *key),
+    )
+    return {
+        **item,
+        "source_id": source_id,
+        "revision": revision,
+        "role": role,
+        "action": action,
+        "attempts": attempts,
+        "fact": {**payload, "revision": revision} if payload else None,
+    }
+
+
+def current(c: DB, item: Row) -> bool:
+    """Reject a dispatch whose local source changed after preparation."""
+    return enabled(c) and bool(
+        value(
+            c,
+            """SELECT 1 FROM role_life_sync WHERE world_id=? AND kind=? AND local_id=?
+           AND revision=? AND generation=? AND state='pending' AND suppressed=0""",
+            (
+                item["world_id"],
+                item["kind"],
+                item["local_id"],
+                item["revision"],
+                item["generation"],
+            ),
+        )
+    )
+
+
+def settle(c: DB, item: Row, result: Row, now: int) -> None:
+    """Acknowledge only a validated receipt for the prepared, unchanged revision."""
+    key = (
+        item["world_id"],
+        item["kind"],
+        item["local_id"],
+        item["revision"],
+        item["generation"],
+    )
+    status = result.get("status")
+    disposition = result.get("disposition")
+    receipt = result.get("receipt")
+    valid = (
+        status == "ok"
+        and type(result.get("revision")) is int
+        and result["revision"] == item["revision"]
+        and isinstance(receipt, str)
+        and 0 < len(receipt) <= 256
+        and disposition
+        in (
+            ("created", "updated", "duplicate")
+            if item["action"] == "write"
+            else ("revoked", "duplicate")
+        )
+    )
+    if valid:
+        state = "synced" if item["action"] == "write" else "revoked"
+        attempts, due = 0, now + 86400
+    elif (
+        status in ("conflict", "stale")
+        or status == "unavailable"
+        and result.get("reason") in ("withdrawn", "unknown_source")
+    ):
+        state, attempts, due = "blocked", item["attempts"], now + 86400
+    else:
+        attempts = item["attempts"] + 1
+        state, due = "pending", now + min(21600, 300 * 2 ** min(attempts - 1, 7))
+    c.execute(
+        """UPDATE role_life_sync SET state=?,receipt=?,attempts=?,next_at=?
+           WHERE world_id=? AND kind=? AND local_id=? AND revision=? AND generation=?""",
+        (state, receipt if valid else item["receipt"], attempts, due, *key),
+    )

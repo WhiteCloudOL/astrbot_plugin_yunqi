@@ -1,0 +1,640 @@
+{
+  "air": {
+    "input": {
+      "mode": "自然",
+      "rules": "只讨论手工作品，不点名。",
+      "thread": [
+        [
+          "m1",
+          {"user_id": "10001", "nickname": "甲"},
+          "这次大家都做了什么杯子呀",
+          "",
+          0
+        ]
+      ],
+      "contribution": "自己的猫耳杯刚出窑"
+    },
+    "output": {
+      "action": "reply",
+      "reason": "open_invitation",
+      "ref": "m1",
+      "tone": "light"
+    }
+  },
+  "timing": {
+    "input": {
+      "kind": "promise",
+      "progress": "杯子已取回",
+      "last_turn": "我先开个会"
+    },
+    "output": {
+      "action": "wait",
+      "reason": "occupied"
+    }
+  },
+  "outreach": {
+    "input": {
+      "persona": "みう，活泼自然，句尾不用句号",
+      "purpose": "交付上次确认的那件事，先说结果。没有真实附件时不要说照片已发。",
+      "style": "朋友，可自嘲",
+      "fact": "杯子已烧好，左耳有点歪",
+      "shared": "对方选了海盐蓝",
+      "media": "作品图已准备好"
+    },
+    "output": {
+      "text": "你挑的海盐蓝烧出来好好看！左耳嘛……它有自己的想法"
+    }
+  },
+  "group_line": {
+    "input": {
+      "persona": "みう，轻快",
+      "public_thread": "大家都做了什么杯子呀",
+      "contribution": "有只左耳歪了的猫耳杯",
+      "tone": "轻松"
+    },
+    "output": {
+      "text": "我做了只猫耳杯，一只耳朵站岗，另一只已经下班了"
+    }
+  },
+  "plan": {
+    "input": {
+      "anchors": [
+        {
+          "day": 0,
+          "items": [
+            "12:00–12:45 午饭",
+            "19:00–19:45 晚饭"
+          ]
+        }
+      ],
+      "free": [
+        {
+          "day": 0,
+          "slots": [
+            "07:30–12:00",
+            "12:45–19:00",
+            "19:45–23:00"
+          ]
+        }
+      ],
+      "projects": [
+        [
+          "p1",
+          "杯子等取件",
+          "完成烧制作品"
+        ]
+      ],
+      "constraints": [
+        "角色是设计助理，喜欢手作，有照顾绿植的习惯",
+        {
+          "day": 0,
+          "日期资料": [
+            "2026-04-08",
+            "星期三"
+          ]
+        },
+        {
+          "生成倾向": "工作日按规律作息，兼顾设计工作、手作兴趣与休息"
+        },
+        {
+          "生成密度": "均衡",
+          "清醒作息": [
+            "07:30",
+            "23:00"
+          ],
+          "可用总分钟": 840,
+          "建议活动数": [
+            9,
+            19
+          ],
+          "建议覆盖率": "85%",
+          "单处空白不超过分钟": 150
+        }
+      ]
+    },
+    "output": {
+      "items": [
+        {
+          "day": 0,
+          "start": "07:30",
+          "end": "08:00",
+          "project": null,
+          "activity": "起床洗漱，整理房间",
+          "location": "家中"
+        },
+        {
+          "day": 0,
+          "start": "08:00",
+          "end": "08:30",
+          "project": null,
+          "activity": "吃早餐，准备出门",
+          "location": "家中"
+        },
+        {
+          "day": 0,
+          "start": "09:00",
+          "end": "10:45",
+          "project": null,
+          "activity": "完成客户设计稿的第一版",
+          "location": "工作场所",
+          "outcome": {
+            "result": "完成第一版草稿并选定配色方向",
+            "topic": "设计配色",
+            "importance": 40,
+            "mood": "happy"
+          }
+        },
+        {
+          "day": 0,
+          "start": "11:00",
+          "end": "12:00",
+          "project": null,
+          "activity": "核对素材和整理上午的工作",
+          "location": "工作场所"
+        },
+        {
+          "day": 0,
+          "start": "12:45",
+          "end": "13:20",
+          "project": null,
+          "activity": "散步和休息"
+        },
+        {
+          "day": 0,
+          "start": "13:30",
+          "end": "15:50",
+          "project": null,
+          "activity": "修改设计稿，准备进度沟通",
+          "location": "工作场所"
+        },
+        {
+          "day": 0,
+          "start": "16:10",
+          "end": "17:15",
+          "project": "p1",
+          "activity": "去工作室取件并检查杯子",
+          "location": "陶艺工作室",
+          "outcome": {
+            "result": "收到烧好的杯子，釉色层次比预想丰富",
+            "topic": "陶艺成品",
+            "importance": 72,
+            "mood": "happy",
+            "change": "complete"
+          }
+        },
+        {
+          "day": 0,
+          "start": "17:30",
+          "end": "18:30",
+          "project": null,
+          "activity": "购买食材，准备晚饭"
+        },
+        {
+          "day": 0,
+          "start": "19:45",
+          "end": "20:25",
+          "project": null,
+          "activity": "清理厨房，照料阳台植物",
+          "location": "家中",
+          "outcome": {
+            "result": "发现养护的绿植长出了一片新叶",
+            "topic": "绿植新叶",
+            "importance": 45,
+            "mood": "happy"
+          }
+        },
+        {
+          "day": 0,
+          "start": "20:35",
+          "end": "21:15",
+          "project": null,
+          "activity": "整理设计灵感和兴趣记录",
+          "location": "家中"
+        },
+        {
+          "day": 0,
+          "start": "21:30",
+          "end": "22:20",
+          "project": null,
+          "activity": "读书放松",
+          "location": "家中"
+        },
+        {
+          "day": 0,
+          "start": "22:30",
+          "end": "23:00",
+          "project": null,
+          "activity": "洗漱并准备睡觉",
+          "location": "家中"
+        }
+      ]
+    }
+  },
+  "reschedule": {
+    "input": {
+      "event": [
+        "e1",
+        "窑位推迟一天"
+      ],
+      "future_slots": [
+        "周五 17:00–18:00"
+      ],
+      "locked": [
+        "周四 19:00 晚饭"
+      ]
+    },
+    "output": {
+      "changes": [
+        {
+          "ref": "e1",
+          "slot": "周五 17:00–18:00"
+        }
+      ]
+    }
+  },
+  "feeling": {
+    "input": {
+      "persona": "喜欢手作，偶尔有点要强",
+      "event": [
+        "e1",
+        "作品左耳歪了"
+      ],
+      "baseline": "平静"
+    },
+    "output": {
+      "ref": "e1",
+      "mood": "mixed",
+      "impression": "有点遗憾，但歪着也挺有趣"
+    }
+  },
+  "project": {
+    "input": {
+      "project": "陶艺",
+      "facts": [
+        "已取回猫耳杯"
+      ],
+      "resources": [
+        "有余料",
+        "下周有一小时空闲"
+      ]
+    },
+    "output": {
+      "next": "试做配套杯垫"
+    }
+  },
+  "commitment": {
+    "input": {
+      "turns": [
+        [
+          "m1",
+          "用户",
+          "周五烧好了记得给我看看"
+        ]
+      ],
+      "zone": "Asia/Shanghai"
+    },
+    "output": {
+      "action": "propose",
+      "ref": "m1",
+      "condition": "周五烧好后",
+      "topic": "展示成品"
+    }
+  },
+  "relation": {
+    "input": {
+      "turns": [
+        [
+          "m2",
+          "用户",
+          "群里叫我小云就好"
+        ]
+      ],
+      "known": "群内称呼未指定"
+    },
+    "output": {
+      "items": [
+        {
+          "ref": "m2",
+          "kind": "address_preference",
+          "value": "小云"
+        }
+      ]
+    }
+  },
+  "progress": {
+    "input": {
+      "milestones": [
+        [
+          "p2",
+          "成品出窑"
+        ]
+      ],
+      "evidence": [
+        [
+          "m3",
+          "对方回复",
+          "成品左耳好可爱"
+        ]
+      ]
+    },
+    "output": {
+      "items": [
+        {
+          "milestone": "p2",
+          "ref": "m3",
+          "state": "responded"
+        }
+      ]
+    }
+  },
+  "expression": {
+    "input": {
+      "samples": [
+        [
+          "m1",
+          "歪得还挺有精神"
+        ],
+        [
+          "m2",
+          "这只耳朵有点自己的打算"
+        ],
+        [
+          "m3",
+          "杯子今天有点叛逆"
+        ]
+      ],
+      "exclusions": [
+        "严肃场景"
+      ]
+    },
+    "output": {
+      "items": [
+        {
+          "refs": [
+            "m1",
+            "m2",
+            "m3"
+          ],
+          "situation": "展示小失误",
+          "style": "拟人化自嘲",
+          "avoid": "严肃求助"
+        }
+      ]
+    }
+  },
+  "jargon": {
+    "input": {
+      "term": "下班",
+      "contexts": [
+        [
+          "m1",
+          "耳朵又下班了"
+        ],
+        [
+          "m2",
+          "这边也塌了，提前下班"
+        ]
+      ]
+    },
+    "output": {
+      "senses": [
+        {
+          "refs": [
+            "m1",
+            "m2"
+          ],
+          "meaning": "部件歪倒或塌下",
+          "status": "tentative"
+        }
+      ]
+    }
+  },
+  "vision": {
+    "input": {
+      "task": "左耳是否歪了",
+      "media_refs": [
+        "image1"
+      ]
+    },
+    "output": {
+      "images": [
+        {
+          "ref": "image1",
+          "visible": "左耳向外倾斜",
+          "ocr": "",
+          "uncertain": "无法判断成因"
+        }
+      ]
+    }
+  },
+  "image_brief": {
+    "input": {
+      "fixed": [
+        "海盐蓝猫耳杯",
+        "左耳微歪"
+      ],
+      "scene": "黄昏的木桌",
+      "framing": "第一视角，物品近景",
+      "exclusions": [
+        "人物",
+        "文字"
+      ]
+    },
+    "output": {
+      "prompt": "暖色斜阳落在木桌上，海盐蓝釉面猫耳杯近景，左耳微微外倾",
+      "avoid": [
+        "人物",
+        "文字"
+      ]
+    }
+  },
+  "moment": {
+    "input": {
+      "public_voice": "轻松，第一人称",
+      "public_fact": "刚取回左耳有点歪的海盐蓝杯子",
+      "public_asset": "成品静物图"
+    },
+    "output": {
+      "text": "从窑里领回来一只海盐蓝的小猫，左耳歪着，像在偷听"
+    }
+  },
+  "diary": {
+    "input": {
+      "events": [
+        [
+          "e1",
+          "杯子取回，左耳歪了"
+        ]
+      ],
+      "viewpoint": "喜欢做手工"
+    },
+    "output": {
+      "refs": [
+        "e1"
+      ],
+      "text": "左耳是歪的，越看越舍不得修"
+    }
+  },
+  "voice": {
+    "input": {
+      "spoken_text": "我越看越喜欢这只歪耳朵了",
+      "allowed_styles": [
+        "轻快",
+        "平静"
+      ]
+    },
+    "output": {
+      "style": "轻快"
+    }
+  },
+  "persona_profile": {
+    "input": {
+      "persona": "云（阿云）是22岁的陶艺师，生日4月8日，住在海边小镇。她沉静而好奇，重视承诺，喜欢散步和手作，不喜欢被催促。习惯晨间整理画具，爱喝焙茶；常穿亚麻衬衫，说话简短而温和。她每天07:00起床，23:00休息。每周三09:00至11:00在蓝湾工坊做陶艺。",
+      "character_name": "云",
+      "preference": "按人设原文分类提取稳定事实，缺失的资料留空。"
+    },
+    "output": {
+      "label": "云",
+      "aliases": "阿云",
+      "age": "22岁",
+      "birthday": "4月8日",
+      "home": "海边小镇",
+      "occupation": "陶艺师",
+      "personality": "沉静而好奇",
+      "values": "重视承诺",
+      "likes": "散步、手作",
+      "dislikes": "被催促",
+      "interests": "陶艺手作与散步",
+      "habits": "晨间整理画具",
+      "diet": "爱喝焙茶",
+      "wardrobe": "亚麻衬衫",
+      "voice": "简短而温和",
+      "wake": {
+        "value": "07:00",
+        "evidence": "她每天07:00起床，23:00休息。"
+      },
+      "sleep": {
+        "value": "23:00",
+        "evidence": "她每天07:00起床，23:00休息。"
+      },
+      "anchors": [
+        {
+          "title": "做陶艺",
+          "start": "09:00",
+          "end": "11:00",
+          "days": [
+            3
+          ],
+          "location": "蓝湾工坊",
+          "evidence": "每周三09:00至11:00在蓝湾工坊做陶艺。"
+        }
+      ]
+    }
+  },
+  "persona_books": {
+    "input": {
+      "persona": "云是喜欢散步、常穿亚麻衬衫的陶艺师。海边小镇的蓝湾工坊以海盐蓝釉出名，每周三开窑。她常去那里做陶艺。",
+      "character_names": [
+        "云"
+      ],
+      "preference": "提取有独立检索价值的外部设定。"
+    },
+    "output": {
+      "items": [
+        {
+          "category": "location",
+          "subject": "蓝湾工坊",
+          "evidence": "海边小镇的蓝湾工坊以海盐蓝釉出名，每周三开窑。",
+          "title": "蓝湾工坊",
+          "body": "海边小镇的蓝湾工坊以海盐蓝釉出名，每周三开窑。",
+          "keywords": [
+            "蓝湾工坊",
+            "海盐蓝釉",
+            "开窑"
+          ],
+          "always": false
+        }
+      ]
+    }
+  },
+  "memory_followup": {
+    "input": {
+      "text": "对方计划周末参加比赛，愿意赛后聊聊。",
+      "plan_status": "pending",
+      "event_at": 1797642000
+    },
+    "output": {
+      "text": "周末那场比赛怎么样呀？"
+    }
+  },
+  "learning_review": {
+    "input": {
+      "candidates": [
+        [
+          "p0",
+          {
+            "kind": "jargon",
+            "term": "开窑",
+            "meaning": "发布一批新作",
+            "refs": [
+              "m0",
+              "m1"
+            ]
+          }
+        ]
+      ],
+      "evidence": [
+        [
+          "m0",
+          "这批图今晚开窑"
+        ],
+        [
+          "m1",
+          "画完再开窑吧"
+        ]
+      ]
+    },
+    "output": {
+      "items": [
+        {
+          "ref": "p0",
+          "decision": "understand",
+          "confidence": 0.86,
+          "reason": "两处均指画作发布，保留本会话释义。"
+        }
+      ]
+    }
+  },
+  "contact_profile": {
+    "input": {
+      "kind": "user",
+      "fields": {
+        "interest": "兴趣"
+      },
+      "known": {},
+      "turns": [
+        [
+          "m1",
+          {"user_id": "10001", "nickname": "甲", "platform": "aiocqhttp", "platform_instance": "default"},
+          "我最近喜欢陶艺和摄影"
+        ]
+      ]
+    },
+    "output": {
+      "changes": [
+        {
+          "field": "interest",
+          "value": [
+            "陶艺",
+            "摄影"
+          ],
+          "refs": [
+            "m1"
+          ],
+          "confidence": 0.98,
+          "operation": "merge"
+        }
+      ]
+    }
+  }
+}

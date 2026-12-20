@@ -1,0 +1,794 @@
+"""All non-image-generation inference goes through user-configured AstrBot providers."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import Any
+
+from astrbot.api import logger
+
+from ..diagnostics import aggregate
+from ..domain.core import Problem, Row, clock, digest
+from ..domain.outputs import SCHEMAS, parse
+from ..domain.policy import access, settings
+from ..domain.settings import ModelRule, WorldConfig
+from ..services import clean_output, retries, usage
+from ..services.bindings import binding
+from ..services.prompts import Prompts, estimate
+from ..storage.database import DB, Database, value
+
+BREEZE = "astrbot_plugin_breezetts"
+BREEZE_MODEL = "plugin://astrbot_plugin_breezetts"
+
+
+def breeze_api(context: Any) -> Any:
+    """Resolve a live BreezeTTS API without importing plugin internals.
+
+    Args:
+        context: Current AstrBot plugin context.
+
+    Returns:
+        A compatible live API or None when unavailable.
+    """
+    entry = getattr(context, "get_registered_star", lambda _: None)(BREEZE)
+    if not entry or not getattr(entry, "activated", False):
+        return None
+    api = getattr(entry.star_cls, "delivery_api", None)
+    if getattr(api, "version", None) == 1 and all(
+        callable(getattr(api, name, None))
+        for name in ("synthesize_for_delivery", "capabilities", "turn_status", "claim_turn")
+    ):
+        return api
+    return None
+
+
+KINDS = {
+    "text": "get_all_providers",
+    "embedding": "get_all_embedding_providers",
+    "rerank": "get_all_rerank_providers",
+    "tts": "get_all_tts_providers",
+    "stt": "get_all_stt_providers",
+}
+SLOTS = {*SCHEMAS, *KINDS, "background"}
+BACKGROUND = {
+    "background",
+    "plan",
+    "reschedule",
+    "project",
+    "feeling",
+    "diary",
+    "moment",
+    "image_brief",
+    "persona_profile",
+    "persona_books",
+    "contact_profile",
+}
+
+
+def matches(entry: Row, slot: str) -> bool:
+    """Require a registered provider of the right kind, including explicit vision support."""
+    return (
+        slot in SLOTS
+        and entry["kind"] == (slot if slot in KINDS else "text")
+        and (slot != "vision" or entry["vision"])
+    )
+
+
+def cascade(slot: str) -> list[str]:
+    """Use one override order for generation and for previewing unsaved choices."""
+    order = [slot]
+    if slot in BACKGROUND and slot != "background":
+        order.append("background")
+    if slot not in KINDS:
+        order.append("text")
+    return order
+
+
+class Providers:
+    """Bounded provider access with pre-reservation, usage normalization and no silent fallback."""
+
+    def __init__(
+        self,
+        context: Any,
+        db: Database,
+        prompts: Prompts,
+        guard: Callable[[], bool],
+        *,
+        defaults: Callable[[], dict[str, str]] = dict,
+        policies: Callable[[], dict[str, ModelRule]] = dict,
+    ):
+        self.context = context
+        self.db = db
+        self.prompts = prompts
+        self.guard = guard
+        self.defaults = defaults
+        self.policies = policies
+        self._pool = asyncio.Semaphore(4)
+        self._limits: dict[str, asyncio.Semaphore] = {}
+        self._vectors: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
+
+    def catalog(self) -> list[Row]:
+        """List metadata and capabilities. Never return provider configuration."""
+        result = []
+        for kind, method in KINDS.items():
+            for obj in getattr(self.context, method, lambda: [])():
+                try:
+                    meta = obj.meta()
+                    modalities = (getattr(obj, "provider_config", {}) or {}).get(
+                        "modalities"
+                    ) or []
+                    result.append(
+                        {
+                            "id": str(meta.id),
+                            "model": str(meta.model or meta.id),
+                            "kind": kind,
+                            "vision": kind == "text" and "image" in modalities,
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Yunqi provider metadata unavailable (%s)", type(exc).__name__
+                    )
+        return result
+
+    def configured(self, cfg: WorldConfig, slot: str) -> tuple[str, str]:
+        """Resolve per-world choices before installation defaults, without a fallback by cost."""
+        order = cascade(slot)
+        for name, table in (("角色", cfg.models), ("全局", self.defaults())):
+            for key in order:
+                if selected := table.get(key):
+                    return selected, name + (
+                        "默认"
+                        if key == "text"
+                        else "后台"
+                        if key == "background"
+                        else "单独设置"
+                    )
+        return "", "跟随实际会话"
+
+    def choices(self, *, integrated: bool = False) -> Row:
+        """Publish capabilities without sharing any provider connection parameters."""
+        items = self.catalog()
+        if integrated:
+            live = bool(breeze_api(self.context))
+            items.append(
+                {
+                    "id": BREEZE_MODEL,
+                    "title": "BreezeTTS",
+                    "kind": "tts",
+                    "model": "BreezeTTS",
+                    "vision": False,
+                    "disabled": not live,
+                    "description": "使用 BreezeTTS 的音色与语调"
+                    if live
+                    else "请启用 BreezeTTS 1.8.0 或更高版本",
+                }
+            )
+        return {
+            "items": items,
+            "slots": sorted(SLOTS),
+            "rules": {
+                s: {
+                    "order": cascade(s),
+                    "kind": s if s in KINDS else "text",
+                    "session": s not in ("embedding", "rerank"),
+                    "ids": [m["id"] for m in items if matches(m, s)],
+                }
+                for s in sorted(SLOTS)
+            },
+        }
+
+    def validate(self, previous: dict[str, str], updated: dict[str, str]) -> None:
+        """Reject new invalid selections without discarding references to disabled providers."""
+        inventory = self.catalog()
+        for key, val in updated.items():
+            if key not in SLOTS and key not in previous:
+                raise Problem("无法识别此模型用途，请刷新后再选择。")
+            if val == previous.get(key) or not val:
+                continue
+            if key == "tts" and val == BREEZE_MODEL:
+                if not breeze_api(self.context):
+                    raise Problem("请先启用 BreezeTTS 1.8.0 或更高版本。", 409)
+                continue
+            if not any(item["id"] == val and matches(item, key) for item in inventory):
+                raise Problem("服务商已停用或能力不匹配。请刷新清单并重新选择。", 409)
+
+    def policy(self, cfg: WorldConfig, slot: str) -> retries.ResolvedPolicy:
+        """Resolve each field independently across the task and its parent settings.
+
+        Args:
+            cfg: Role settings, including sparse overrides.
+            slot: Model purpose or the separate drawing service.
+
+        Returns:
+            A bounded per-provider attempt limit and optional alternative provider ID.
+        """
+        attempts = None
+        fallback = None
+        order = [*cascade(slot), "default"] if slot in SLOTS else ["default"]
+        for layer in (cfg.model_policy, self.policies()):
+            for key in order:
+                rule = layer.get(key)
+                if rule is None:
+                    continue
+                if attempts is None:
+                    attempts = rule.attempts
+                if fallback is None and key != "default":
+                    fallback = rule.fallback
+        return retries.ResolvedPolicy(attempts or 3, fallback or "")
+
+    def validate_policy(
+        self,
+        previous: dict[str, ModelRule],
+        updated: dict[str, ModelRule],
+        models: dict[str, str],
+    ) -> None:
+        """Accept only task-specific alternatives with a compatible live provider.
+
+        Args:
+            previous: Previously persisted overrides.
+            updated: Requested overrides.
+            models: Primary model selection at this level.
+
+        Raises:
+            Problem: A new configuration contains a duplicate or unsupported provider.
+        """
+        for key, rule in updated.items():
+            if key == "default":
+                if rule.fallback:
+                    raise Problem("请为各项模型用途分别选择备选模型。")
+            elif key not in SLOTS:
+                raise Problem("无法识别模型用途，请刷新后重试。")
+            elif rule.fallback and rule.fallback == models.get(key):
+                raise Problem("主模型和备选模型不能相同。")
+        self.validate(
+            {k: r.fallback for k, r in previous.items() if r.fallback},
+            {k: r.fallback for k, r in updated.items() if r.fallback and k in SLOTS},
+        )
+
+    async def select(
+        self, cfg: WorldConfig, slot: str, umo: str = "", *, override: str = ""
+    ) -> Row:
+        """Select a compatible live service including a configured alternative.
+
+        Args:
+            cfg: Current role settings.
+            slot: Model purpose.
+            umo: Verified session for the default service.
+            override: Explicit provider for a trial.
+
+        Returns:
+            Provider metadata. Unavailable primary providers consume no request.
+        """
+        try:
+            return await self._resolve(cfg, slot, umo, override=override)
+        except Problem as exc:
+            fallback = self.policy(cfg, slot).fallback
+            if (
+                exc.code != 503
+                or not fallback
+                or fallback == (override or self.configured(cfg, slot)[0])
+            ):
+                raise
+            spec = await self._resolve(cfg, slot, umo, override=fallback)
+            return {**spec, "source": "备选模型", "alternative": True}
+
+    async def request[T](
+        self,
+        cfg: WorldConfig,
+        slot: str,
+        operation: Callable[[Row], Awaitable[T]],
+        *,
+        umo: str = "",
+        override: str = "",
+        report: Row | None = None,
+    ) -> T:
+        """Run metered requests only on the primary and the explicit compatible alternative.
+
+        Args:
+            cfg: Current role settings.
+            slot: Model purpose for policy resolution.
+            operation: One metered inference with fresh local checks.
+            umo: Verified session.
+            override: Primary service for a trial.
+            report: Optional selection and attempt details.
+
+        Returns:
+            First successfully validated response.
+        """
+        policy = self.policy(cfg, slot)
+        selected = await self.select(cfg, slot, umo, override=override)
+        primary = selected["id"]
+        fallback = policy.fallback
+        candidates = {primary: selected}
+        if fallback and fallback != primary:
+            try:
+                spec = await self._resolve(cfg, slot, umo, override=fallback)
+            except Problem:
+                # An inherited text provider may lack image support. Never send it images.
+                fallback = ""
+            else:
+                candidates[fallback] = {**spec, "source": "备选模型", "alternative": True}
+
+        async def once(provider: str) -> T:
+            spec = candidates[provider]
+            if report is not None:
+                report.update(selection=spec, fallback=bool(spec.get("alternative")))
+            return await operation(spec)
+
+        return await retries.execute(
+            slot, policy.attempts, primary, fallback, once, report=report
+        )
+
+    async def _resolve(
+        self, cfg: WorldConfig, slot: str, umo: str = "", *, override: str = ""
+    ) -> Row:
+        """Use a live explicit provider or the actual target session. Never guess a context."""
+        if slot not in SLOTS:
+            raise Problem("模型用途无效。")
+        kind = slot if slot in KINDS else "text"
+        provider, source = (
+            (override, "本次试用") if override else self.configured(cfg, slot)
+        )
+        if provider == BREEZE_MODEL and kind == "tts":
+            if not breeze_api(self.context):
+                raise Problem("BreezeTTS 未启用或版本过低。", 503)
+            return {
+                "id": BREEZE_MODEL,
+                "title": "BreezeTTS",
+                "kind": "tts",
+                "model": "BreezeTTS",
+                "source": source,
+                "vision": False,
+            }
+        if not provider:
+            role_task = slot in (
+                "plan",
+                "reschedule",
+                "diary",
+                "project",
+                "feeling",
+                "persona_profile",
+                "persona_books",
+            )
+            if not umo and kind in ("tts", "stt", "text") and not role_task:
+                raise Problem(
+                    "无法确定唯一会话，请在模型与用量中指定角色默认或后台服务商。", 503
+                )
+            try:
+                async with asyncio.timeout(3):
+                    if kind == "text":
+                        if umo:
+                            provider = await self.context.get_current_chat_provider_id(umo)
+                        elif obj := await self.context.get_using_provider_async():
+                            provider = obj.meta().id
+                            source = "AstrBot 默认文本模型"
+                    elif kind in ("tts", "stt"):
+                        obj = await getattr(
+                            self.context, f"get_using_{kind}_provider_async"
+                        )(umo)
+                        if obj:
+                            provider = obj.meta().id
+            except Exception:
+                provider = ""
+        entry = next(
+            (r for r in self.catalog() if r["id"] == provider and matches(r, slot)), None
+        )
+        if not entry:
+            raise Problem("没有匹配此能力的已启用服务商。请检查会话与模型设置。", 503)
+        return {**entry, "source": source}
+
+    async def metered[T](
+        self,
+        call: usage.Call,
+        operation: Callable[[], Awaitable[T]],
+        measure: Callable[[T], usage.Usage],
+        *,
+        deadline: int = 55,
+        before: Callable[[DB], None] | None = None,
+        validate: Callable[[T], None] | None = None,
+    ) -> T:
+        """Reserve once per physical provider request, including explicitly requested trials."""
+        if self.guard():
+            raise Problem("云栖运行设置已禁止额外模型调用。", 403)
+        limit = self._limits.setdefault(call.provider, asyncio.Semaphore(2))
+        async with self._pool, limit:
+            if self.guard():
+                raise Problem("额外模型调用已暂停。", 403)
+            call = replace(call, started=clock())
+
+            def start(c: DB):
+                if before:
+                    before(c)
+                return usage.reserve(c, call)
+
+            ident = await self.db.write(start)
+            since = time.monotonic()
+            result = None
+            error = ""
+            try:
+                async with asyncio.timeout(deadline):
+                    response = await operation()
+                result = measure(response)
+                if validate:
+                    validate(response)
+                return response
+            except asyncio.CancelledError:
+                error = "cancelled"
+                raise
+            except Problem as exc:
+                error = clean_output.diagnose(exc)
+                clean_output.report(error)
+                if error.startswith("http_") or error in ("reasoning_blocked", "timeout"):
+                    raise clean_output.ModelFailure(error) from None
+                raise
+            except Exception as exc:
+                error = clean_output.diagnose(exc)
+                clean_output.report(error)
+                raise clean_output.ModelFailure(error) from None
+            finally:
+                duration = round((time.monotonic() - since) * 1000)
+                if not error:
+                    logger.debug(
+                        "Yunqi inference module=%s duration_ms=%d status=completed",
+                        call.module if call.module in SLOTS else "other",
+                        duration,
+                    )
+                elif error != "cancelled" and (
+                    count := aggregate(f"inference.{call.module}.{error}", 30)
+                ):
+                    logger.warning(
+                        "Yunqi inference failed module=%s model=%s reason=%s elapsed_ms=%d count=%d",
+                        call.module if call.module in SLOTS else "other",
+                        call.model[:120],
+                        error,
+                        duration,
+                        count,
+                    )
+                await self.db.write(
+                    lambda c: usage.settle(c, ident, result, duration, error)
+                )
+
+    async def run(
+        self,
+        w: str,
+        slot: str,
+        data: Row,
+        *,
+        contact: str = "",
+        umo: str = "",
+        epoch: int = 0,
+        trace: str = "",
+        images: list[str] | None = None,
+        trial: bool = False,
+        provider_id: str = "",
+        policy_slot: str = "",
+        report: Row | None = None,
+        instruction: str | None = None,
+        output_hint: str = "",
+        persona: str = "",
+        policy: int = 0,
+        deadline: int = 55,
+        check: Callable[[DB], None] | None = None,
+        validate_output: Callable[[Row], None] | None = None,
+    ) -> Row:
+        """Compile the exact task grammar, resolve the configured model and validate references."""
+        if slot == "vision" and (
+            not images or len(images) != len(data.get("media_refs", []))
+        ):
+            raise Problem("视觉任务需要已授权的真实图像。")
+        if slot != "vision" and images:
+            raise Problem("该任务不接收媒体。")
+
+        def prepare(c: DB):
+            b = binding(c, w, epoch or None)
+            stored, cfg = settings(c, w)
+            ctx = access(c, w, contact, clock()) if contact else None
+            scope = (
+                ctx.contact["audience_id"] if ctx and ctx.contact["kind"] == "group" else ""
+            )
+            active = self.prompts.active(c, w, scope)
+            if trial and instruction is not None:
+                active[slot] = (instruction, 0)
+            request = self.prompts.compile(slot, data, active, persona=persona)
+            if slot in ("group_line", "outreach"):
+                # A chat-style instruction must never displace the object envelope.
+                suffix = '\n只返回一个 JSON 对象 {"text":"聊天正文"}。段落换行用 JSON 转义，放弃发言时返回 {"text":""}。'
+                request = replace(
+                    request, dynamic=request.dynamic + "\n" + output_hint + suffix
+                )
+            return (
+                b,
+                cfg,
+                request,
+                ctx.version if ctx else 0,
+                (
+                    stored["security_version"],
+                    value(c, "SELECT revision FROM control WHERE id=1"),
+                ),
+            )
+
+        b, cfg, req, version, security = await self.db.read(prepare)
+
+        def before(c: DB):
+            binding(c, w, b["epoch"])
+            if (
+                settings(c, w)[0]["security_version"],
+                value(c, "SELECT revision FROM control WHERE id=1"),
+            ) != security:
+                raise Problem("设置已变化，请重新发起。", 409)
+            if contact:
+                ctx = access(c, w, contact, clock())
+                if ctx.version != (policy or version):
+                    raise Problem("权限已发生变化，本次生成已停止。", 409)
+                if not trial:
+                    for action in {
+                        "memory_followup": ["care", "memory"],
+                        "air": ["observe", "air_model"],
+                        "group_line": ["group_reply", "observe"],
+                        "expression": ["learn", "record", "reference"],
+                        "jargon": ["learn", "record", "reference"],
+                        "learning_review": ["learn", "record", "reference"],
+                        "vision": ["vision"],
+                        "voice": ["voice"],
+                        "commitment": ["analysis"],
+                        "relation": ["analysis", "relation"],
+                        "contact_profile": ["learn", "relation", "record", "reference"],
+                        "progress": ["analysis"],
+                    }.get(slot, []):
+                        ctx.require(action)
+            if check:
+                check(c)
+
+        async def attempt(spec: Row) -> Row:
+            logger.debug(
+                "Yunqi inference route module=%s model=%s source=%s images=%d",
+                slot,
+                spec["model"][:120],
+                spec["source"],
+                len(images or []),
+            )
+            output = {
+                "plan": 8192,
+                "persona_profile": 6144,
+                "persona_books": 4096,
+            }.get(slot, 2048)
+            call = usage.Call(
+                w,
+                slot,
+                spec["id"],
+                spec["model"],
+                clock(),
+                req.estimate,
+                output,
+                contact,
+                "trial" if trial else "plugin",
+                req.version,
+                trace,
+            )
+
+            async def invoke():
+                return await self.context.llm_generate(
+                    chat_provider_id=spec["id"],
+                    system_prompt=req.fixed,
+                    prompt=req.dynamic,
+                    image_urls=images or [],
+                    request_max_retries=1,
+                    max_tokens=call.output,
+                )
+
+            parsed = {}
+
+            def validate(resp: Any):
+                text = getattr(resp, "completion_text", None)
+                if getattr(resp, "role", "assistant") == "err":
+                    raise clean_output.ModelFailure(clean_output.diagnose(text or ""))
+                if getattr(resp, "tools_call_name", None):
+                    raise clean_output.ModelFailure("format")
+                try:
+                    content = parse(slot, clean_output.checked_text(text), data)
+                except clean_output.ModelFailure:
+                    raise
+                except Problem as exc:
+                    if exc.code != 422:
+                        raise
+                    raise clean_output.ModelFailure("format") from None
+
+                # JSON escapes can hide a standalone receipt until after schema validation.
+                def inspect_field(field):
+                    if isinstance(field, dict):
+                        return {key: inspect_field(value) for key, value in field.items()}
+                    if isinstance(field, list):
+                        return [inspect_field(value) for value in field]
+                    if isinstance(field, str) and (
+                        "已送达主动消息" in field or "正文输出为空" in field
+                    ):
+                        return clean_output.checked_text(field)
+                    return field
+
+                parsed.update(inspect_field(content))
+                if validate_output:
+                    try:
+                        validate_output(parsed)
+                    except clean_output.ModelFailure:
+                        raise
+                    except Problem as exc:
+                        if exc.code != 422:
+                            raise
+                        raise clean_output.ModelFailure("format") from None
+                # A valid empty text is an intentional abstention for a proactive
+                # line. Retrying it could turn a deliberate skip into a message.
+                if slot in ("moment", "memory_followup") and not parsed["text"].strip():
+                    raise clean_output.ModelFailure("empty")
+
+            await self.metered(
+                call,
+                invoke,
+                usage.normalize_usage,
+                deadline=max(deadline, 120) if slot == "plan" and not trial else deadline,
+                before=before,
+                validate=validate,
+            )
+            return parsed
+
+        return await self.request(
+            cfg,
+            policy_slot if trial and policy_slot else slot,
+            attempt,
+            umo=umo,
+            override=provider_id if trial else "",
+            report=report,
+        )
+
+    async def semantic(
+        self,
+        w: str,
+        cfg: WorldConfig,
+        query: str,
+        docs: list[Row],
+        contact: str,
+        epoch: int,
+        policy: int,
+    ) -> list[str]:
+        """Use the host embedding provider and optional reranker only for approved world-book entries."""
+        if (
+            not docs
+            or not query
+            or not (
+                self.configured(cfg, "embedding")[0]
+                or self.policy(cfg, "embedding").fallback
+            )
+        ):
+            return []
+
+        def before(c: DB):
+            binding(c, w, epoch)
+            ctx = access(c, w, contact, clock())
+            ctx.require("semantic")
+            ctx.require("reference")
+            ctx.require("record")
+            if ctx.version != policy:
+                raise Problem("资料授权已变更。", 409)
+
+        docs = docs[:24]
+        texts = [r["title"] + " " + r["body"][:500] for r in docs]
+
+        async def embed(spec: Row) -> tuple[list[float], list[list[float]]]:
+            # Provider vectors may have different dimensions and coordinate systems.
+            obj = self.context.get_provider_by_id(spec["id"])
+            keys = [
+                digest(
+                    w,
+                    epoch,
+                    contact,
+                    policy,
+                    spec["id"],
+                    spec["model"],
+                    r["id"],
+                    r["revision"],
+                )
+                for r in docs
+            ]
+            now = time.monotonic()
+            vectors = {
+                i: self._vectors[k][1]
+                for i, k in enumerate(keys)
+                if k in self._vectors and self._vectors[k][0] > now
+            }
+            missing = [i for i in range(len(keys)) if i not in vectors]
+            payload = [query[:300], *(texts[i] for i in missing)]
+
+            def validate(vec):
+                if (
+                    not vec
+                    or len(vec) != len(payload)
+                    or not vec[0]
+                    or any(
+                        len(v) != len(vec[0]) or not all(math.isfinite(x) for x in v)
+                        for v in vec
+                    )
+                ):
+                    raise clean_output.ModelFailure("format")
+
+            result = await self.metered(
+                usage.Call(
+                    w,
+                    "embedding",
+                    spec["id"],
+                    spec["model"],
+                    clock(),
+                    estimate("".join(payload)),
+                    contact=contact,
+                ),
+                lambda: obj.get_embeddings(payload),
+                lambda _: usage.Usage(),
+                before=before,
+                deadline=12,
+                validate=validate,
+            )
+            # A settings change during the network call must not repopulate an invalidated cache.
+            await self.db.read(before)
+            for i, v in zip(missing, result[1:], strict=True):
+                vectors[i] = v
+                self._vectors[keys[i]] = (time.monotonic() + 600, v)
+                self._vectors.move_to_end(keys[i])
+            while len(self._vectors) > 384:
+                self._vectors.popitem(last=False)
+            return result[0], [vectors[i] for i in range(len(keys))]
+
+        query_vector, vectors = await self.request(cfg, "embedding", embed)
+
+        def score(i: int) -> float:
+            a, b = query_vector, vectors[i]
+            if len(a) != len(b):
+                return -1
+            return sum(x * y for x, y in zip(a, b, strict=True)) / (
+                math.hypot(*a) * math.hypot(*b) or 1
+            )
+
+        ranks = sorted(((score(i), i) for i in range(len(docs))), reverse=True)
+        best = [i for similarity, i in ranks[:6] if similarity >= 0.7]
+        if best and (
+            self.configured(cfg, "rerank")[0] or self.policy(cfg, "rerank").fallback
+        ):
+            selected = [texts[i] for i in best]
+
+            async def rerank(spec: Row):
+                ranker = self.context.get_provider_by_id(spec["id"])
+
+                def validate(items):
+                    if not items or any(
+                        type(r.index) is not int or not 0 <= r.index < len(selected)
+                        for r in items
+                    ):
+                        raise clean_output.ModelFailure("format")
+
+                return await self.metered(
+                    usage.Call(
+                        w,
+                        "rerank",
+                        spec["id"],
+                        spec["model"],
+                        clock(),
+                        estimate(query + "".join(selected)),
+                        contact=contact,
+                    ),
+                    lambda: ranker.rerank(query, selected, top_n=3),
+                    lambda _: usage.Usage(),
+                    before=before,
+                    deadline=10,
+                    validate=validate,
+                )
+
+            output = await self.request(cfg, "rerank", rerank)
+            best = [best[r.index] for r in output]
+        return [docs[i]["id"] for i in best[:3]]
+
+    def clear(self) -> None:
+        """Evict derived private vectors on policy changes."""
+        self._vectors.clear()

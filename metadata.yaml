@@ -1,0 +1,22 @@
+name: astrbot_plugin_yunqi
+author: 清蒸云鸭
+license: AGPL-3.0-only
+version: "1.1.15"
+display_name: 云栖
+desc: 按人设管理角色日程、私聊与群聊。支持主动联系、话题延续、表达与黑话学习、消息分段、语音、绘图和 QQ 空间图文动态。
+short_desc: 主动消息、角色日程、表达与黑话学习、图文动态
+category: ai_context
+repo: https://github.com/WhiteCloudOL/astrbot_plugin_yunqi
+social_link: https://github.com/WhiteCloudOL
+links:
+  homepage: https://github.com/WhiteCloudOL/astrbot_plugin_yunqi
+  issues: https://github.com/WhiteCloudOL/astrbot_plugin_yunqi/issues
+  documentation: https://github.com/WhiteCloudOL/astrbot_plugin_yunqi/blob/main/README.md
+tags: [主动消息, 角色生活, 日程, 世界书, 云笺]
+astrbot_version: ">=4.30.5"
+support_platforms: [aiocqhttp, telegram, discord, slack, lark, kook, qq_official, qq_official_webhook, wecom, weixin_oc, dingtalk, satori, line, matrix, mattermost, misskey]
+views:
+  - name: dashboard
+    target: plugin_page
+    title: 云栖
+    description: 管理角色日程、主动消息、用户与群聊、表达学习和作品

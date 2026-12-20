@@ -1,0 +1,355 @@
+"""Cross-layer checks for consent, review races and cached language selection."""
+
+import asyncio
+from contextlib import closing
+from dataclasses import replace
+from shutil import copyfile
+
+import pytest
+
+from yunqi.domain.core import Conflict, Incoming, Problem, Target, clock, pack, uid
+from yunqi.domain.outputs import parse
+from yunqi.domain.policy import access
+from yunqi.services import bindings, conversation, learning, lexicon, people
+from yunqi.services.prompts import Prompts
+from yunqi.storage.database import MIGRATIONS, Database, migrate, value
+from yunqi.web import views
+
+TARGET = Target("local", "demo", "channel", "bot", "stable", "云")
+
+
+def _ingest(c, text, at, user="a"):
+    incoming = Incoming(
+        TARGET, "channel:FriendMessage:" + user, user, "访客", "", "", uid(), at, text
+    )
+    scope = people.ingest(c, incoming)
+    assert scope
+    conversation.arrived(c, scope, incoming)
+    return scope, incoming
+
+
+def test_upgrade_keeps_rejected_senses_blocked(tmp_path):
+    """Deduplicate older rejections even if spacing and punctuation have changed."""
+    now = clock()
+    old = tmp_path / "legacy"
+    old.mkdir()
+    for sql in MIGRATIONS.glob("*.sql"):
+        if int(sql.name[:3]) < 19:
+            copyfile(sql, old / sql.name)
+    path = tmp_path / "yunqi.sqlite"
+    with closing(migrate(path, old)) as c:
+        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        # Seed only the old identity rows. The current conversation hook needs
+        # the primary-user view added after this fixture's schema version.
+        s = people.ingest(
+            c,
+            Incoming(
+                TARGET,
+                "channel:FriendMessage:a",
+                "a",
+                "访客",
+                "",
+                "",
+                uid(),
+                now,
+                "今天开窑",
+            ),
+        )
+        assert s
+        c.execute(
+            """INSERT INTO phrase VALUES(?,?,?,'jargon','开窑','发布 新画。','','','disabled',0.8,NULL,?,1)""",
+            (w, uid(), s.audience, now),
+        )
+    with closing(migrate(path)) as c:
+        same = learning.Phrase(
+            audience=s.audience, kind="jargon", term="开窑", meaning="发布新画"
+        )
+        with pytest.raises(Problem, match="已有相同条目"):
+            learning.save(c, w, same, now, automatic=True)
+        assert value(c, "SELECT state FROM phrase") == "disabled"
+
+
+def test_group_switches_and_withdrawal_keep_manual_entries(tmp_path):
+    """Filter learned senses before disambiguation and retain authored group rules."""
+    now = clock()
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        s = people.ingest(
+            c,
+            Incoming(
+                TARGET,
+                "channel:GroupMessage:g",
+                "a",
+                "访客",
+                "g",
+                "画室",
+                uid(),
+                now,
+                "谢谢，画稿开窑了",
+            ),
+        )
+        assert s and s.member
+        ids = []
+        for kind, term, meaning, trigger in (
+            ("jargon", "开窑", "发布新画", "画稿"),
+            ("expression", "道谢", "用叠词道谢", "谢谢"),
+            ("jargon", "开窑", "查看游戏抽取结果", "游戏"),
+        ):
+            item = learning.Phrase(
+                audience=s.audience,
+                kind=kind,
+                term=term,
+                meaning=meaning,
+                triggers=[trigger],
+                state="use",
+                confidence=0.9,
+            )
+            ids.append(learning.save(c, w, item, now))
+        c.executemany(
+            "INSERT INTO evidence_link VALUES(?,?,?,?,?)",
+            [(w, ident, s.subject, uid(), now) for ident in ids[:2]],
+        )
+        cache = lexicon.Catalog()
+
+        def match():
+            ctx = access(c, w, s.subject, now)
+            return {
+                r[0]
+                for r in lexicon.select(
+                    c, ctx, "谢谢，画稿开窑了", now, s.generation, cache
+                )
+            }
+
+        assert match() == set(ids[:2])
+        c.execute(
+            "UPDATE world_settings SET settings=json_set(settings,'$.study.jargon',json('false'))"
+        )
+        assert match() == set(ids[1:])
+        c.execute(
+            "UPDATE world_settings SET settings=json_set(settings,'$.study.expression',json('false'))"
+        )
+        assert match() == {ids[2]}
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=s.contact,
+                revision=access(c, w, s.contact, now).contact["revision"],
+                permissions={"learn": {"effect": "deny"}},
+            ),
+            now,
+        )
+        assert [r[0] for r in c.execute("SELECT id FROM phrase")] == [ids[2]]
+
+
+def test_qq_group_wake_collects_only_clean_self_mentions_and_expires_idle_text(tmp_path):
+    """Accept a group addressed to the bot without retaining other users' mentions."""
+    now = clock()
+    target = replace(TARGET, platform="aiocqhttp", bot_account="987654")
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w = bindings.create(c, target, "", "Asia/Shanghai", now - 120)
+        learner = learning.Learning(None, None)
+        inc = Incoming(
+            target,
+            "channel:GroupMessage:g",
+            "a",
+            "访客",
+            "g",
+            "画室",
+            uid(),
+            now,
+            "画稿开窑了",
+            mentions=(target.bot_account,),
+        )
+        s = people.ingest(c, inc)
+        options = access(c, w, s.subject, now).config.study
+        for unsafe in (
+            replace(inc, mentions=(target.bot_account, "123456")),
+            replace(inc, text="@群友 画稿开窑了"),
+            replace(inc, quoted=True),
+        ):
+            learner.collect(s, unsafe, options)
+        assert not learner.samples
+        learner.collect(s, inc, options)
+        assert len(learner.samples) == 1
+        learner.expire(now + 86400)
+        assert not learner.samples
+
+
+def test_review_is_atomic_and_changes_immediately_affect_recall(tmp_path):
+    """Reject stale bulk edits and remove corrected or expired words from a hot cache."""
+    now = clock()
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        s, inc = _ingest(c, "今晚画稿能开窑吗", now)
+
+        def phrase(meaning, cue):
+            return learning.Phrase(
+                audience=s.audience,
+                kind="jargon",
+                term="开窑",
+                meaning=meaning,
+                triggers=[cue],
+                expires=now + 60,
+            )
+
+        ids = [
+            learning.save(c, w, phrase("发布新画", "画稿"), now),
+            learning.save(c, w, phrase("查看游戏抽取结果", "游戏"), now),
+        ]
+        cache = lexicon.Catalog()
+
+        def select(t, at=now):
+            return [
+                entry[2]["meaning"]
+                for entry in lexicon.select(
+                    c, access(c, w, s.subject, at), t, at, s.generation, cache
+                )
+            ]
+
+        assert not select(inc.text)
+        stale = learning.ReviewBatch(
+            items=[{"id": ids[0], "revision": 1}, {"id": ids[1], "revision": 2}],
+            action="accept",
+        )
+        with pytest.raises(Conflict):
+            learning.review(c, w, stale, now)
+        assert value(c, "SELECT count(*) FROM phrase WHERE state='pending'") == 2
+        stale.items[1].revision = 1
+        learning.review(c, w, stale, now)
+        assert not select("开窑")
+        assert select(inc.text) == ["发布新画"]
+        t = conversation.prepare(c, s, inc, Prompts(), now=now)
+        assert t and "发布新画" in conversation.inject(
+            c, t, "demo", "local", now, catalog=cache
+        )
+        page = views.library(c, w, "phrases", views.ListQuery(q="发布新画"))
+        assert page["summary"]["hits"] == 1 and page["items"][0]["review"] == "human"
+        edit = phrase("公开新作品", "画稿")
+        edit.id, edit.revision, edit.state, edit.confidence = ids[0], 2, "use", 0.95
+        learning.save(c, w, edit, now)
+        assert select(inc.text) == ["公开新作品"] and not select(inc.text, now + 61)
+        other, _ = _ingest(c, inc.text, now + 2, "b")
+        assert not lexicon.select(
+            c, access(c, w, other.subject, now), inc.text, now, other.generation, cache
+        )
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_learning_is_scoped_and_never_overwrites_a_human_decision(tmp_path, automatic):
+    """Queue evidence first, keep uncertain items pending and respect source withdrawal."""
+
+    async def scenario():
+        db = Database(tmp_path)
+        await db.open()
+        now = clock()
+        try:
+            w = await db.write(
+                lambda c: bindings.create(c, TARGET, "", "Asia/Shanghai", now - 200)
+            )
+            if automatic:
+                await db.write(
+                    lambda c: (
+                        c.execute(
+                            """UPDATE world_settings SET settings=json_set(settings,'$.study.review','model') WHERE world_id=?""",
+                            (w,),
+                        ).rowcount
+                    )
+                )
+
+            class Local:
+                async def run(self, world, slot, data, **kw):
+                    await db.read(kw["check"])
+                    if slot == "expression":
+                        output = {
+                            "items": [
+                                {
+                                    "refs": ["m0", "m1", "m2"],
+                                    "situation": "完成作品",
+                                    "style": "用烧陶比喻交稿",
+                                    "avoid": "正式场合",
+                                    "triggers": ["交稿"],
+                                }
+                            ]
+                        }
+                    elif slot == "jargon":
+                        assert data["term"] == "开窑"
+                        output = {
+                            "senses": [
+                                {
+                                    "meaning": "公开作品",
+                                    "refs": ["m0", "m2"],
+                                    "status": "tentative",
+                                }
+                            ]
+                        }
+                    else:
+                        assert slot == "learning_review" and automatic
+                        first = await db.read(
+                            lambda c: value(
+                                c, "SELECT id FROM phrase WHERE kind='expression'"
+                            )
+                        )
+                        await db.write(
+                            lambda c: learning.review(
+                                c,
+                                w,
+                                learning.ReviewBatch(
+                                    items=[{"id": first, "revision": 1}], action="reject"
+                                ),
+                                now,
+                            )
+                        )
+                        output = {
+                            "items": [
+                                {
+                                    "ref": key,
+                                    "decision": "use",
+                                    "reason": "语境一致",
+                                    "confidence": 0.91,
+                                }
+                                for key, _ in data["candidates"]
+                            ]
+                        }
+                    return parse(slot, pack(output), data)
+
+            learner = learning.Learning(db, Local())
+            entries = []
+            for i, text in enumerate(
+                (
+                    "宣布今天「开窑」",
+                    "交稿完了好轻松",
+                    "这套新图也开窑了",
+                    "还剩几张稿子",
+                    "成品比预期好看",
+                    "明天再整理画稿",
+                )
+            ):
+                scope, inc = await db.write(
+                    lambda c, x=text, t=now - 170 + i * 33: _ingest(c, x, t)
+                )
+                opts = await db.read(
+                    lambda c, s=scope: access(c, w, s.subject, now).config.study
+                )
+                entries = learner.collect(scope, inc, opts)
+            assert len(entries) == 6
+            await learner.learn(scope, entries)
+            result = await db.read(
+                lambda c: views.library(c, w, "phrases", views.ListQuery())
+            )
+            assert result["summary"]["pending"] == (0 if automatic else 2)
+            states = {r["kind"]: r["state"] for r in result["items"]}
+            assert states == (
+                {"expression": "disabled", "jargon": "use"}
+                if automatic
+                else {"expression": "pending", "jargon": "pending"}
+            )
+            assert "宣布今天" not in pack(result)
+            await db.write(
+                lambda c: people.consent(c, w, scope.subject, "learn", False, now)
+            )
+            assert await db.read(lambda c: value(c, "SELECT count(*) FROM phrase")) == 0
+        finally:
+            await db.close()
+
+    asyncio.run(scenario())

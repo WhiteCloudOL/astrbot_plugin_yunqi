@@ -1,0 +1,338 @@
+"""Short regressions for the authorization, delivery, upgrade and metering boundaries."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from yunqi.domain.core import Incoming, Problem, Target, uid, zone
+from yunqi.domain.decisions import assess, job_row
+from yunqi.domain.outputs import Outcome
+from yunqi.domain.policy import access, address
+from yunqi.domain.settings import Address, Permission, Relation
+from yunqi.jobs import leases
+from yunqi.services import (
+    bindings,
+    conversation,
+    initiative,
+    life,
+    media,
+    outreach,
+    people,
+    usage,
+)
+from yunqi.services.prompts import Prompts
+from yunqi.storage.database import MIGRATIONS, migrate, restore_file, value
+from yunqi.web import views
+
+TARGET = Target("source", "local", "instance", "bot", "stable", "云")
+NOON = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+
+
+@pytest.fixture
+def world(tmp_path: Path):
+    """Provide a fresh SQLite world without starting a host or a transport."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        yield c, bindings.create(c, TARGET, "", "Asia/Shanghai", NOON)
+
+
+def receive(c, text="", *, at=NOON, group="", user="one"):
+    """Record an ordinary arrival, keeping the same account across distinct audiences."""
+    route = "GroupMessage:" + group if group else "FriendMessage:" + user
+    inc = Incoming(TARGET, "instance:" + route, user, "访客", group, group, uid(), at, text)
+    scope = people.ingest(c, inc)
+    assert scope
+    conversation.arrived(c, scope, inc)
+    return scope, inc
+
+
+def test_scoped_preferences_and_member_refusal(world):
+    """One account's private name and member permissions must never leak to another room."""
+    c, w = world
+    private, _ = receive(c)
+    group_a, a = receive(c, "你好", group="甲")
+    group_b, _ = receive(c, "你好", group="乙")
+    assert private.person == group_a.person == group_b.person
+    for s, name in ((private, "私下的昵称"), (group_a, "甲组同学"), (group_b, "乙组同学")):
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=s.subject,
+                revision=1,
+                address=Address(mode="custom", preferred=name),
+            ),
+            NOON,
+        )
+    people.consent(c, w, group_a.subject, "mention", False, NOON)
+    ctx = access(c, w, group_a.subject, NOON)
+    people.edit(
+        c,
+        w,
+        people.Edit(
+            contact=group_a.subject,
+            revision=ctx.contact["revision"],
+            permissions={"mention": Permission(effect="allow")},
+        ),
+        NOON,
+    )
+    a_ctx = access(c, w, group_a.subject, NOON)
+    assert a_ctx.effects["mention"]["source"] == "本人拒绝"
+    assert address(c, access(c, w, group_b.subject, NOON))["name"] == "乙组同学"
+    s, a = receive(c, a.text, group="甲")
+    turn = conversation.prepare(c, s, a, Prompts())
+    assert turn.payload["address"] == "甲组同学"
+    assert "私下的昵称" not in str(turn.payload)
+
+
+def test_rescheduled_activity_waits_for_material_and_hands_off(world):
+    """A direct answer with an approved image closes only the intended audience's promise."""
+    c, w = world
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    s, _ = receive(c, "选青白色")
+    activity = life.Event(
+        title="陶杯出窑",
+        start=NOON + 600,
+        end=NOON + 1200,
+        facts="青白釉",
+        visibility="public",
+    )
+    event = life.event(c, w, activity, NOON)
+    plan = outreach.Plan(
+        contact=s.contact,
+        topic="陶杯出窑后给你看",
+        event=event,
+        start=NOON + 1200,
+        end=NOON + 14400,
+        shared="私下选了青白色",
+        needs_image=True,
+    )
+    jid = outreach.arrange(c, w, plan, NOON, source="self")
+    life.event(
+        c,
+        w,
+        activity.model_copy(update={"id": event, "revision": 1, "end": NOON + 2400}),
+        NOON + 60,
+    )
+    life.advance(c, NOON + 1300)
+    assert assess(c, job_row(c, w, jid), NOON + 1300).code == "progress"
+    receive(c, "我在开会", at=NOON + 2350)
+    life.advance(c, NOON + 2400)
+    assert assess(c, job_row(c, w, jid), NOON + 2401).code == "busy"
+    assert assess(c, job_row(c, w, jid), NOON + 6000).code == "asset"
+    art = media.Asset(title="出窑图", visibility="contact", event=event, contact=s.contact)
+    aid = media.save_asset(
+        c,
+        w,
+        art,
+        NOON + 6010,
+        file={"hash": "a" * 64, "width": 32, "height": 32, "size": 120},
+    )
+    with pytest.raises(Problem):
+        media.public_source(c, w, "", aid, NOON + 6020)
+    prompts = Prompts()
+    a, i = receive(c, "陶杯出窑了吗，给我看看", at=NOON + 6050)
+    turn = conversation.prepare(c, a, i, prompts)
+    assert turn.subjects == [jid] and turn.payload["shared"] == plan.shared
+    turn.picture = aid
+    conversation.sent(c, turn, "陶杯出窑啦，给你看！", NOON + 6060, image=True)
+    assert not leases.claim(c, w, jid, NOON + 7000)
+    assert job_row(c, w, jid)["reason"] == "already_mentioned"
+    life.note(
+        c,
+        w,
+        life.Note(
+            kind="mood",
+            title="私下的感受",
+            body="被朋友悄悄送了礼物",
+            at=NOON + 6999,
+            expires_at=NOON + 8000,
+        ),
+    )
+    b, inc = receive(c, "陶杯出窑了吗", group="手作", user="two", at=NOON + 7001)
+    other = conversation.prepare(c, b, inc, prompts)
+    assert other.payload["life"]["activity"] == "陶杯出窑"
+    assert "mood" not in other.payload and "悄悄送了礼物" not in str(other.payload)
+    assert plan.shared not in str(other.payload) and not other.subjects
+    life.event(
+        c,
+        w,
+        life.Event(
+            title="整理设计草图", facts="还在保密的纹样", start=NOON + 7100, end=NOON + 7700
+        ),
+        NOON + 7001,
+    )
+    life.advance(c, NOON + 7700)
+    b, inc = receive(c, "设计草图怎么样了", group="手作", user="two", at=NOON + 7800)
+    assert "保密的纹样" not in str(conversation.prepare(c, b, inc, prompts).payload)
+
+
+def test_only_a_matching_reply_closes_a_promise(world):
+    """An incidental completion word in an unrelated reply cannot settle a promise."""
+    c, w = world
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    s, _ = receive(c, "喜欢陶杯")
+    plan = outreach.Plan(contact=s.contact, topic="陶杯上釉", start=NOON, end=NOON + 3600)
+    jid = outreach.arrange(c, w, plan, NOON, source="self")
+    s, inc = receive(c, "陶杯上釉了吗？", at=NOON + 10)
+    turn = conversation.prepare(c, s, inc, Prompts())
+    assert turn.subjects == [jid]
+    conversation.sent(c, turn, "刚刚下班，外面天气好了。", NOON + 12)
+    assert job_row(c, w, jid)["reason"] == "chat_takeover"
+    s, inc = receive(c, "陶杯上釉的进展呢？", at=NOON + 20)
+    turn = conversation.prepare(c, s, inc, Prompts())
+    conversation.sent(c, turn, "做好啦！", NOON + 22)
+    assert job_row(c, w, jid)["reason"] == "already_mentioned"
+
+
+def test_completed_step_nominates_one_subscriber_and_revocation_wins(world):
+    """A predicted step must not leak into chat or become a broadcast during catch-up."""
+    c, w = world
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    a, _ = receive(c)
+    receive(c, user="other")
+    people.consent(c, w, a.contact, "daily", True, NOON)
+    people.update_relation(
+        c,
+        access(c, w, a.contact, NOON).contact,
+        Relation(familiarity=60, trust=60, shared=60),
+        NOON,
+    )
+    project = life.project(c, w, life.Project(title="围巾"), NOON)
+    for index, title in enumerate(("织花边", "收针")):
+        start = NOON + 900 * (index + 1)
+        step = life.Event(
+            title=title,
+            project=project,
+            share=True,
+            importance=75 + index * 10,
+            start=start,
+            end=start + 600,
+        )
+        life.event(
+            c, w, step, NOON, outcome=Outcome(result="织出了新的雪花纹", topic=title)
+        )
+    life.advance(c, NOON + 950)
+    assert not value(c, "SELECT 1 FROM life_event WHERE facts!=''")
+    assert not value(c, "SELECT 1 FROM share_intent")
+    now = NOON + 2550
+    life.advance(c, now)
+    initiative.consider(c, now)
+    initiative.consider(c, now)
+    assert value(c, "SELECT count(*) FROM job") == 1
+    assert (
+        value(c, "SELECT reason FROM share_intent WHERE job_id IS NULL")
+        == "similar_pending"
+    )
+    jid = value(c, "SELECT job_id FROM share_intent WHERE job_id IS NOT NULL")
+    job = job_row(c, w, jid)
+    assert job["contact_id"] == a.contact and job["topic"] == "收针"
+    assert assess(c, job, now).allowed
+    people.consent(c, w, a.contact, "daily", False, now + 1)
+    assert not leases.claim(c, w, jid, now + 2)
+    assert job_row(c, w, jid)["state"] == "cancelled"
+
+
+def test_submission_right_survives_interruption(world):
+    """Quiet hours, stale generation, concurrent claims and restart must preserve at-most-once."""
+    c, w = world
+    s, _ = receive(c)
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    late = NOON + 11 * 3600
+    awake = NOON + 21 * 3600
+    plan = outreach.Plan(
+        contact=s.contact,
+        topic="出门带伞",
+        start=late,
+        end=awake + 7200,
+        approved_text="记得带伞",
+    )
+    jid = outreach.arrange(c, w, plan, NOON, source="self")
+    assert not leases.claim(c, w, jid, late) and job_row(c, w, jid)["reason"] == "quiet"
+    old = leases.claim(c, w, jid, awake)
+    assert old and not leases.claim(c, w, jid, awake)
+    receive(c, "你好呀", at=awake + 1)
+    assert not leases.reserve(c, old, awake + 2)
+    live = leases.claim(c, w, jid, awake + 700)
+    assert live and leases.reserve(c, live, awake + 701)
+    leases.recover(c, awake + 702)
+    assert job_row(c, w, jid)["phase"] == "unknown"
+    assert views.job(c, w, jid, awake + 703)["submission"] is None
+    assert not leases.claim(c, w, jid, awake + 703)
+    assert value(c, "SELECT count(*) FROM outbox") == 1
+
+
+def test_upgrade_rename_stage_and_restore(tmp_path: Path):
+    """Keep stable records on a rename and isolate a new target. Restores never enable sending."""
+    path = tmp_path / "yunqi.sqlite"
+    old = tmp_path / "old"
+    old.mkdir()
+    for src in sorted(MIGRATIONS.glob("*.sql"))[:4]:
+        (old / src.name).write_bytes(src.read_bytes())
+    migrate(path, old).close()
+    with closing(migrate(path)) as c:
+        assert next((tmp_path / "backups").glob("upgrade-*.sqlite"))
+        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOON)
+        c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+        s, _ = receive(c)
+        jid = outreach.arrange(
+            c,
+            w,
+            outreach.Plan(
+                contact=s.contact, topic="日落", start=NOON + 500, end=NOON + 7200
+            ),
+            NOON,
+            source="self",
+        )
+        renamed = replace(TARGET, persona_name="云朵")
+        bindings.rename(c, bindings.binding(c, w), renamed, NOON + 1)
+        assert bindings.binding(c, w, 2)["persona_name"] == "云朵"
+        assert job_row(c, w, jid)["epoch"] == 2
+        target = replace(renamed, bot_account="other")
+        impact = bindings.preview(c, w, target, 2, "")
+        new = bindings.stage(
+            c, w, target, 2, "", ["profile", "life"], impact["stamp"], NOON + 2
+        )
+        assert value(c, "SELECT count(*) FROM route WHERE world_id=?", (new,)) == 0
+        assert job_row(c, w, jid)["state"] == "cancelled"
+        assert bindings.restore(c, new, 1, NOON + 3) == w
+        bindings.activate(c, w, 3, renamed, NOON + 4)
+        assert bindings.binding(c, w, 4)["state"] == "active"
+        with closing(sqlite3.connect(tmp_path / "backups" / "test.sqlite")) as dest:
+            c.backup(dest)
+        people.erase(c, w, s.contact, 1, NOON + 5)
+    restore_file(tmp_path, "test.sqlite")
+    with closing(migrate(path)) as c:
+        assert bindings.binding(c, w, editable=False)["state"] == "review"
+        assert value(c, "SELECT hidden FROM contact WHERE id=?", (s.contact,)) == 1
+        assert not value(c, "SELECT count(*) FROM world_settings WHERE delivery=1")
+        assert not c.execute("PRAGMA foreign_key_check").fetchone()
+
+
+def test_atomic_quota_and_stable_prompt(world):
+    """Unknown cache reads stay unknown and concurrent requests cannot overspend a cap."""
+    c, w = world
+    call = usage.Call(w, "outreach", "provider", "model", NOON, 50, 10)
+    assert usage.quotas(c, w, NOON) == []
+    ident = usage.reserve(c, call)
+    measure = usage.normalize_usage({"usage": {"input_tokens": 52, "output_tokens": 5}})
+    assert measure.cached is None and measure.cache_state == "unknown"
+    usage.settle(c, ident, measure, 3)
+    usage.save_quota(c, w, usage.Quota(dimension="world", cap=120), NOON)
+    ident = usage.reserve(c, call)
+    with pytest.raises(usage.BudgetExceeded):
+        usage.reserve(c, call)
+    usage.settle(c, ident, usage.Usage(50, 7, 32, "reported"), 10)
+    assert usage.quotas(c, w, NOON)[0]["used"] == 114
+    usage.save_quota(c, w, usage.Quota(dimension="module", selector="timing", cap=0), NOON)
+    with pytest.raises(usage.BudgetExceeded):
+        usage.reserve(c, replace(call, module="timing", estimate=1, output=1))
+    p = Prompts()
+    templates = p.active(c, w)
+    sample = {"kind": "daily", "progress": "第一条", "last_turn": "还在忙"}
+    first = p.compile("timing", sample, templates)
+    second = p.compile("timing", {**sample, "last_turn": "已空闲"}, templates)
+    assert first.fixed == second.fixed and first.dynamic != second.dynamic

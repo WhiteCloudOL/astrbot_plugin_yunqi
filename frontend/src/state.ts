@@ -1,0 +1,545 @@
+import {
+  computed,
+  nextTick,
+  onBeforeUnmount,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from "vue";
+
+export type Row = Record<string, any>;
+export type World = {
+  id: string;
+  epoch: number;
+  label: string;
+  persona_name: string;
+  adapter: string;
+  account: string;
+  platform: string;
+  group_key: string;
+  timezone: string;
+  state: string;
+  delivery: number;
+  pause_until: number;
+  revision: number;
+  follow_rename: number;
+  avatar_key?: string;
+  channels?: Row[];
+  sessions?: number;
+  recent?: number;
+};
+export type Target = {
+  id: string;
+  profile?: boolean;
+  platform: string;
+  adapter: string;
+  account: string;
+  persona: string;
+  current: boolean;
+  groups: string[];
+};
+interface Bridge {
+  ready(): Promise<{ isDark: boolean }>;
+  onContext(cb: (context: { isDark: boolean }) => void): () => void;
+  apiPost(endpoint: string, body: Row): Promise<Row>;
+  upload(endpoint: string, file: File): Promise<Row>;
+  download(endpoint: string, params: Row, filename: string): Promise<unknown>;
+}
+declare global {
+  interface Window {
+    AstrBotPluginView: Bridge;
+  }
+}
+export const bridge = () => window.AstrBotPluginView;
+export const titles: Record<string, string> = {
+  today: "今天",
+  outreach: "主动消息",
+  policy: "联系策略",
+  decisions: "决定记录",
+  people: "用户与群聊",
+  calendar: "日程与兴趣",
+  journal: "日记与物品",
+  persona: "角色档案",
+  binding: "平台与人设",
+  books: "世界书",
+  learn: "表达与黑话",
+  works: "创作空间",
+  usage: "用量统计",
+  models: "角色模型",
+  defaults: "全局模型",
+  runtime: "运行设置",
+  limits: "限额",
+  prompts: "提示词",
+  settings: "设置",
+  messages: "消息",
+  speech: "语音",
+  primary: "主要用户",
+  drawing: "绘图服务",
+  space: "空间发布",
+  privacy: "角色能力",
+  data: "备份与诊断",
+  memory: "云笺记忆",
+};
+export const sections: Record<string, string[]> = {
+  today: ["today"],
+  outreach: ["outreach", "policy", "decisions"],
+  people: ["people"],
+  calendar: ["calendar", "journal", "persona", "binding", "books"],
+  learn: ["learn"],
+  works: ["works"],
+  usage: ["defaults", "models", "usage", "limits", "prompts"],
+  settings: [
+    "settings",
+    "messages",
+    "speech",
+    "primary",
+    "runtime",
+    "privacy",
+    "drawing",
+    "space",
+    "memory",
+    "data",
+  ],
+};
+export const state = reactive({
+  page: "today",
+  args: {} as Row,
+  visit: 0,
+  active: "",
+  worlds: [] as World[],
+  options: [] as Target[],
+  host: {} as Row,
+  loading: true,
+  ready: false,
+  error: "",
+  clock: Math.floor(Date.now() / 1000),
+  offset: 0,
+  version: 0,
+  planSeed: {} as Row,
+  pending: 0,
+  memory: "",
+  theme: "host",
+  hostDark: false,
+  compact: false,
+  narrow: false,
+  busy: 0,
+  toast: "",
+  alert: "",
+  finder: false,
+  switcher: false,
+  pause: false,
+  newPlan: false,
+});
+export const current = computed(() =>
+  state.worlds.find((w) => w.id === state.active),
+);
+export const ready = computed(() => current.value?.state === "active");
+export const zone = computed(
+  () => current.value?.timezone || state.host.timezone || "Asia/Shanghai",
+);
+export const section = computed(
+  () =>
+    Object.keys(sections).find((s) => sections[s].includes(state.page)) ||
+    "today",
+);
+export const dark = computed(
+  () => state.theme === "dark" || (state.theme === "host" && state.hostDark),
+);
+export const paused = computed(
+  () =>
+    Math.max(current.value?.pause_until || 0, state.host.global_pause || 0) >
+    state.clock,
+);
+export const FOREVER = 253402214400;
+export function snapshot() {
+  return state.active + "|" + (current.value?.epoch || 0);
+}
+export function worldTitle(w: World | undefined) {
+  return w?.label || w?.persona_name || "选择人设";
+}
+export function go(page: string, args: Row = {}) {
+  if (page === "policy" && args.id) {
+    page = "people";
+    args = { ...args, tab: "policy" };
+  }
+
+  if (!ready.value && ["models", "usage", "prompts", "limits"].includes(page))
+    page = "defaults";
+  state.finder = state.switcher = false;
+  state.args = args;
+  state.page = page;
+  state.visit++;
+  state.alert = "";
+  nextTick(() => {
+    const main = document.querySelector<HTMLElement>("#main");
+    if (navigator.userActivation?.hasBeenActive)
+      main?.focus({ preventScroll: true });
+    window.scrollTo({ top: 0, behavior: "instant" });
+  });
+}
+export function select(w: string) {
+  state.active = w;
+  state.pending = 0;
+  state.newPlan = state.pause = false;
+  state.planSeed = {};
+  go(current.value?.state === "active" ? "today" : "binding");
+}
+let timer = 0;
+export function notice(text: string) {
+  window.clearTimeout(timer);
+  state.toast = text;
+  timer = window.setTimeout(() => (state.toast = ""), 3100);
+}
+export function message(error: unknown) {
+  return error instanceof Error
+    ? error.message
+    : typeof error === "string"
+      ? error
+      : "暂时无法完成，请重试。";
+}
+export class Passed extends Error {}
+export const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+const inFlight = new Map<string, Promise<Row>>();
+export async function api(
+  operation: string,
+  params: Row = {},
+  read = false,
+): Promise<Row> {
+  const key = snapshot();
+  const body = clone({
+    world: state.active,
+    epoch: current.value?.epoch || 0,
+    params,
+  });
+  const code = operation + JSON.stringify(body);
+  const same = read && inFlight.get(code);
+  const request = same || bridge().apiPost(operation, body);
+  if (read) inFlight.set(code, request);
+  try {
+    const result = await request;
+    if (!read) inFlight.clear();
+    if (key !== snapshot()) throw new Passed();
+    if (result?.status === "error") throw new Error(result.message);
+    return result;
+  } finally {
+    if (inFlight.get(code) === request) inFlight.delete(code);
+  }
+}
+let latestSync = 0;
+export async function sync(id = state.active, refresh = false) {
+  const serial = ++latestSync;
+  const data = await api("bootstrap", { refresh }, true);
+  if (serial !== latestSync) return;
+  state.host = data;
+  state.worlds = data.worlds;
+  state.options = data.options;
+  state.memory = data.memory || "";
+  state.clock = data.now;
+  state.offset = data.now - Math.floor(Date.now() / 1000);
+  state.active =
+    state.worlds.find((w) => w.id === id)?.id ||
+    state.worlds.find((w) => w.state === "active")?.id ||
+    state.worlds.find((w) => w.state !== "retired")?.id ||
+    "";
+}
+export async function action(fn: () => Promise<unknown>, ok = "") {
+  if (state.busy) return false;
+  state.busy++;
+  state.alert = "";
+  state.toast = "";
+  try {
+    await fn();
+    if (ok) notice(ok);
+    return true;
+  } catch (error) {
+    if (!(error instanceof Passed)) {
+      state.alert = message(error);
+    }
+    return false;
+  } finally {
+    state.busy--;
+  }
+}
+export function focus(id: string) {
+  if (!id) return;
+  nextTick(() => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (state.args.focus === id) delete state.args.focus;
+    let parent = el.parentElement;
+    while (parent) {
+      if (parent.tagName === "DETAILS")
+        (parent as HTMLDetailsElement).open = true;
+      parent = parent.parentElement;
+    }
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    el.focus({ preventScroll: true });
+    el.classList.add("targeted");
+    window.setTimeout(() => el.classList.remove("targeted"), 2400);
+  });
+}
+export function useLoad(
+  task: () => Promise<Row>,
+  deps: () => unknown = () => null,
+  delay = 0,
+) {
+  const data = shallowRef<Row>();
+  const error = ref(""),
+    loading = ref(false);
+  let seq = 0,
+    timer = 0;
+  function reload(soft = true) {
+    const id = ++seq;
+    window.clearTimeout(timer);
+    if (!soft) data.value = undefined;
+    error.value = "";
+    loading.value = true;
+    timer = window.setTimeout(
+      async () => {
+        try {
+          const result = await task();
+          if (id === seq) {
+            data.value = result;
+            if (state.args.focus) focus(state.args.focus);
+          }
+        } catch (ex) {
+          if (id === seq && !(ex instanceof Passed)) {
+            error.value = message(ex);
+            if (soft && data.value) state.alert = error.value;
+          }
+        } finally {
+          if (id === seq) loading.value = false;
+        }
+      },
+      soft ? 0 : delay,
+    );
+  }
+  // Revalidate the same view in place after a save. A new scope still requires
+  // a new snapshot so editable data never belongs to the previous scope.
+  watch(
+    () => [state.version, JSON.stringify(deps())] as const,
+    (next, previous) => reload(!!previous && next[1] === previous[1]),
+    { immediate: true },
+  );
+  onBeforeUnmount(() => {
+    seq++;
+    window.clearTimeout(timer);
+  });
+  return { data, loading, error, reload };
+}
+export function useList(
+  op: string | (() => string),
+  params: () => Row = () => ({}),
+  delay = 120,
+  enabled: () => boolean = () => true,
+) {
+  const rows = shallowRef<Row[]>([]),
+    platforms = shallowRef<Row[]>([]),
+    summary = shallowRef<Row>({}),
+    end = ref(""),
+    search = ref(""),
+    loading = ref(false),
+    error = ref("");
+  let seq = 0,
+    timer = 0;
+  function load(more = false, quiet = true) {
+    if (more && (!end.value || loading.value)) return;
+    const id = ++seq;
+    window.clearTimeout(timer);
+    if (!more && !quiet) {
+      rows.value = [];
+      end.value = "";
+    }
+    error.value = "";
+    loading.value = enabled();
+    if (!loading.value) return;
+    timer = window.setTimeout(
+      async () => {
+        try {
+          const query = { ...params() };
+          if (!more && quiet && rows.value.length > (query.limit || 24))
+            query.limit = Math.max(
+              query.limit || 24,
+              Math.min(60, rows.value.length),
+            );
+          const result = await api(
+            typeof op === "string" ? op : op(),
+            {
+              q: search.value.trim(),
+              ...query,
+              after: more ? end.value : "",
+            },
+            true,
+          );
+          if (seq === id) {
+            platforms.value = result.platforms || [];
+            summary.value = result.summary || {};
+            if (more) {
+              const keys = new Set(rows.value.map((x) => x.id).filter(Boolean));
+              rows.value = [
+                ...rows.value,
+                ...result.items.filter((x: Row) => !x.id || !keys.has(x.id)),
+              ];
+            } else rows.value = result.items;
+            end.value = result.next;
+          }
+        } catch (ex) {
+          if (id === seq && !(ex instanceof Passed)) error.value = message(ex);
+        } finally {
+          if (id === seq) loading.value = false;
+        }
+      },
+      more || quiet ? 0 : delay,
+    );
+  }
+  watch(
+    () =>
+      [
+        state.version,
+        JSON.stringify([
+          search.value,
+          params(),
+          typeof op === "string" ? op : op(),
+          enabled(),
+        ]),
+      ] as const,
+    (next, previous) => load(false, !!previous && next[1] === previous[1]),
+    { immediate: true },
+  );
+  onBeforeUnmount(() => {
+    seq++;
+    window.clearTimeout(timer);
+  });
+  return reactive({
+    rows,
+    platforms,
+    summary,
+    end,
+    search,
+    loading,
+    error,
+    load,
+  });
+}
+
+const drafts = new Map<string, Row>();
+export function useDraft() {
+  const baseline = ref(""),
+    form = ref<Row>({}),
+    key = ref(""),
+    restored = ref(false);
+  const dirty = computed(() => JSON.stringify(form.value) !== baseline.value);
+  function retain() {
+    if (!key.value) return;
+    if (dirty.value) drafts.set(key.value, clone(form.value));
+    else drafts.delete(key.value);
+    if (drafts.size > 36) drafts.delete(drafts.keys().next().value!);
+  }
+  function open(id: string, value: Row, fresh = false) {
+    retain();
+    key.value = snapshot() + "|" + id;
+    baseline.value = JSON.stringify(value);
+    restored.value = !fresh && drafts.has(key.value);
+    form.value = clone(restored.value ? drafts.get(key.value)! : value);
+    if (fresh) drafts.delete(key.value);
+  }
+  function discard() {
+    if (key.value) drafts.delete(key.value);
+    baseline.value = JSON.stringify(form.value);
+    restored.value = false;
+  }
+  onBeforeUnmount(retain);
+  return reactive({ form, dirty, open, discard, restored, retain });
+}
+export const clearDrafts = () => drafts.clear();
+const formats = new Map<string, Intl.DateTimeFormat>();
+export function local(sec: number, z = zone.value) {
+  if (!sec) return "";
+  if (!formats.has(z))
+    formats.set(
+      z,
+      new Intl.DateTimeFormat("sv-SE", {
+        timeZone: z,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }),
+    );
+  return formats
+    .get(z)!
+    .format(new Date(sec * 1000))
+    .replace(" ", "T");
+}
+export function stamp(text: string, z = zone.value) {
+  if (!text) return 0;
+  const iso = text.includes("T") ? text.slice(0, 16) : text + "T00:00";
+  const want = Date.parse(iso + ":00Z");
+  if (!Number.isFinite(want)) throw new Error("日期或时间无效");
+  let result = want;
+  for (let i = 0; i < 3; i++) {
+    const seen = local(result / 1000, z);
+    if (seen === iso) return result / 1000;
+    result += want - Date.parse(seen + ":00Z");
+  }
+  throw new Error("当前时区不存在这个时间，请调整。");
+}
+export const day = (sec = state.clock, z = zone.value) =>
+  local(sec, z).slice(0, 10);
+export function shift(date: string, n: number) {
+  return new Date(Date.parse(date + "T12:00Z") + n * 86400000)
+    .toISOString()
+    .slice(0, 10);
+}
+export function time(sec: number, z = zone.value) {
+  return sec ? local(sec, z).slice(-5) : "—";
+}
+export function when(sec: number, z = zone.value) {
+  if (!sec) return "未设置";
+  if (sec >= FOREVER) return "长期";
+  const d = day(sec, z),
+    today = day(state.clock, z);
+  return (
+    (d === today
+      ? "今天"
+      : d === shift(today, 1)
+        ? "明天"
+        : d === shift(today, -1)
+          ? "昨天"
+          : d.slice(5).replace("-", "月") + "日") +
+    " " +
+    time(sec, z)
+  );
+}
+export const zoneName = (z = zone.value) =>
+  (
+    ({
+      "Asia/Shanghai": "上海时间",
+      "Asia/Tokyo": "东京时间",
+      "Asia/Hong_Kong": "香港时间",
+      "Asia/Taipei": "台北时间",
+      "America/New_York": "纽约时间",
+      "Europe/London": "伦敦时间",
+      UTC: "世界协调时",
+    }) as Record<string, string>
+  )[z] || z;
+export const amount = (n?: number | null) =>
+  n == null ? "—" : n.toLocaleString("zh-CN", { maximumFractionDigits: 3 });
+export const percent = (n?: number | null) =>
+  n == null ? "未知" : (100 * n).toFixed(1) + "%";
+export const pick = (r: Row, keys: string[]) =>
+  Object.fromEntries(
+    keys.filter((k) => r[k] !== undefined).map((k) => [k, r[k]]),
+  );
+export async function exportFile(kind: string, extra: Row = {}) {
+  const x = await api("export", {
+    kind,
+    revision: current.value?.revision,
+    confirm: true,
+    ...extra,
+  });
+  await bridge().download("file", { token: x.token }, x.name);
+}
