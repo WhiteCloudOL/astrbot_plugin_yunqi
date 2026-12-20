@@ -154,6 +154,7 @@ function apply() {
     @close="open = false"
   >
     <InheritedField
+      class="retry-field"
       title="每个模型最多尝试"
       help="次数包含首次请求。遇到 404 等无法重试的错误时，会直接切换到可用的备选模型。"
       :custom="attempts !== ''"
@@ -181,10 +182,10 @@ function apply() {
         <span>次</span>
       </div>
     </InheritedField>
-    <div v-if="!defaults" class="field">
-      <div class="row between">
+    <div v-if="!defaults" class="field retry-field">
+      <div class="row between wrap">
         <b>备选模型</b>
-        <small class="truncate" :title="inherited.primaryName"
+        <small class="primary-model truncate" :title="inherited.primaryName"
           >主模型 · {{ inherited.primaryName }}</small
         >
       </div>
@@ -269,6 +270,14 @@ function apply() {
 .defaults strong {
   text-align: left;
   color: var(--ink);
+}
+.retry-field {
+  flex: 0 0 auto;
+  align-content: start;
+}
+.primary-model {
+  min-width: 0;
+  max-width: 100%;
 }
 .field b {
   flex-shrink: 0;

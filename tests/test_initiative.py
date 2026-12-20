@@ -3,11 +3,12 @@
 import asyncio
 from contextlib import closing
 from datetime import datetime
+from shutil import copyfile
 
 import pytest
 
 from yunqi.domain.core import Incoming, Problem, Target, digest, pack, uid, zone
-from yunqi.domain.decisions import assess, engagement, intensity, job_row
+from yunqi.domain.decisions import assess, engagement, frequency, intensity, job_row
 from yunqi.domain.policy import access, settings
 from yunqi.domain.presets import RECOMMENDATIONS
 from yunqi.domain.settings import Profile, Relation, RoleDefaults, Rules
@@ -22,7 +23,7 @@ from yunqi.services import (
     people,
     preferences,
 )
-from yunqi.storage.database import Database, migrate, value
+from yunqi.storage.database import MIGRATIONS, Database, migrate, value
 from yunqi.web import forms, operations
 
 TARGET = Target("local", "demo", "bot", "bot-a", "stable", "云")
@@ -521,6 +522,8 @@ def test_presets_and_unanswered_contact_backoff(tmp_path):
         == "active"
     )
     assert len({p["rules"]["initiative_level"] for p in RECOMMENDATIONS.values()}) == 3
+    assert Rules().air_daily == -1
+    assert all(p["rules"]["air_daily"] == -1 for p in RECOMMENDATIONS.values())
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
         w, _ = _world(c)
         for group in (False, True):
@@ -574,6 +577,107 @@ def test_presets_and_unanswered_contact_backoff(tmp_path):
                 (NOW, w, job),
             )
             assert engagement(c, ctx, kind, NOW) == (0, 0)
+
+
+def test_group_reply_has_no_implicit_daily_or_account_cap(tmp_path):
+    """Group replies have separate limits and cannot exhaust proactive opening quotas."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, _ = _world(c)
+        s = people.ingest(
+            c,
+            Incoming(TARGET, "bot:GroupMessage:g", "u", "", "g", "", uid(), NOW - 3600),
+        )
+        c.execute(
+            "UPDATE world_settings SET settings=json_set(settings,'$.account_cap',1) WHERE world_id=?",
+            (w,),
+        )
+        at = NOW - 3600
+        for index in range(101):
+            job = outreach.create_job(
+                c,
+                w,
+                outreach.Plan(
+                    contact=s.contact,
+                    kind="group_reply",
+                    topic=str(index),
+                    start=at,
+                    end=NOW + 3600,
+                ),
+                at,
+                origin="life",
+                source=uid(),
+            )
+            c.execute("INSERT INTO outbox VALUES(?,?,'confirmed',?,NULL)", (w, job, at))
+            c.execute(
+                "INSERT INTO submission VALUES(?,?,?,?,?,?,?,NULL)",
+                (w, job, s.contact, "group_reply", digest(index), at, at + 1),
+            )
+        ctx = access(c, w, s.contact, NOW)
+        candidate = {"world_id": w, "id": uid(), "kind": "group_reply"}
+        assert frequency(c, candidate, ctx, NOW) is None
+        opening = {**candidate, "kind": "group_open", "topic": "新的话题"}
+        assert frequency(c, opening, ctx, NOW) is None
+        ctx.config.account_cap = 0
+        assert frequency(c, candidate, ctx, NOW) is None
+        assert frequency(c, opening, ctx, NOW).code == "account_cap"
+        ctx.rules.per_kind["group_reply"] = 100
+        assert frequency(c, candidate, ctx, NOW).code == "daily_cap"
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=s.contact,
+                revision=people.detail(c, w, s.contact, NOW)["revision"],
+                rules={"air_daily": 2},
+            ),
+            NOW,
+        )
+        ctx = access(c, w, s.contact, NOW)
+        assert ctx.rules.air_daily == 2
+        assert frequency(c, candidate, ctx, NOW).code == "daily_cap"
+
+
+def test_upgrade_group_reply_presets_and_explicit_contact_limits(tmp_path):
+    """Migrate materialized defaults while retaining a separately configured group ceiling."""
+    legacy = tmp_path / "migrations"
+    legacy.mkdir()
+    for script in sorted(MIGRATIONS.glob("*.sql"))[:30]:
+        copyfile(script, legacy / script.name)
+    path = tmp_path / "yunqi.sqlite"
+    with closing(migrate(path, legacy)) as c:
+        c.execute(
+            "UPDATE control SET permits=?",
+            (pack({"role_defaults": {"preset": "lively", "rules": {"air_daily": 8}}}),),
+        )
+        w, _ = _world(c)
+        group = people.ingest(
+            c,
+            Incoming(TARGET, "bot:GroupMessage:g", "u", "", "g", "", uid(), NOW),
+        )
+        c.execute(
+            "UPDATE world_settings SET settings=json_set(settings,'$.rules.air_daily',8) WHERE world_id=?",
+            (w,),
+        )
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=group.contact,
+                revision=people.detail(c, w, group.contact, NOW)["revision"],
+                rules={"air_daily": 2},
+            ),
+            NOW,
+        )
+    with closing(migrate(path)) as c:
+        assert (
+            value(
+                c,
+                "SELECT json_extract(permits,'$.role_defaults.rules.air_daily') FROM control",
+            )
+            == -1
+        )
+        assert settings(c, w)[1].rules.air_daily == -1
+        assert access(c, w, group.contact, NOW).rules.air_daily == 2
 
 
 def test_primary_ranking_respects_relationship_permission_and_minimum_gap(tmp_path):

@@ -43,7 +43,7 @@ REASONS = {
     "early": "还没到约定时间",
     "cooldown": "距上次主动联系太近",
     "daily_cap": "今天已达到联系上限",
-    "account_cap": "此账号今天的主动次数已满",
+    "account_cap": "此账号今天的主动联系次数已满",
     "recent": "最近刚聊过，先留一点时间",
     "topic_gap": "这个话题刚刚分享过",
     "no_response": "上次分享尚无明确回应，先不追问",
@@ -378,27 +378,33 @@ def frequency(
     recent += min(1800, recent * margin // 200)
     if kind != "group_reply" and t["last_in"] and t["last_in"] + recent > now:
         return Decision("recent", t["last_in"] + recent)
-    total = value(
-        c,
-        """SELECT count(*) FROM submission s
-           JOIN job j ON j.world_id=s.world_id AND j.id=s.job_id
-           JOIN routed_audience a ON a.world_id=j.world_id AND a.audience_id=j.audience_id
-           JOIN routed_audience b ON b.world_id=? AND b.audience_id=?
-           WHERE a.platform=b.platform AND a.host_key=b.host_key
-           AND a.bot_account=b.bot_account AND a.adapter=b.adapter AND s.at>=? AND s.at<? AND s.job_id<>?""",
-        (w, t["audience_id"], start, end, j["id"]),
-    )
-    if total >= ctx.config.account_cap:
-        return Decision("account_cap", end, source="角色与账号")
+    if kind != "group_reply":
+        total = value(
+            c,
+            """SELECT count(*) FROM submission s
+               JOIN job j ON j.world_id=s.world_id AND j.id=s.job_id
+               JOIN routed_audience a ON a.world_id=j.world_id AND a.audience_id=j.audience_id
+               JOIN routed_audience b ON b.world_id=? AND b.audience_id=?
+               WHERE a.platform=b.platform AND a.host_key=b.host_key
+               AND a.bot_account=b.bot_account AND a.adapter=b.adapter
+               AND s.kind!='group_reply' AND s.at>=? AND s.at<? AND s.job_id<>?""",
+            (w, t["audience_id"], start, end, j["id"]),
+        )
+        if total >= ctx.config.account_cap:
+            return Decision("account_cap", end, source="角色与账号")
     cap = ctx.rules.air_daily if kind == "group_reply" else ctx.rules.daily_cap
-    stats = need(
-        c,
-        """SELECT count(*) AS n,coalesce(sum(kind=?),0) AS same FROM submission
-        WHERE world_id=? AND contact_id=? AND at>=? AND at<? AND (kind='group_reply')=? AND job_id<>?""",
-        (kind, w, t["id"], start, end, kind == "group_reply", j["id"]),
-    )
-    if stats["n"] >= cap or stats["same"] >= ctx.rules.per_kind.get(kind, 100):
-        return Decision("daily_cap", end)
+    type_cap = ctx.rules.per_kind.get(kind, -1 if kind == "group_reply" else 100)
+    if cap >= 0 or type_cap >= 0:
+        stats = need(
+            c,
+            """SELECT count(*) AS n,coalesce(sum(kind=?),0) AS same FROM submission
+            WHERE world_id=? AND contact_id=? AND at>=? AND at<? AND (kind='group_reply')=? AND job_id<>?""",
+            (kind, w, t["id"], start, end, kind == "group_reply", j["id"]),
+        )
+        if (cap >= 0 and stats["n"] >= cap) or (
+            type_cap >= 0 and stats["same"] >= type_cap
+        ):
+            return Decision("daily_cap", end)
     previous = rows(
         c,
         """SELECT * FROM submission WHERE world_id=? AND contact_id=? AND (kind='group_reply')=? AND job_id<>?

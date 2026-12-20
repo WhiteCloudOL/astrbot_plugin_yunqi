@@ -265,8 +265,10 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
             inherited.update(overrides)
             windows.append(Rules.model_validate(inherited))
     result = windows[-1].model_dump()
-    for key in ("daily_cap", "air_daily"):
-        result[key] = min(getattr(p, key) for p in windows)
+    result["daily_cap"] = min(p.daily_cap for p in windows)
+    result["air_daily"] = min(
+        (p.air_daily for p in windows if p.air_daily >= 0), default=-1
+    )
     result["use_recent_dialogue"] = all(p.use_recent_dialogue for p in windows)
     result["recent_dialogue_limit"] = min(p.recent_dialogue_limit for p in windows)
     for key in ("interval", "recent", "topic_gap"):

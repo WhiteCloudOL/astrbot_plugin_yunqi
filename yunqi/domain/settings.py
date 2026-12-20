@@ -242,7 +242,7 @@ class Rules(Form):
     ] = {}
     air: Literal["off", "watch", "quiet", "natural", "active"] = "off"
     air_delay: int = Field(5, ge=3, le=8)
-    air_daily: int = Field(4, ge=0, le=100)
+    air_daily: int = Field(-1, ge=-1, le=100)
     reply_call: bool = True
     reply_interest: bool = True
     reply_invitation: bool = True

@@ -85,10 +85,14 @@ const fields = [
     help: "设为 0 时不按未互动天数暂停。",
   },
 ];
-const airFields = [
-  { key: "air_delay", title: "合并等待（秒）", min: 3, max: 8 },
-  { key: "air_daily", title: "每日接话上限", min: 0, max: 100 },
-];
+const airDaily = computed({
+  get: () => (rules.value.air_daily === -1 ? "" : rules.value.air_daily),
+  set: (value: number | string) => {
+    rules.value.air_daily = value === "" ? -1 : Number(value);
+  },
+});
+const airDailyLabel = (value: number) =>
+  value === -1 ? "不限" : value + " 次";
 const modes: Record<string, string> = {
   disabled: "关闭",
   rules: "规则接话",
@@ -323,19 +327,38 @@ function setLimit(key: string, ev: Event) {
           class="fields"
         >
           <InheritedField
-            v-for="field in airFields"
-            :key="field.key"
-            :title="field.title"
-            :custom="changed(field.key)"
-            :source="source + ' · ' + base[field.key]"
-            @reset="reset(field.key)"
+            title="合并等待（秒）"
+            :custom="changed('air_delay')"
+            :source="source + ' · ' + base.air_delay"
+            @reset="reset('air_delay')"
           >
             <input
               type="number"
-              :aria-label="field.title"
-              :min="field.min"
-              :max="field.max"
-              v-model.number="rules[field.key]"
+              aria-label="合并等待（秒）"
+              min="3"
+              max="8"
+              v-model.number="rules.air_delay"
+            />
+          </InheritedField>
+          <InheritedField
+            title="每日接话上限"
+            help="留空表示不限次数，0 表示暂停接话。模型读空气遵循 Token 预算。"
+            :custom="changed('air_daily')"
+            :source="source + ' · ' + airDailyLabel(base.air_daily)"
+            :effective="
+              detail
+                ? '当前生效 ' + airDailyLabel(detail.effective_rules.air_daily)
+                : undefined
+            "
+            @reset="reset('air_daily')"
+          >
+            <input
+              type="number"
+              aria-label="每日接话上限"
+              min="0"
+              max="100"
+              placeholder="不限"
+              v-model.number="airDaily"
             />
           </InheritedField>
         </div>
@@ -398,7 +421,8 @@ function setLimit(key: string, ev: Event) {
           </InheritedField>
           <InheritedField
             v-if="!detail"
-            title="账号每日总上限"
+            title="账号每日主动联系上限"
+            help="限制主动发起的私聊和群聊消息。群聊接话使用独立的每日接话上限。"
             :custom="form.cap !== baseCap"
             :source="source + ' · ' + baseCap"
             @reset="form.cap = baseCap"
@@ -408,7 +432,7 @@ function setLimit(key: string, ev: Event) {
               min="0"
               max="10000"
               v-model.number="form.cap"
-              aria-label="账号每日总上限"
+              aria-label="账号每日主动联系上限"
             />
           </InheritedField>
         </div>
@@ -519,7 +543,9 @@ function setLimit(key: string, ev: Event) {
                 :id="'limit-' + k"
                 type="number"
                 min="0"
-                placeholder="跟随每日总上限"
+                :placeholder="
+                  k === 'group_reply' ? '跟随每日接话上限' : '跟随每日联系上限'
+                "
                 :value="rules.per_kind[k]"
                 @input="setLimit(k, $event)"
               />

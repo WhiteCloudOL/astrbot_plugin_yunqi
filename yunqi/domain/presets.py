@@ -32,7 +32,6 @@ _PRESETS = (
         30,
         2880,
         "off",
-        0,
         7,
         False,
         "22:00",
@@ -49,7 +48,6 @@ _PRESETS = (
         15,
         1440,
         "off",
-        4,
         5,
         True,
         "22:30",
@@ -78,7 +76,6 @@ _PRESETS = (
         8,
         720,
         "active",
-        8,
         4,
         True,
         "23:00",
@@ -110,14 +107,14 @@ RECOMMENDATIONS = {
             recent=recent,
             topic_gap=gap,
             air=air,
-            air_daily=limit,
+            air_daily=-1,
             air_delay=delay,
             use_timing=timing,
             quiet_start=start,
             quiet_end=end,
         ),
     )
-    for key, title, desc, features, cap, daily, interval, recent, gap, air, limit, delay, timing, start, end in _PRESETS
+    for key, title, desc, features, cap, daily, interval, recent, gap, air, delay, timing, start, end in _PRESETS
 }
 FIELDS = tuple(RECOMMENDATIONS["balanced"]["rules"])
 

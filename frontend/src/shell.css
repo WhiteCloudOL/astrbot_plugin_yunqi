@@ -336,7 +336,7 @@ main > .callout {
 .sheet.center {
   inset: 0;
   margin: auto;
-  height: auto;
+  height: fit-content;
   max-height: 90dvh;
   border-radius: 20px;
 }
@@ -353,6 +353,7 @@ main > .callout {
   height: 100%;
 }
 .sheet.center .surface {
+  height: auto;
   max-height: 90dvh;
 }
 .sheet header,
@@ -377,6 +378,9 @@ main > .callout {
   overflow: auto;
   min-height: 0;
   overscroll-behavior: contain;
+}
+.sheet.center .sheet-body {
+  flex: 0 1 auto;
 }
 .sheet .sheet-body > * {
   flex-shrink: 0;
