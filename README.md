@@ -265,10 +265,8 @@
 - [Semantically Informed Slang Interpretation](https://aclanthology.org/2022.naacl-main.383/) 与 [Exploring Linguistic Style Matching in Online Communities](https://aclanthology.org/2023.sicon-1.7/) 为词义与语境、对话场合与表达方式的设计提供了参考。
 - 感谢 [Vue](https://vuejs.org/)、[Lucide](https://lucide.dev/)、[中国节假日](https://github.com/LKI/chinese-calendar)、[城市行政区划](https://github.com/modood/Administrative-divisions-of-China) 和 [城市坐标数据](https://github.com/zhuyf8899/China_City_Geolocation_List)。详见[第三方许可](NOTICE.md)。
 
-## 反馈与许可
+## 许可
 
-作者 **清蒸云鸭** · [AGPL-3.0](LICENSE)
-
-请通过获取安装包的渠道联系作者，附上云栖与 AstrBot 版本、平台类型、复现步骤和预期结果。可以使用「设置 → 备份与诊断」中的诊断信息。分享前请移除个人信息、私聊内容和密钥。
+[AGPL-3.0](LICENSE)
 
 [更新日志](CHANGELOG.md) · [升级与恢复](docs/zh/upgrade.md) · [开发说明](docs/zh/development.md) · [第三方许可](NOTICE.md)
