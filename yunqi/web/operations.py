@@ -454,8 +454,12 @@ def execute(
         result = book.set_enabled(c, w, p.id, p.revision, p.enabled)
         audit(c, w, "admin", "book.enable" if p.enabled else "book.disable", p.id)
         return result
+    if op == "book_export":
+        return book.export_json(c, w, p.q, p.group, p.ids)
     if op == "book_import":
         data = book.import_preview(p.data)
+        for item in data["items"]:
+            book.validate(c, w, book.Book.model_validate(item))
         stamp = digest(data, w, settings(c, w)[0]["security_version"])
         if p.stamp:
             if stamp != p.stamp:

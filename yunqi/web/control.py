@@ -17,7 +17,7 @@ from ..domain.settings import WorldConfig
 from ..runtime import Runtime
 from ..services import bindings, clean_output, media, preferences, usage
 from ..storage.database import DB, need, rows, value
-from . import delivery, discovery, operations, persona_import, profile_import
+from . import delivery, discovery, operations, persona_import
 from . import forms as f
 
 INVALIDATE = {
@@ -226,8 +226,6 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         await rt.refresh_admins(w, force=op == "primary_save")
     if op in ("output", "output_save", "output_audition"):
         return await delivery.call(rt, w, epoch, p, now)
-    if op in ("profile_preview", "profile_import"):
-        return await profile_import.call(rt, w, epoch, p)
     if op == "persona_generate":
         return await persona_import.generate(rt, w, epoch, p)
     if op == "persona_book_import":

@@ -445,16 +445,9 @@ def consider(c: DB, now: int) -> list[tuple[str, str, str]]:
 
 
 def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
-    """Choose one meaningful future or recent share, then consider a real conversation start."""
+    """Consider private and group opportunities independently in each cycle."""
     stored, cfg = settings(c, w)
-    if not stored["delivery"] or value(
-        c,
-        """SELECT 1 FROM job j JOIN candidate k ON k.world_id=j.world_id AND k.job_id=j.id
-           WHERE j.world_id=? AND j.origin='life'
-           AND j.state IN ('ready','running','waiting','prepared') AND k.kind!='group_reply'
-           AND k.reason NOT IN ('next_chat','manual_review') AND j.expires_at>? LIMIT 1""",
-        (w, now),
-    ):
+    if not stored["delivery"]:
         return []
     epoch = value(
         c, "SELECT epoch FROM binding_head WHERE world_id=? AND state='active'", (w,)
@@ -464,12 +457,42 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
     recipients = willing(c, w, now)
     if not recipients:
         return [("drop", "no_audience", "none")]
+    groups = {
+        r["id"]
+        for r in rows(
+            c, "SELECT id FROM contact WHERE world_id=? AND person_id IS NULL", (w,)
+        )
+    }
+    pending = {
+        r["contact_id"]
+        for r in rows(
+            c,
+            """SELECT k.contact_id FROM job j JOIN candidate k ON j.world_id=k.world_id AND j.id=k.job_id
+               WHERE j.world_id=? AND j.origin='life'
+               AND j.state IN ('ready','running','waiting','prepared') AND k.kind!='group_reply'
+               AND k.reason NOT IN ('next_chat','manual_review') AND j.expires_at>?""",
+            (w, now),
+        )
+    }
+    results = []
+    for group in (False, True):
+        eligible = [ident for ident in recipients if (ident in groups) == group]
+        if not eligible or any((ident in groups) == group for ident in pending):
+            continue
+        results.extend(_nominate(c, w, now, epoch, cfg.timezone, eligible, group))
+    return results
+
+
+def _nominate(
+    c: DB, w: str, now: int, epoch: int, timezone: str, recipients: list[str], group: bool
+) -> list[tuple[str, str, str]]:
+    """Choose one meaningful share or a natural start within one conversation type."""
     # Prefer near-term, concrete events. A previously prepared, cancelled or
     # delivered event cannot be nominated again by this periodic scan.
     events = rows(
         c,
         """SELECT e.* FROM life_event e
-           WHERE e.world_id=? AND e.visibility IN ('character','public')
+           WHERE e.world_id=? AND (e.visibility='public' OR (NOT ? AND e.visibility='character'))
            AND e.status IN ('finished','ongoing','planned')
            AND e.ends_at BETWEEN ? AND ? AND json_extract(e.detail,'$.share')=1
            AND json_extract(e.detail,'$.importance')>=30
@@ -479,7 +502,7 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
                AND i.event_id=e.id AND i.reason IN ('delivery_off','binding_changed','already_mentioned'))
            ORDER BY json_extract(e.detail,'$.importance') DESC,
                abs(e.ends_at-?),e.id LIMIT 6""",
-        (w, now - 12 * 3600, now + 12 * 3600, now),
+        (w, group, now - 12 * 3600, now + 12 * 3600, now),
     )
     results = []
     for event in events:
@@ -489,7 +512,7 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
             **event,
             "event_id": event["id"],
             "event_version": event["revision"],
-            "delivery": stored["delivery"],
+            "delivery": True,
             "epoch": epoch,
             "created_at": now if upcoming else event["ends_at"],
             "expires_at": event["ends_at"] + lifetime,
@@ -522,7 +545,7 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
 
     # A continuing relationship can start a fresh conversation even between
     # life milestones. Use explicitly known topics, never invented shared history.
-    today = datetime.fromtimestamp(now, zone(cfg.timezone)).date().isoformat()
+    today = datetime.fromtimestamp(now, zone(timezone)).date().isoformat()
     for ident in recipients:
         try:
             ctx = access(c, w, ident, now)
@@ -555,12 +578,12 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
             pacing.stage.get("contact") != "normal" or pacing.stage.get("topics")
         ):
             continue
-        minimum = (
-            (45 if group else 25)
-            if ctx.rules.initiative_level == "active"
-            else (90 if group else 45)
-        )
-        interval = max(minimum * 60, ctx.rules.recent * 60, ctx.rules.interval * 30)
+        if group:
+            minimum = 10 if ctx.rules.initiative_level == "active" else 20
+            interval = max(minimum * 60, ctx.rules.recent * 60)
+        else:
+            minimum = 25 if ctx.rules.initiative_level == "active" else 45
+            interval = max(minimum * 60, ctx.rules.recent * 60, ctx.rules.interval * 30)
         interval += penalty * 120 + int(digest(w, ident, today)[:4], 16) % 600
         if not (0 < t["last_in"] <= now - interval and t["last_in"] >= now - 7 * 86400):
             continue
@@ -587,7 +610,7 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
             *ctx.rules.topics,
         ]
         if not group:
-            topic_candidates.extend(re.split(r"[,，、;；\n]+", cfg.interests))
+            topic_candidates.extend(re.split(r"[,，、;；\n]+", ctx.config.interests))
         topic = next(
             (
                 word.strip()[:100]

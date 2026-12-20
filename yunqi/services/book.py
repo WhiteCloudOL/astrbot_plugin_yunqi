@@ -10,7 +10,7 @@ from pydantic import Field
 from ..domain.core import Problem, Row, normalize, pack, uid, unpack, zone
 from ..domain.policy import Access
 from ..domain.settings import Hour, Short, Stamp, Title, Words
-from ..storage.database import DB, changed, need, rows
+from ..storage.database import DB, changed, one, rows
 from .life import Entry
 from .prompts import estimate
 
@@ -37,12 +37,16 @@ class Book(Entry):
     to_time: Hour = "00:00"
 
 
-def save(c: DB, w: str, item: Book) -> str:
-    """Store inert text. Import never grants access to another audience."""
+def validate(c: DB, w: str, item: Book) -> None:
+    """Validate the selected scope and trigger before import or save."""
     if item.audience:
-        a = need(
+        a = one(
             c, "SELECT kind FROM audience WHERE world_id=? AND id=?", (w, item.audience)
         )
+        if not a:
+            raise Problem(
+                "世界书条目限定的会话不存在于当前角色，请调整导入文件中的 audience。"
+            )
         if item.domain not in ("any", a["kind"]):
             raise Problem("世界书会话与使用范围不一致。")
     if item.start and item.expires and item.start >= item.expires:
@@ -56,6 +60,11 @@ def save(c: DB, w: str, item: Book) -> str:
         or item.relation
     ):
         raise Problem("请填写触发条件或明确选择始终生效。")
+
+
+def save(c: DB, w: str, item: Book) -> str:
+    """Store inert text. Import never grants access to another audience."""
+    validate(c, w, item)
     rules = pack(
         item.model_dump(
             exclude={
@@ -115,6 +124,9 @@ def set_enabled(c: DB, w: str, ident: str, revision: int, enabled: bool) -> Row:
 
 def import_preview(raw: object) -> Row:
     """Accept common JSON world-book entries for review and enabled import."""
+    native = isinstance(raw, dict) and raw.get("format") == "yunqi-world-book"
+    if native and raw.get("version") != 1:
+        raise Problem("不支持此版本的云栖世界书格式。")
     if isinstance(raw, dict):
         raw = raw.get("entries", raw)
         if isinstance(raw, dict):
@@ -126,6 +138,15 @@ def import_preview(raw: object) -> Row:
     for src in raw:
         if not isinstance(src, dict):
             raise Problem("每一条世界书都应是一个对象。")
+        if native:
+            fields = set(Book.model_fields) - {"id", "revision"}
+            unsupported.update(set(src) - fields)
+            result.append(
+                Book.model_validate(
+                    {k: v for k, v in src.items() if k in fields}
+                ).model_dump()
+            )
+            continue
         unsupported.update(
             set(src)
             - {
@@ -163,6 +184,48 @@ def import_preview(raw: object) -> Row:
         )
         result.append(item.model_dump())
     return {"items": result, "unsupported": sorted(unsupported)[:50]}
+
+
+def export_json(c: DB, w: str, q: str, audience: str, ids: list[str]) -> Row:
+    """Export editable world-book fields inside the current role's supported scope."""
+    terms = [
+        "world_id=?",
+        "NOT EXISTS(SELECT 1 FROM audience_endpoint d WHERE d.world_id=book.world_id AND d.audience_id=book.audience_id AND d.platform='webchat')",
+    ]
+    args = [w]
+    if q:
+        terms.append("instr(lower(title),lower(?))")
+        args.append(q)
+    if audience:
+        terms.append("audience_id=?")
+        args.append(audience)
+    if ids:
+        terms.append(f"id IN ({','.join('?' for _ in ids)})")
+        args.extend(ids)
+    entries = []
+    for row in rows(
+        c,
+        f"SELECT * FROM book WHERE {' AND '.join(terms)} ORDER BY priority DESC,id LIMIT 151",
+        args,
+    ):
+        entry = Book.model_validate(
+            {
+                **unpack(row["rules"]),
+                "title": row["title"],
+                "body": row["body"],
+                "audience": row["audience_id"] or "",
+                "priority": row["priority"],
+                "enabled": bool(row["enabled"]),
+                "expires": row["expires_at"],
+            }
+        )
+        entries.append(entry.model_dump(exclude={"id", "revision"}))
+    if ids and len(entries) != len(set(ids)):
+        raise Problem("部分所选条目已更新，请重新选择。")
+    data = {"format": "yunqi-world-book", "version": 1, "entries": entries}
+    if len(entries) > 150 or len(pack(data).encode("utf-8")) > 950000:
+        raise Problem("导出范围超过单份 JSON 上限，请缩小筛选范围或批量选择条目后导出。")
+    return data
 
 
 def choose(

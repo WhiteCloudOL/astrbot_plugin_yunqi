@@ -1,7 +1,7 @@
 name: astrbot_plugin_yunqi
 author: 清蒸云鸭
 license: AGPL-3.0-only
-version: "1.1.15"
+version: "1.1.16"
 display_name: 云栖
 desc: 按人设管理角色日程、私聊与群聊。支持主动联系、话题延续、表达与黑话学习、消息分段、语音、绘图和 QQ 空间图文动态。
 short_desc: 主动消息、角色日程、表达与黑话学习、图文动态

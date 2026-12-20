@@ -30,7 +30,6 @@ from ..services import (
     people,
     preferences,
     primary,
-    profile_import,
     usage,
 )
 from . import persona_import
@@ -171,6 +170,12 @@ class BookImport(Form):
     stamp: Short = ""
 
 
+class BookExport(Form):
+    q: Short = ""
+    group: Short = ""
+    ids: list[Short] = Field(default=[], max_length=150)
+
+
 class Prompt(Form):
     slot: Title
     scope: Short = ""
@@ -279,8 +284,6 @@ SCHEMAS: dict[str, type[Form]] = {
     "people": ListQuery,
     "primary": primary.Query,
     "primary_save": primary.Change,
-    "profile_preview": profile_import.Request,
-    "profile_import": profile_import.Selection,
     "persona_generate": persona_import.Generate,
     "persona_book_import": persona_import.ImportBooks,
     "directory": Id,
@@ -313,6 +316,7 @@ SCHEMAS: dict[str, type[Form]] = {
     "book_remove": BookRemove,
     "batch_remove": BatchRemove,
     "book_import": BookImport,
+    "book_export": BookExport,
     "phrase_save": learning.Phrase,
     "phrase_review": learning.ReviewBatch,
     "remove": Delete,
@@ -357,7 +361,7 @@ READ = {
     "decisions",
     "people",
     "primary",
-    "profile_preview",
+    "book_export",
     "person",
     "world",
     "binding",

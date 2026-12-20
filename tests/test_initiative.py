@@ -405,6 +405,53 @@ def test_group_can_open_a_known_topic_without_a_public_activity(tmp_path):
         )
 
 
+def test_pending_private_contact_does_not_block_group_opening(tmp_path):
+    """A quiet eligible group can receive its own arrangement during a private wait."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, _ = _world(c)
+        user = people.ingest(
+            c, Incoming(TARGET, "bot:FriendMessage:u", "u", "", "", "", uid(), NOW - 3600)
+        )
+        private = outreach.create_job(
+            c,
+            w,
+            outreach.Plan(
+                contact=user.contact,
+                kind="daily",
+                topic="私人话题",
+                start=NOW,
+                end=NOW + 3600,
+            ),
+            NOW,
+            origin="life",
+            source=uid(),
+            reason="idle_contact",
+        )
+        c.execute("UPDATE job SET state='waiting' WHERE id=?", (private,))
+        group = people.ingest(
+            c,
+            Incoming(
+                TARGET, "bot:GroupMessage:g", "u", "", "g", "群", uid(), NOW - 30 * 60
+            ),
+        )
+        detail = people.detail(c, w, group.contact, NOW)
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=group.contact,
+                revision=detail["revision"],
+                permissions={"group_open": {"effect": "allow"}},
+            ),
+            NOW,
+        )
+        assert initiative.nominate(c, w, NOW) == [("offer", "eligible", "idle_contact")]
+        assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 1
+        assert value(c, "SELECT state FROM job WHERE id=?", (private,)) == "waiting"
+        initiative.nominate(c, w, NOW + 900)
+        assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 1
+
+
 def test_presets_and_unanswered_contact_backoff(tmp_path):
     """Existing presets get independent initiative levels; unrelated group traffic cannot reset decay."""
     assert (

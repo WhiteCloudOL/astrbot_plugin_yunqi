@@ -5,6 +5,7 @@ import { ref, computed } from "vue";
 import {
   Plus,
   FileUp,
+  Download,
   ChevronRight,
   Settings2,
   Trash2,
@@ -154,6 +155,11 @@ function loadFile(e: Event) {
     file.value = undefined;
   });
 }
+function openImport() {
+  file.value = undefined;
+  raw.value = "";
+  mode.value = "import";
+}
 function submit() {
   const stamp = file.value?.stamp || "";
   action(
@@ -173,8 +179,29 @@ function submit() {
         list.load();
       }
     },
-    stamp ? "已导入并启用新条目" : "",
+    stamp ? "已导入世界书条目" : "",
   );
+}
+function exportBooks() {
+  action(async () => {
+    const result = await api("book_export", {
+      q: list.search,
+      group: group.value,
+      ids: batch.selecting ? batch.items.map((row) => row.id) : [],
+    });
+    const type = "application/json;charset=utf-8";
+    let blob = new Blob([JSON.stringify(result, null, 2)], { type });
+    if (blob.size > 950000)
+      blob = new Blob([JSON.stringify(result)], { type });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "yunqi-world-book.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }, "已导出世界书");
 }
 function updateBudget(e: Event) {
   const s = (e.target as HTMLInputElement).value;
@@ -194,8 +221,15 @@ function updateBudget(e: Event) {
           >
             <Sparkles />从人设生成
           </button>
-          <button class="secondary" @click="mode = 'import'">
+          <button class="secondary" @click="openImport">
             <FileUp />导入 JSON
+          </button>
+          <button
+            class="secondary"
+            :disabled="!!state.busy || (batch.selecting && !batch.count)"
+            @click="exportBooks"
+          >
+            <Download />{{ batch.selecting ? "导出所选" : "导出 JSON" }}
           </button>
           <button
             class="secondary"
@@ -338,7 +372,7 @@ function updateBudget(e: Event) {
         <div class="row">
           <strong>选择 JSON 文件</strong>
           <HelpTip
-            text="支持条目数组或 entries 字段。每批最多 150 条，文件上限 950 KB。导入标题、正文、关键词、优先级和常驻标记后，新条目默认启用。"
+            text="支持条目数组或 entries 字段，以及云栖导出的完整 JSON。每批最多 150 条，文件上限 950 KB。云栖格式保留条目开关和触发条件。"
           />
         </div>
         <input
@@ -353,7 +387,7 @@ function updateBudget(e: Event) {
       </template>
       <template v-else>
         <p class="callout">
-          可新增 {{ file.items.length }} 条，确认后全部启用。{{
+          可新增 {{ file.items.length }} 条，其中 {{ file.items.filter((r: Row) => r.enabled).length }} 条启用。{{
             file.unsupported.length
               ? "忽略字段 " + file.unsupported.join("、")
               : ""

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import pytest
 
-from yunqi.domain.core import Conflict, Target, clock
+from yunqi.domain.core import Conflict, Problem, Target, clock
 from yunqi.domain.policy import settings
 from yunqi.services import bindings, book
 from yunqi.storage.database import migrate, need, value
@@ -91,6 +91,58 @@ def test_reviewed_json_import_enables_new_entries(tmp_path):
             prompts=None,
         )
         assert value(c, "SELECT enabled FROM book WHERE world_id=?", (world,)) == 1
+
+
+def test_native_book_export_preserves_trigger_and_enabled_state(tmp_path):
+    """Native JSON preserves advanced fields and refuses an unknown scoped audience."""
+    now = clock()
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        world = bindings.create(
+            c,
+            Target("test", "local", "bot", "login", "stable", "Cloud"),
+            "",
+            "Asia/Shanghai",
+            now,
+        )
+        item = book.Book(
+            title="港口",
+            body="港口的故事",
+            keywords=["港口", "船"],
+            exclude=["假期"],
+            match_all=True,
+            domain="group",
+            priority=90,
+            enabled=False,
+            from_time="09:00",
+            to_time="18:00",
+        )
+        ident = book.save(c, world, item)
+        export = operations.execute(
+            c, "book_export", world, 1, forms.BookExport(ids=[ident]), now, prompts=None
+        )
+        assert export["entries"] == [item.model_dump(exclude={"id", "revision"})]
+        selected = forms.BookImport(data=export)
+        preview = operations.execute(
+            c, "book_import", world, 1, selected, now, prompts=None
+        )
+        operations.execute(
+            c,
+            "book_import",
+            world,
+            1,
+            forms.BookImport(data=export, stamp=preview["stamp"]),
+            now,
+            prompts=None,
+        )
+        assert (
+            value(c, "SELECT count(*) FROM book WHERE world_id=? AND enabled=0", (world,))
+            == 2
+        )
+        export["entries"][0]["audience"] = "missing"
+        with pytest.raises(Problem):
+            operations.execute(
+                c, "book_import", world, 1, forms.BookImport(data=export), now, prompts=None
+            )
 
 
 def test_book_preference_is_saved_and_transferred_with_book_selection(tmp_path):

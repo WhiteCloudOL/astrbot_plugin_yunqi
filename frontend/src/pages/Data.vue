@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import HelpTip from "../components/HelpTip.vue";
 import DiscoveryStatus from "../components/DiscoveryStatus.vue";
-import { ref, watch, computed, defineAsyncComponent } from "vue";
+import { ref, watch, computed } from "vue";
 import {
   Archive,
   Download,
@@ -12,7 +12,6 @@ import {
   Server,
   History,
   ArrowRight,
-  ContactRound,
 } from "@lucide/vue";
 import {
   state,
@@ -37,15 +36,6 @@ import { modules, permissions } from "../labels";
 import TargetFields from "../components/TargetFields.vue";
 import Feedback from "../components/Feedback.vue";
 import Sheet from "../components/Sheet.vue";
-const ProfileImport = defineAsyncComponent(
-  () => import("../components/ProfileImport.vue"),
-);
-const importingProfile = ref(
-  ready.value && state.args.focus === "profile-import",
-);
-const importContact = ref<Row | undefined>(
-  importingProfile.value ? state.args.importContact : undefined,
-);
 const { data, error, loading, reload } = useLoad(() =>
   api("diagnostics", {}, true),
 );
@@ -91,7 +81,7 @@ const events: Record<string, string> = {
   "relay.submitted": "转述已提交至目标平台",
   "relay.failed": "目标平台未接受转述",
   "relay.unknown": "转述提交结果待确认",
-  "profile.import": "导入关系资料",
+  "profile.import": "历史关系资料导入",
   "global.change": "更新全局设置",
   "config.update": "更新插件设置",
   "config.import": "导入原有设置",
@@ -326,20 +316,6 @@ async function apply() {
             </div>
             <ChevronRight />
           </button>
-          <button
-            class="settings-link"
-            :disabled="!ready || !!state.busy"
-            @click="importingProfile = true"
-          >
-            <span class="mini-icon brand"><ContactRound /></span>
-            <div class="grow">
-              <strong>导入关系资料</strong>
-              <p>
-                {{ ready ? "从旧陪伴插件补充私聊资料" : "请选择已启用的角色" }}
-              </p>
-            </div>
-            <ChevronRight />
-          </button>
         </div>
         <button class="link" @click="go('binding')">
           管理当前平台与人设<ArrowRight />
@@ -459,15 +435,6 @@ async function apply() {
       </div>
     </aside>
   </div>
-  <ProfileImport
-    v-if="importingProfile && ready"
-    :initial="importContact"
-    @close="
-      importingProfile = false;
-      importContact = undefined;
-    "
-    @saved="reload(true)"
-  />
   <Sheet
     v-if="historyOpen && data"
     center

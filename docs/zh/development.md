@@ -11,7 +11,7 @@
 | 今天、生活、角色 | Today、Character、Life、Persona、Binding | `runtime.py`、`host/identity.py`、`services/bindings.py`、`services/life.py`、`services/planner.py` |
 | 人设生成角色档案、世界书 | Persona、Library、PersonaImport | `web/persona_import.py`、`domain/outputs.py`、`services/book.py` |
 | 主动消息、群聊 | Outreach、DecisionTrace、ActivityTimeline | `services/initiative.py`、`services/air.py`、`domain/decisions.py`、`jobs/dispatch.py` |
-| 用户与群聊、主要用户 | People、Closeness、Primary、ProfileImport | `services/people.py`、`services/primary.py`、`services/relay.py`、`services/profile_import.py` |
+| 用户与群聊、主要用户 | People、Closeness、Primary | `services/people.py`、`services/primary.py`、`services/relay.py` |
 | 表达与黑话 | Learning、LearningPreferences | `services/learning.py`、`services/lexicon.py` |
 | 消息、语音 | OutputPage、VoiceSettings | `services/delivery.py`、`services/output_settings.py`、`domain/bubbles.py`、`jobs/sender.py` |
 | 创作空间 | Works、Drawing、DrawingStudio | `services/media.py`、`adapters/`、`jobs/background.py` |

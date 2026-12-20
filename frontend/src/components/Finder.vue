@@ -65,12 +65,6 @@ const catalog = [
     "address",
   ],
   [
-    "data",
-    "导入关系资料",
-    "旧资料 旧关系资料 迁入关系 导入资料 陪伴插件",
-    "profile-import",
-  ],
-  [
     "people",
     "调整亲密度",
     "关系设置 关系阶段 关系分 熟悉度 信任 共同经历",
@@ -111,13 +105,6 @@ type Shortcut = {
   kind?: string;
 };
 const shortcuts: Shortcut[] = [
-  {
-    pattern: /导入关系资料|导入资料|旧关系资料|旧资料|迁入关系|陪伴插件/,
-    page: "data",
-    title: "导入关系资料",
-    focus: "profile-import",
-    kind: "private",
-  },
   { pattern: /发送状态/, page: "outreach", title: "发送状态" },
   {
     pattern: /读空气/,
@@ -188,13 +175,10 @@ const items = computed(() => {
     params:
       page === "outreach"
         ? { contact: p.id }
-        : page === "data"
-          ? { focus, importContact: p }
-          : { id: p.id, tab, focus },
+        : { id: p.id, tab, focus },
   }));
   const found = new Set<string>();
   for (const [page, title, aliases, focus, level] of catalog) {
-    if (!ready.value && focus === "profile-import") continue;
     if (
       !ready.value &&
       ![
