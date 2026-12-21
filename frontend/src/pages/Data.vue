@@ -111,7 +111,7 @@ const events: Record<string, string> = {
   "air.feedback": "反馈群聊接话效果",
   "profile.edit": "更新用户或群聊设置",
   "profile.erase": "删除会话资料",
-  "consent.all": "更新本人授权",
+  "consent.all": "更新联系设置",
   bulk: "批量更新联系设置",
   arrange: "新建联系安排",
   "job.cancel": "取消安排",

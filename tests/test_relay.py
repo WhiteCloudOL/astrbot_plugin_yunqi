@@ -56,14 +56,21 @@ async def channel(root, origin="", group=""):
         s = people.ingest(c, sender)
         t = people.ingest(c, receiver)
         c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (w, s.person))
-        if group:
-            with pytest.raises(Problem):
-                commands._handle(c, t, "允许", "接收转述", receiver, False)
-        commands._handle(c, t, "允许", "接收转述", receiver, bool(group))
-        with pytest.raises(Problem):
-            commands._handle(c, t, "允许", "转述", receiver, bool(group))
-        commands._handle(c, t, "拒绝", "转述", receiver, bool(group))
-        commands._handle(c, t, "允许", "转述", receiver, bool(group))
+        # Legacy chat authorization commands no longer change permission settings.
+        if not group:
+            commands._handle(c, t, "允许", "接收转述", receiver, bool(group))
+        assert not access(c, w, t.contact, now).allows("relay_receive")
+        people.edit(
+            c,
+            w,
+            people.Edit(
+                contact=t.contact,
+                revision=people.detail(c, w, t.contact, now)["revision"],
+                permissions={"relay_receive": {"effect": "allow"}},
+            ),
+            now,
+        )
+        assert access(c, w, t.contact, now).allows("relay_receive")
         assert not access(c, w, t.subject, now).allows("relay_send")
         return s, t
 

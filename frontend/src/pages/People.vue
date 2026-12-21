@@ -120,6 +120,16 @@ const current = useLoad(
 const person = computed(() =>
   current.data.value?.id === id.value ? current.data.value : null,
 );
+const relatedOpen = ref(false);
+const related = useList("people", () => ({ contact: id.value }), 120, () => relatedOpen.value && !!id.value);
+function openRelated() {
+  related.search = "";
+  relatedOpen.value = true;
+}
+function jumpRelated(linked: Row) {
+  relatedOpen.value = false;
+  go("people", { id: linked.id, kind: linked.kind, group: linked.kind === "member" ? linked.audience : "", groupLabel: linked.group, tab: "profile" });
+}
 const { info } = useDirectory(() => person.value, { detail: true });
 const draft = useDraft();
 const f = computed(() => draft.form);
@@ -691,32 +701,14 @@ const title: Record<string, string> = {
               <h3>{{ when(person.last_in) }}</h3>
             </div>
           </div>
-          <div
-            v-if="person.linked_profiles?.length"
-            class="row wrap linked-profiles"
-          >
-            <strong>关联资料</strong>
-            <button
-              v-for="linked in person.linked_profiles"
-              :key="linked.id"
-              class="secondary"
-              @click="
-                go('people', {
-                  id: linked.id,
-                  kind: linked.kind,
-                  group: linked.kind === 'member' ? linked.audience : '',
-                  groupLabel: linked.group,
-                  tab: 'profile',
-                })
-              "
-            >
-              {{
-                linked.kind === "private"
-                  ? "私聊 · " + linked.name
-                  : (linked.group || "群成员") + " · " + linked.name
-              }}<ChevronRight />
-            </button>
-          </div>
+          <section v-if="person.linked_profiles_total" class="stack tight">
+            <div class="row between"><h3>关联资料</h3><button v-if="person.linked_profiles_total > 3" class="secondary" @click="openRelated">查看全部（{{ person.linked_profiles_total }}）<ChevronRight /></button></div>
+            <div class="linked-profiles">
+              <button v-for="linked in person.linked_profiles" :key="linked.id" class="secondary linked-profile" @click="jumpRelated(linked)">
+                <span>{{ linked.kind === "private" ? "私聊 · " + linked.name : (linked.group || "群成员") + " · " + linked.name }}</span><ChevronRight />
+              </button>
+            </div>
+          </section>
           <div class="row between profile-section-head">
             <h3>基础资料</h3>
             <div class="row tight">
@@ -941,7 +933,7 @@ const title: Record<string, string> = {
               label="称呼的适用范围"
               :text="
                 member
-                  ? '仅修改本群称呼。平台 @ 需要单独授权。'
+                  ? '仅修改本群称呼。平台 @ 遵循群聊及成员设置。'
                   : '仅修改当前私聊的称呼。'
               "
             />
@@ -1129,7 +1121,7 @@ const title: Record<string, string> = {
               isGroup ? "本群及其成员" : member ? "本群成员" : "当前私聊"
             }}权限<HelpTip
               label="权限优先级"
-              text="上级限制和本人拒绝优先。保存时重新计算生效权限。"
+              text="上级限制优先。保存时重新计算生效权限。"
             />
           </h3>
           <section v-if="!member" class="stack tight">
@@ -1175,21 +1167,6 @@ const title: Record<string, string> = {
               绘图额度应为 -1 至 10000 的整数。
             </p>
           </section>
-          <DialogRow
-            v-if="person.person && Object.keys(person.grants).length"
-            title="本人选择"
-            :summary="Object.keys(person.grants).length + ' 项'"
-          >
-            <p v-if="!Object.keys(person.grants).length">
-              还没有记录本人的明确选择。
-            </p>
-            <div v-for="(r, k) in person.grants" :key="k" class="fact wrap">
-              <b>{{ permissions[k] || "基本处理" }}</b><span
-                >{{ r.effect === "deny" ? "拒绝" : "允许" }} ·
-                {{ when(r.changed_at) }}</span
-              >
-            </div>
-          </DialogRow>
           <Permissions
             v-model="f.permissions"
             :keys="controls"
@@ -1265,6 +1242,17 @@ const title: Record<string, string> = {
     @close="mode = ''"
     @saved="batch"
   />
+  <Sheet v-if="relatedOpen" title="关联资料" center @close="relatedOpen = false">
+    <Filter v-model="related.search" placeholder="搜索昵称、群名或备注" />
+    <Feedback v-if="related.error || (related.loading && !related.rows.length)" :error="related.error" :loading="related.loading" @retry="related.load()" />
+    <div v-else class="stack tight">
+      <button v-for="linked in related.rows" :key="linked.id" class="secondary linked-profile" @click="jumpRelated(linked)">
+        <span>{{ linked.kind === "private" ? "私聊 · " + linked.label : (linked.group || "群成员") + " · " + linked.label }}</span><ChevronRight />
+      </button>
+      <p v-if="!related.rows.length" class="muted">没有匹配的关联资料。</p>
+      <More :list="related" />
+    </div>
+  </Sheet>
   <Sheet
     v-else-if="mode && person"
     center

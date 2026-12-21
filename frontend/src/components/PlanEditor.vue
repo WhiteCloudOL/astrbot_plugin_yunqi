@@ -247,7 +247,7 @@ function openSettings() {
             />
           </label>
           <div v-else class="field">
-            <span>点名成员 <small>仅获本人和本群许可时可用</small></span
+            <span>点名成员 <small>群聊与成员均开启时可用</small></span
             ><AudiencePicker
               kind="member"
               :group="contact?.id"
@@ -280,20 +280,7 @@ function openSettings() {
         </p>
         <p v-if="form.approved_text">{{ form.approved_text }}</p>
       </article>
-      <div class="callout" v-if="!group">
-        {{
-          ["daily", "interest", "ritual", "reconnect"].includes(form.kind) &&
-          limits?.grants?.[form.kind]?.effect === "allow" &&
-          !form.shared
-            ? "对方已订阅此类消息。"
-            : "保存后需对方在原私聊确认。"
-        }}
-        <HelpTip
-          label="如何确认约定"
-          text="对方可发送「/云栖 我的约定」查看安排，再发送「/云栖 确认 八位编号」。"
-        />
-      </div>
-      <div v-else class="callout">保存后将按群聊的联系策略发送。</div>
+      <div class="callout">保存后将按会话的联系策略发送。</div>
       <p v-if="paused || state.host.guard" class="fine">
         当前暂停发送，恢复后只在有效时段内联系。
       </p>

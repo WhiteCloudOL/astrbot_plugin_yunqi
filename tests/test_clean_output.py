@@ -7,6 +7,8 @@ from astrbot.api.message_components import At, Image, Plain
 from astrbot.core.message.message_event_result import MessageEventResult, ResultContentType
 from astrbot.core.provider.entities import LLMResponse
 
+from yunqi.domain.core import Problem
+from yunqi.domain.outputs import parse
 from yunqi.services import clean_output as output
 
 MARK = "【已送达主动消息 · 2026-12-19T18:58:13.361078+08:00】"
@@ -14,6 +16,25 @@ BLOCKED = (
     "正文输出为空（因思考内容中存在违规内容），请立即降低思考强度，"
     "如后缀high换low，并检查客户端内置思考强度设置/是否含有过多敏感内容"
 )
+
+
+def test_dialogue_only_output_recovers_plain_text_and_unescaped_newlines():
+    """A persona's plain-chat response must not silently cancel an approved group reply."""
+    for slot in ("group_line", "outreach"):
+        assert parse(slot, "这个好有意思呀", {}) == {"text": "这个好有意思呀"}
+        assert parse(slot, '{"text":"第一句\n第二句"}', {}) == {"text": "第一句\n第二句"}
+        assert parse(slot, '{"text":""}', {}) == {"text": ""}
+        for damaged in (
+            '{"text":"缺少结束',
+            "<pc_turn_done/>",
+            "分析：这个群适合插话",
+            "HTTP 503",
+            '{"text":"你好","tool":"send"}',
+        ):
+            with pytest.raises(Problem):
+                parse(slot, damaged, {})
+    with pytest.raises(Problem):
+        parse("air", "可以接话", {})
 
 
 def test_marker_must_be_a_standalone_record_outside_code():

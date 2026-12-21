@@ -21,6 +21,7 @@ from ..domain.core import (
 from ..domain.decisions import intensity
 from ..domain.policy import access, address, contact_row, policy_version, relation, settings
 from ..domain.settings import (
+    ACTIONS,
     Action,
     Address,
     Form,
@@ -145,21 +146,11 @@ def ingest(
             c,
             """SELECT 1 FROM policy WHERE world_id=? AND (audience_id IS NULL OR audience_id=?)
           AND (person_id IS NULL OR person_id=?) AND action='record' AND effect='deny'
-          AND (expires_at IS NULL OR expires_at>?) LIMIT 1""",
-            (w, aid, pid, inc.at),
+          AND (expires_at IS NULL OR expires_at>?) AND (?=0 OR id NOT LIKE 'privacy-stop-%') LIMIT 1""",
+            (w, aid, pid, inc.at, int(restore)),
         )
     )
-    stopped = (
-        former
-        and not restore
-        and value(
-            c,
-            """SELECT 1 FROM consent WHERE world_id=? AND contact_id=?
-        AND purpose IN ('all','record') AND effect='deny' AND (expires_at IS NULL OR expires_at>?) LIMIT 1""",
-            (w, former["id"], inc.at),
-        )
-    )
-    if denied or stopped:
+    if denied:
         if not former or not inc.command or register or restore:
             return None
         # Allow self-service refusals and erasure without refreshing names, sessions or timestamps.
@@ -426,10 +417,17 @@ def list_people(
     limit: int = 30,
     modified: bool = False,
     adapter: str = "",
+    linked_from: str = "",
 ) -> Row:
     """Search only management identifiers, local labels and recognition aliases."""
     where = ["t.world_id=?", "t.hidden=0", "d.platform IS NOT 'webchat'"]
     args: list = [w]
+    if linked_from:
+        source = contact_row(c, w, linked_from)
+        where.append("t.person_id=? AND t.id<>? AND (a.kind='private' OR ?=0)")
+        args.extend(
+            (source["person_id"] or "", linked_from, int(source["kind"] == "group"))
+        )
     if adapter:
         where.append("d.adapter=?")
         args.append(adapter)
@@ -447,18 +445,29 @@ def list_people(
         args.append(group)
     if q:
         where.append("""(instr(lower(t.name),lower(?)) OR instr(lower(json_extract(t.profile,'$.label')),lower(?))
-            OR instr(a.group_id,?) OR instr(p.account_id,?) OR EXISTS(SELECT 1 FROM person_alias al
+            OR instr(a.group_id,?) OR instr(p.account_id,?) OR instr(lower(g.name),lower(?)) OR instr(lower(json_extract(g.profile,'$.label')),lower(?)) OR EXISTS(SELECT 1 FROM person_alias al
             WHERE al.world_id=t.world_id AND al.audience_id=t.audience_id AND al.person_id=t.person_id
             AND al.role='recognize' AND instr(al.normalized,?)))""")
-        args.extend((q, q, q, q, normalize(q)))
+        args.extend((q, q, q, q, q, q, normalize(q)))
     if modified:
         where.append("(t.revision>1 OR t.mute_until>0 OR t.overrides<>'{}')")
     if after:
         cursor = need(
-            c, "SELECT seen_at,id FROM contact WHERE world_id=? AND id=?", (w, after)
+            c,
+            "SELECT t.seen_at,t.id,(a.kind='group' AND t.person_id IS NOT NULL) AS member FROM contact t JOIN audience a ON a.world_id=t.world_id AND a.id=t.audience_id WHERE t.world_id=? AND t.id=?",
+            (w, after),
         )
-        where.append("(t.seen_at<? OR (t.seen_at=? AND t.id>?))")
-        args.extend((cursor["seen_at"], cursor["seen_at"], after))
+        where.append("""((a.kind='group' AND t.person_id IS NOT NULL)>? OR
+            ((a.kind='group' AND t.person_id IS NOT NULL)=? AND (t.seen_at<? OR (t.seen_at=? AND t.id>?))))""")
+        args.extend(
+            (
+                cursor["member"],
+                cursor["member"],
+                cursor["seen_at"],
+                cursor["seen_at"],
+                after,
+            )
+        )
     items = rows(
         c,
         f"""SELECT t.*,a.kind,a.group_id,p.account_id,d.platform,d.adapter,g.name AS group_name,g.profile AS group_profile
@@ -466,7 +475,7 @@ def list_people(
         LEFT JOIN audience_endpoint d ON d.world_id=t.world_id AND d.audience_id=t.audience_id
         LEFT JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
         LEFT JOIN contact g ON g.world_id=t.world_id AND g.id=t.audience_id
-        WHERE {" AND ".join(where)} ORDER BY t.seen_at DESC,t.id LIMIT ?""",
+        WHERE {" AND ".join(where)} ORDER BY (a.kind='group' AND t.person_id IS NOT NULL),t.seen_at DESC,t.id LIMIT ?""",
         [*args, limit + 1],
     )
     result = []
@@ -742,14 +751,20 @@ def detail(c: DB, w: str, ident: str, now: int) -> Row:
         )
     )
     linked = []
+    linked_total = 0
     if p:
+        linked_total = value(
+            c,
+            "SELECT count(*) FROM contact peer JOIN audience a ON a.world_id=peer.world_id AND a.id=peer.audience_id WHERE peer.world_id=? AND peer.person_id=? AND peer.id<>? AND peer.hidden=0 AND (a.kind='private' OR ?=0)",
+            (w, p, ident, int(group)),
+        )
         for peer in rows(
             c,
             """SELECT peer.id,peer.audience_id,peer.name,peer.profile,a.kind,group_contact.name AS group_name,
             group_contact.profile AS group_profile FROM contact peer JOIN audience a ON a.world_id=peer.world_id AND a.id=peer.audience_id
             LEFT JOIN contact group_contact ON group_contact.world_id=peer.world_id AND group_contact.id=peer.audience_id
             WHERE peer.world_id=? AND peer.person_id=? AND peer.id<>? AND peer.hidden=0
-            AND (a.kind='private' OR ?=0) ORDER BY (a.kind='private') DESC, peer.last_in DESC LIMIT 24""",
+            AND (a.kind='private' OR ?=0) ORDER BY (a.kind='private') DESC, peer.last_in DESC,peer.id LIMIT 3""",
             (w, p, ident, int(group)),
         ):
             linked.append(
@@ -778,6 +793,7 @@ def detail(c: DB, w: str, ident: str, now: int) -> Row:
         "person": p,
         "profile": Profile.model_validate(unpack(t["profile"])).model_dump(),
         "linked_profiles": linked,
+        "linked_profiles_total": linked_total,
         "address": {
             "mode": pref.get("mode", "inherit"),
             "preferred": pref.get("preferred") or "",
@@ -1042,24 +1058,32 @@ def consent(
         group_admin and purpose == "relay_receive" and t["kind"] == "group"
     ):
         raise Problem("个人同意必须来自本人。", 403)
-    if purpose == "all" and (
-        not allowed
-        or value(
-            c,
-            "SELECT 1 FROM consent WHERE world_id=? AND contact_id=? AND purpose='all' AND source='self' AND effect='deny'",
-            (w, ident),
-        )
-    ):
-        # Resuming basic processing must not resurrect older opt-ins, including 1.0 stops.
+    # Keep privacy commands and internal callers on the same editable settings.
+    key = (w, t["audience_id"], t["person_id"])
+    if purpose == "all" and allowed:
         c.execute(
-            "DELETE FROM consent WHERE world_id=? AND contact_id=? AND source='self' AND effect='allow'",
-            (w, ident),
+            "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ? AND id LIKE 'privacy-stop-%'",
+            key,
         )
-    c.execute(
-        """INSERT INTO consent VALUES(?,?,?,'self',?,?,?,1) ON CONFLICT(world_id,contact_id,purpose,source)
-        DO UPDATE SET effect=excluded.effect,changed_at=excluded.changed_at,expires_at=excluded.expires_at,revision=revision+1""",
-        (w, ident, purpose, "allow" if allowed else "deny", now, expires),
-    )
+    else:
+        for action in ACTIONS if purpose == "all" else (purpose,):
+            if purpose != "all" or not allowed:
+                c.execute(
+                    "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ? AND action=?",
+                    (*key, action),
+                )
+            c.execute(
+                "INSERT OR IGNORE INTO policy VALUES(?,?,?,?,?,?,?,1)",
+                (
+                    w,
+                    ("privacy-stop-" if purpose == "all" else "") + uid(),
+                    t["audience_id"],
+                    t["person_id"],
+                    action,
+                    "allow" if allowed else "deny",
+                    expires,
+                ),
+            )
     if not allowed and purpose in ("analysis", "relation", "all", "record", "reference"):
         c.execute("DELETE FROM proposal WHERE world_id=? AND contact_id=?", (w, ident))
         c.execute(

@@ -364,7 +364,7 @@ def next_occurrence(plan: Plan, now: int, tz: str) -> int | None:
 def arrange(
     c: DB, w: str, plan: Plan, now: int, *, source: str = "admin", message_id: str = ""
 ) -> str:
-    """Dashboard proposals cannot stand in for the speaker's private consent."""
+    """Schedule an arrangement under the current contact settings."""
     if plan.kind == "group_reply":
         raise Problem("群内接话必须来自当前群话题。")
     ctx = access(c, w, plan.contact, now)
@@ -372,18 +372,10 @@ def arrange(
         raise Problem("主动消息已关闭，请先在联系策略中开启。", 409)
     if plan.end <= now:
         raise Problem("联系时段已经结束。")
-    if (
-        ctx.grants.get(plan.kind, {}).get("effect") == "deny"
-        or ctx.grants.get("all", {}).get("effect") == "deny"
-    ):
-        raise Problem("本人已明确拒绝，不能代为恢复。", 403)
-    approved = source == "self" or ctx.contact["kind"] == "group"
-    if (
-        plan.kind in ("interest", "daily", "ritual", "reconnect")
-        and ctx.grants.get(plan.kind, {}).get("effect") == "allow"
-        and not plan.shared
-    ):
-        approved = True
+    ctx.require(plan.kind)
+    if ctx.contact["kind"] == "private":
+        ctx.require("private")
+    ctx.require("record")
     key = digest(
         "arrangement",
         plan.contact,
@@ -409,11 +401,9 @@ def arrange(
         if existing["commitment_id"]:
             if unpack(existing["details"]).get("plan") != plan.model_dump():
                 raise Conflict("同一事项已有安排，请修改原安排或先取消它。")
-            if source == "self" and existing["approval"] == "proposed":
-                return confirm(c, w, plan.contact, existing["id"][:8], now, message_id)
             return existing["id"]
     ident = uid()
-    nxt = next_occurrence(plan, plan.start, ctx.tz) if approved else None
+    nxt = next_occurrence(plan, plan.start, ctx.tz)
     detail = {
         "plan": plan.model_dump(),
         "source": source,
@@ -429,7 +419,7 @@ def arrange(
             plan.topic,
             plan.kind,
             pack(detail),
-            "active" if approved else "proposed",
+            "active",
             nxt,
             now,
         ),
@@ -442,39 +432,10 @@ def arrange(
         origin="subscription",
         source=key,
         commitment=ident,
-        reason="promised" if approved else "awaiting_consent",
+        reason="promised",
     )
     audit(c, w, source, "arrange", jid)
     return jid
-
-
-def confirm(c: DB, w: str, contact: str, short_id: str, now: int, proof: str) -> str:
-    """Accept a single pending proposal by its unambiguous short id in the owning private chat."""
-    pending = rows(
-        c,
-        """SELECT k.job_id,k.commitment_id,m.details FROM candidate k JOIN commitment m
-      ON k.world_id=m.world_id AND k.commitment_id=m.id JOIN job j ON j.world_id=k.world_id AND j.id=k.job_id
-      WHERE k.world_id=? AND k.contact_id=? AND m.state='proposed' AND substr(k.job_id,1,8)=?
-      AND j.state IN ('ready','waiting','running') AND j.expires_at>?
-      AND EXISTS(SELECT 1 FROM world_settings s WHERE s.world_id=j.world_id AND s.delivery=1)""",
-        (w, contact, short_id, now),
-    )
-    if len(pending) != 1:
-        raise Problem("该约定不存在、已处理或已过期。")
-    r = pending[0]
-    details = unpack(r["details"])
-    plan = Plan.model_validate(details["plan"])
-    details.update(source="self", evidence=proof)
-    c.execute(
-        "UPDATE commitment SET state='active',schedule_at=?,details=?,revision=revision+1 WHERE world_id=? AND id=?",
-        (next_occurrence(plan, now, details["zone"]), pack(details), w, r["commitment_id"]),
-    )
-    c.execute(
-        "UPDATE job SET state='ready',next_at=?,revision=revision+1,worker_id=NULL,lease_until=NULL WHERE world_id=? AND id=?",
-        (now, w, r["job_id"]),
-    )
-    log(c, w, r["job_id"], "promised", now)
-    return r["job_id"]
 
 
 def _following(c: DB, r: Row, now: int, *, resume: bool = False) -> None:
@@ -522,6 +483,15 @@ def close_occurrence(c: DB, j: Row, state: str, now: int) -> None:
         (j["world_id"], j["commitment_id"]),
     ):
         return
+    if (
+        r["state"] == "active"
+        and r["schedule_at"] is None
+        and state not in ("cancelled", "revoked", "unknown")
+    ):
+        details = unpack(r["details"])
+        if details.get("plan"):
+            plan = Plan.model_validate(details["plan"])
+            r["schedule_at"] = next_occurrence(plan, now, details["zone"])
     if (
         r["schedule_at"]
         and r["state"] == "active"
@@ -650,12 +620,7 @@ def change(
         if action == "reschedule":
             if start < now - 60 or end <= max(now, start) or end - start > 366 * 86400:
                 raise Problem("请检查联系时段。")
-            if (
-                j["commitment_id"]
-                and actor != "self"
-                and (start < j["starts_at"] or end > j["expires_at"])
-                and not access(c, w, j["contact_id"], now).contact["group_id"]
-            ):
+            if j["commitment_id"]:
                 item = need(
                     c,
                     "SELECT details FROM commitment WHERE world_id=? AND id=?",
@@ -663,12 +628,15 @@ def change(
                 )
                 info = unpack(item["details"])
                 info["plan"].update(start=start, end=end)
-                Plan.model_validate(info["plan"])
-                info["source"] = "admin"
-                info["evidence"] = ""
+                plan = Plan.model_validate(info["plan"])
                 c.execute(
-                    "UPDATE commitment SET state='proposed',schedule_at=NULL,details=?,revision=revision+1 WHERE world_id=? AND id=?",
-                    (pack(info), w, j["commitment_id"]),
+                    "UPDATE commitment SET state='active',schedule_at=?,details=?,revision=revision+1 WHERE world_id=? AND id=?",
+                    (
+                        next_occurrence(plan, start, info["zone"]),
+                        pack(info),
+                        w,
+                        j["commitment_id"],
+                    ),
                 )
             c.execute(
                 "UPDATE candidate SET starts_at=? WHERE world_id=? AND job_id=?",

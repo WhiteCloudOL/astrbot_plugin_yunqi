@@ -122,7 +122,7 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
         if traits.search(line):
             preferred.append(line)
     stable = (preferred or lines) if brief else lines
-    return "\n".join((name, *dict.fromkeys(stable))).strip()[: (460 if brief else 1800)]
+    return "\n".join((name, *dict.fromkeys(stable))).strip()[: (760 if brief else 1800)]
 
 
 def estimate(text: str) -> int:

@@ -497,7 +497,13 @@ class Providers:
                 active[slot] = (instruction, 0)
             request = self.prompts.compile(slot, data, active, persona=persona)
             if slot in ("group_line", "outreach") and output_hint:
-                request = replace(request, dynamic=request.dynamic + "\n" + output_hint)
+                request = replace(
+                    request,
+                    dynamic=request.dynamic
+                    + "\n聊天正文的表达要求（只应用于 text 字段）：\n"
+                    + output_hint
+                    + '\n最终返回 {"text":"聊天正文"}，仅用 JSON 转义表示正文换行。',
+                )
             return (
                 b,
                 cfg,

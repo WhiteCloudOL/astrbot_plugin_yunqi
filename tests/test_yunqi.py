@@ -107,7 +107,7 @@ def test_scoped_preferences_and_member_refusal(world):
         NOON,
     )
     a_ctx = access(c, w, group_a.subject, NOON)
-    assert a_ctx.effects["mention"]["source"] == "本人拒绝"
+    assert a_ctx.effects["mention"]["source"] == "当前成员"
     assert address(c, access(c, w, group_b.subject, NOON))["name"] == "乙组同学"
     s, a = receive(c, a.text, group="甲")
     turn = conversation.prepare(c, s, a, Prompts())

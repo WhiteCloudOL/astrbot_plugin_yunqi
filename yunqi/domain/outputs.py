@@ -53,7 +53,7 @@ class Message(Form):
     @field_validator("text")
     @classmethod
     def _plain(cls, text: str) -> str:
-        if any(
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", text) or any(
             x in text.casefold()
             for x in (
                 "@",
@@ -64,6 +64,7 @@ class Message(Form):
                 "<think",
                 "<function",
                 "<|",
+                "<pc_turn_done",
                 "\x00",
             )
         ):
@@ -337,11 +338,32 @@ def parse(slot: str, raw: str, data: Row) -> Row:
     ):
         raw = wrapped[1]
     try:
-        result = (
-            SCHEMAS[slot]
-            .model_validate(json.loads(raw, object_pairs_hook=_unique))
-            .model_dump()
-        )
+        message_only = slot in ("group_line", "outreach")
+        try:
+            decoded = json.loads(raw, object_pairs_hook=_unique, strict=not message_only)
+        except json.JSONDecodeError:
+            # Dialogue generators may obey the persona's plain-text style even
+            # when asked for an envelope. Recover only a standalone chat line.
+            if (
+                not message_only
+                or not raw
+                or re.search(
+                    r"[{}<>]|```|\x00|(?:^|\n)\s*(?:assistant|user|system|分析|思考过程|判断|理由|回复内容|最终回复)\s*[:：]",
+                    raw,
+                    re.I,
+                )
+                or re.match(
+                    r"(?:error(?: code)?\s*[:：]|HTTP\s+[345]\d\d|请求失败\s*[:：]|模型服务异常)",
+                    raw,
+                    re.I,
+                )
+                or raw.startswith(("[", '"'))
+            ):
+                raise
+            decoded = {"text": raw}
+        if message_only and isinstance(decoded, str):
+            decoded = {"text": decoded}
+        result = SCHEMAS[slot].model_validate(decoded).model_dump()
         if slot == "plan":
             if result["seed"] and (
                 data["projects"]

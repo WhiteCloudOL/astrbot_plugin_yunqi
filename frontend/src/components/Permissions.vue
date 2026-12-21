@@ -10,8 +10,7 @@ const items = computed(() =>
   (props.keys || Object.keys(permissions)).filter(
     (k) =>
       !only.value ||
-      (model.value[k] && model.value[k].effect !== "inherit") ||
-      props.detail.effects[k]?.source === "本人拒绝",
+      (model.value[k] && model.value[k].effect !== "inherit"),
   ),
 );
 </script>

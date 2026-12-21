@@ -22,16 +22,17 @@ REASONS = {
     "involved": "对方参与或主动问过这个项目",
     "same_project": "曾在当前会话提及这一项目，这次有新的进展",
     "shared_history": "有可核实的共同经历",
-    "daily_optin": "本人接受日常分享，且这次进展值得讲述",
+    "daily_optin": "日常分享已启用，且这次进展值得讲述",
+    "configured_contact": "联系设置允许分享这次进展",
     "initiative_off": "已暂停向这位用户主动分享和自然接话",
     "primary_preference": "主要用户的互动偏好提高了这次分享的优先级",
     "idle_contact": "距离上次聊天已有一段时间，适合开启新的日常话题",
     "familiarity": "本会话的熟悉程度提高了这次分享的优先级",
     "model_paused": "云栖已暂停额外模型调用",
     "created": "已登记，等待检查联系条件",
-    "promised": "已在原会话确认约定",
+    "promised": "已登记联系安排",
     "permission": "此用途未获允许，请检查对象与上级限制",
-    "awaiting_consent": "等待本人在原私聊确认",
+    "awaiting_consent": "旧版联系安排",
     "stopped": "本人已拒绝此用途",
     "quiet": "当前是对方的安静时段",
     "window": "还没进入允许联系的时段",
@@ -161,31 +162,14 @@ def job_row(c: DB, w: str, jid: str) -> Row:
     )
 
 
-def personally_subscribed(ctx: Access, kind: str) -> bool:
-    """Identify a self-subscription independently of broader delivery permissions.
-
-    Args:
-        ctx: Current recipient's unexpired consent records.
-        kind: Specific purpose of the spontaneous update.
-
-    Returns:
-        Whether the person opted into this purpose. Hard limits still apply.
-    """
-    grant = ctx.grants.get(kind, {})
-    return grant.get("source") == "self" and grant.get("effect") == "allow"
-
-
-def proactive_subscribed(ctx: Access, kind: str) -> bool:
-    """Resolve spontaneous private contact for a subscriber or an enabled primary user."""
+def proactive_enabled(ctx: Access, kind: str) -> bool:
+    """Resolve spontaneous private contact using effective conversation settings."""
     return bool(
         ctx.contact["kind"] == "private"
         and ctx.allows("private")
         and ctx.allows(kind)
         and kind in ctx.rules.types
-        and (
-            personally_subscribed(ctx, kind)
-            or (ctx.primary_proactive and kind in ("daily", "interest", "reconnect"))
-        )
+        and (not ctx.primary or ctx.primary_proactive)
     )
 
 
@@ -245,7 +229,10 @@ class ContactIntensity:
             return Decision("initiative_off", action="stop")
         if not (self.stranger or self.unfamiliar):
             return None
-        opted_in = personally_subscribed(ctx, kind)
+        opted_in = (
+            ctx.local.get(kind, {}).get("effect") == "allow"
+            or ctx.config.rules.contacts.get(kind) is True
+        )
         involved = role in ("participant", "responded")
         continuation = involved or prior or (self.unfamiliar and role == "interested")
         # Specific, requested follow-ups survive even before a relationship
@@ -371,7 +358,7 @@ def frequency(
         pacing
         and not pacing.primary
         and kind == "reconnect"
-        and personally_subscribed(ctx, kind)
+        and proactive_enabled(ctx, kind)
     ):
         margin = min(margin, 40)
     recent = ctx.rules.recent * 60
@@ -412,7 +399,9 @@ def frequency(
         (w, t["id"], kind == "group_reply", j["id"]),
     )
     if kind == "group_reply":
-        delay = 30 + margin // 2
+        delay = {"quiet": 60, "natural": 30, "active": 18}.get(
+            ctx.rules.air, 30
+        ) + margin // 2
         opening = j.get("opening_job") or unpack(j.get("details")).get("opening_job")
         if opening and previous and previous[0]["job_id"] == opening:
             delay = 8 + margin // 10
@@ -433,11 +422,15 @@ def frequency(
             for x in previous
         ):
             return Decision("no_response", end)
-        similar = one(
-            c,
-            """SELECT at,responded_at FROM submission WHERE world_id=? AND contact_id=?
+        similar = (
+            one(
+                c,
+                """SELECT at,responded_at FROM submission WHERE world_id=? AND contact_id=?
               AND topic_key=? AND job_id<>? ORDER BY at DESC LIMIT 1""",
-            (w, t["id"], digest(normalize(j["topic"])), j["id"]),
+                (w, t["id"], digest(normalize(j["topic"])), j["id"]),
+            )
+            if j["topic"] not in ("群内自然话题", "自然开启或延续话题")
+            else None
         )
         if similar:
             if not similar["responded_at"] and t["last_in"] <= similar["at"]:
@@ -708,11 +701,16 @@ def permission(c: DB, j: Row, ctx: Access, now: int) -> Decision | None:
     for action in required:
         if not ctx.allows(action):
             eff = ctx.effects[action]
-            if eff["source"] == "本人拒绝":
-                return Decision("stopped", action="stop", source="本人拒绝")
             return Decision("permission", now + 1800, source=eff["source"])
     if kind not in ctx.rules.types:
         return Decision("permission", now + 1800, source="联系类型")
+    if (
+        not group
+        and j["origin"] == "life"
+        and kind in ORDINARY
+        and not proactive_enabled(ctx, kind)
+    ):
+        return Decision("permission", now + 1800, source="主要用户设置")
     if details.get("mention"):
         try:
             member = access(c, w, details["mention"], now)
@@ -724,7 +722,6 @@ def permission(c: DB, j: Row, ctx: Access, now: int) -> Decision | None:
             or member.contact["audience_id"] != t["audience_id"]
             or not ctx.allows("mention")
             or not member.allows("mention")
-            or member.grants.get("mention", {}).get("effect") != "allow"
             or member.paused_until > now
         ):
             return Decision("permission", now + 1800, source="群成员点名")
@@ -859,21 +856,7 @@ def assess(
         )
         if not cm or cm["state"] in ("cancelled", "done", "paused"):
             return Decision("revoked", action="stop")
-        if cm["state"] == "proposed":
-            return Decision("awaiting_consent", now + 3600, source="本人确认")
-        if (
-            not group
-            and unpack(cm["details"]).get("source") == "admin"
-            and ctx.grants.get(kind, {}).get("effect") != "allow"
-        ):
-            return Decision("awaiting_consent", now + 3600, source="本人订阅")
-    elif (
-        not group
-        and j["origin"] != "yunjian"
-        and ctx.grants.get(kind, {}).get("effect") != "allow"
-        and not (j["origin"] == "life" and proactive_subscribed(ctx, kind))
-    ):
-        return Decision("awaiting_consent", now + 3600, source="本人订阅")
+
     wait = timing(j, ctx, now)
     if wait:
         return wait

@@ -3,9 +3,19 @@
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
 
 from ..domain.contact_profile import learned_fields
-from ..domain.core import Problem, Row, Scope, normalize, pack, speaker_identity, unpack
+from ..domain.core import (
+    Incoming,
+    Problem,
+    Row,
+    Scope,
+    normalize,
+    pack,
+    speaker_identity,
+    unpack,
+)
 from ..domain.policy import access, contact_row
 from ..domain.settings import Profile
 from ..storage.database import DB, audit
@@ -13,7 +23,7 @@ from . import people
 from .air import SENSITIVE
 
 PERSONAL = re.compile(
-    r"我(?:最|平时|最近|现在)?(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得)|我(?:不|更)希望|平常我|i (?:like|love|prefer|work|study|usually|enjoy|dislike)",
+    r"我(?:最|平时|最近|现在|一直|以前)?(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得|是|叫|学|工作|读|上班|在|玩|有|不太)|我(?:不|更)希望|平常我|我的(?:兴趣|爱好|工作|职业|生日|专业)|i (?:like|love|prefer|work|study|usually|enjoy|dislike|am)",
     re.I,
 )
 CORRECTION = re.compile(
@@ -25,14 +35,57 @@ def worthwhile(text: str) -> bool:
     return bool(len(text) >= 5 and not SENSITIVE.search(text) and PERSONAL.search(text))
 
 
+class ProfileSamples:
+    """Bound short-lived evidence per verified member or group, independently of slang learning."""
+
+    def __init__(self):
+        self.windows: OrderedDict[tuple, tuple[int, list[tuple[str, str]], int]] = (
+            OrderedDict()
+        )
+
+    def clear(self, world: str = "") -> None:
+        if not world:
+            self.windows.clear()
+        else:
+            for key in tuple(self.windows):
+                if key[0] == world:
+                    self.windows.pop(key)
+
+    def collect(
+        self, s: Scope, inc: Incoming, *, group: bool = False
+    ) -> list[tuple[str, str]]:
+        if (
+            inc.command
+            or inc.bot
+            or len(inc.text.strip()) < 4
+            or SENSITIVE.search(inc.text)
+        ):
+            return []
+        key = (s.world, s.epoch, s.policy, s.contact if group else s.subject, group)
+        start, samples, last = self.windows.pop(key, (inc.at, [], 0))
+        if inc.at - start > 1800:
+            start, samples = inc.at, []
+        sample = (s.subject, inc.text[:240])
+        if sample not in samples:
+            samples.append(sample)
+        samples = samples[-10:]
+        enough = (
+            len(samples) >= 5 and len({member for member, _ in samples}) >= 2
+            if group
+            else worthwhile(inc.text) or len(samples) >= 4
+        )
+        interval = 1800 if group else 900
+        ready = enough and (not last or inc.at - last >= interval)
+        self.windows[key] = (start, [] if ready else samples, inc.at if ready else last)
+        while len(self.windows) > 256:
+            self.windows.popitem(last=False)
+        return samples if ready else []
+
+
 def permitted(c: DB, s: Scope, ident: str, members: tuple[str, ...], now: int):
     try:
         ctx = access(c, s.world, ident, now)
-        if (
-            ctx.version != s.policy
-            or "learning" not in ctx.config.features
-            or ctx.effects["analysis"]["hard"]
-        ):
+        if ctx.version != s.policy or ctx.effects["analysis"]["hard"]:
             return None
         if not all(ctx.allows(x) for x in ("learn", "record", "reference", "relation")):
             return None
@@ -66,7 +119,7 @@ def prepare(
         group
         and (len(members) < 2 or len(clean) < 3)
         or not group
-        and not any(worthwhile(text) for _, text in clean)
+        and not (any(worthwhile(text) for _, text in clean) or len(clean) >= 4)
     ):
         return None
     ident = s.contact if group else s.subject

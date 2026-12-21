@@ -24,6 +24,8 @@ import {
   Plus,
   ArrowRight,
   SkipForward,
+  ThumbsUp,
+  ThumbsDown,
 } from "@lucide/vue";
 import {
   state,
@@ -351,7 +353,7 @@ function nextTime(r: Row) {
   if (r.reason === "next_chat" || r.decision?.code === "next_chat")
     return "下次聊天";
   if (r.approval === "proposed" || r.reason === "awaiting_consent")
-    return "待本人确认";
+    return "待处理";
   if (r.reason === "manual_review") return "等待处理";
   if (!enabled.value || guarded.value) return "已暂停";
   const at = Math.max(
@@ -390,7 +392,7 @@ function begin(mode: string) {
 }
 const approvalText: Record<string, string> = {
   active: "约定已确认",
-  proposed: "等待本人确认",
+  proposed: "等待处理",
   cancelled: "约定已取消",
   done: "已兑现约定",
   submitted: "已提交给 AstrBot",
@@ -509,8 +511,8 @@ onBeforeUnmount(() => clearInterval(timer));
 </script>
 <template>
   <Policy v-if="policy" />
-  <section v-else-if="history" class="card limited stack">
-    <div class="row wrap between">
+  <section v-else-if="history" class="card limited stack decision-history">
+    <div class="row wrap between decisions-toolbar">
       <div class="segmented">
         <button
           v-for="(label, id) in {
@@ -527,34 +529,45 @@ onBeforeUnmount(() => clearInterval(timer));
       </div>
       <Filter v-model="list.search" placeholder="搜索用户或群聊" />
     </div>
-    <div v-if="logKind === 'air'" class="row">
-      <span
-        >接话反馈<HelpTip
+    <div
+      v-if="logKind === 'air' && list.rows.length"
+      class="observation-header"
+    >
+      <span>群聊与判断</span>
+      <span>
+        接话反馈<HelpTip
           label="接话反馈如何生效"
           text="可标记近七天的判断，再点一次撤销。最近五次反馈会把本群等待时间调快或调慢，最多两秒。"
-      /></span>
+        />
+      </span>
     </div>
-    <DecisionTrace :items="list.rows">
+    <DecisionTrace :items="list.rows" :observation="logKind === 'air'">
       <template v-if="logKind === 'air'" #actions="{ item }">
         <div
           v-if="
             item.feedback !== undefined && item.at >= Date.now() / 1000 - 604800
           "
-          class="row feedback-actions wrap"
+          class="feedback-actions"
+          role="group"
+          aria-label="接话反馈"
         >
           <button
             v-for="(label, choice) in {
-              reply: '这里可以接',
-              skip: '这里不该插话',
+              reply: '可以接话',
+              skip: '不该插话',
             }"
             :key="choice"
-            class="chip"
-            :class="{ active: item.feedback === choice }"
+            type="button"
+            class="feedback-option"
+            :class="[choice, { active: item.feedback === choice }]"
             :aria-pressed="item.feedback === choice"
+            :title="item.feedback === choice ? '点击撤销反馈' : label"
             :disabled="!!state.busy"
             @click="feedback(item, choice)"
           >
-            <Check v-if="item.feedback === choice" />{{ label }}
+            <ThumbsUp v-if="choice === 'reply'" aria-hidden="true" />
+            <ThumbsDown v-else aria-hidden="true" />
+            {{ label }}
           </button>
         </div>
       </template>
@@ -948,10 +961,7 @@ onBeforeUnmount(() => clearInterval(timer));
           /></span>
           <div class="grow">
             <strong>{{ approvalText[j.approval] || "约定已记录" }}</strong>
-            <p v-if="j.approval === 'proposed'">
-              对方可在原私聊发送「/云栖 确认 {{ j.id.slice(0, 8) }}」。
-            </p>
-            <p v-else>
+            <p>
               {{ kinds[j.kind] }} · {{ when(j.starts_at, j.timezone) }} 开始
             </p>
           </div>
@@ -1075,15 +1085,6 @@ onBeforeUnmount(() => clearInterval(timer));
         :tz="j.timezone"
         :labels="['开始', '最晚联系']"
       />
-      <p
-        v-if="
-          j.approval &&
-          !j.kind.startsWith('group') &&
-          (start < j.starts_at || end > j.expires_at)
-        "
-      >
-        超出原约定时段，需对方再次确认。
-      </p>
     </template>
     <template v-else-if="edit === 'asset'">
       <Picker
@@ -1121,6 +1122,78 @@ onBeforeUnmount(() => clearInterval(timer));
   </Sheet>
 </template>
 <style scoped>
+.decision-history {
+  gap: 12px;
+}
+.decisions-toolbar {
+  gap: 12px;
+}
+.decisions-toolbar .segmented {
+  flex: 0 0 auto;
+  max-width: 100%;
+}
+.decisions-toolbar .filter {
+  flex: 1 1 240px;
+}
+.observation-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 4px 10px;
+  margin-bottom: -12px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.observation-header > span:last-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.feedback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.feedback-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  gap: 5px;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.feedback-option svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.feedback-option.reply:hover:not(:disabled),
+.feedback-option.reply.active {
+  background: var(--mint);
+  border-color: color-mix(in srgb, var(--ok) 38%, var(--line));
+  color: var(--ok);
+}
+.feedback-option.skip:hover:not(:disabled),
+.feedback-option.skip.active {
+  background: var(--peach);
+  border-color: color-mix(in srgb, var(--orange) 38%, var(--line));
+  color: var(--orange);
+}
+.feedback-option.active {
+  font-weight: 650;
+}
 .conversation-row {
   min-height: 76px;
   padding: 12px;

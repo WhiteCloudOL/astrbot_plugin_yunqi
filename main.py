@@ -1,7 +1,6 @@
 """AstrBot entry point for Yunqi. Registration and lifecycle only."""
 
 import asyncio
-import re
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -14,12 +13,11 @@ from astrbot.core.utils.astrbot_path import get_astrbot_config_path
 from pydantic import ValidationError
 
 from .yunqi import PLUGIN
-from .yunqi.domain.core import Problem
+from .yunqi.domain.core import Problem, digest
 from .yunqi.host import chat, commands, presentation, supported_event
-from .yunqi.runtime import ADMISSION, SHORTCUT, TURN, Runtime
+from .yunqi.runtime import ADMISSION, SHORTCUT, Runtime
 from .yunqi.services import creative
 from .yunqi.services.clean_output import clean_response, clean_result
-from .yunqi.services.conversation import Turn
 from .yunqi.storage.database import restore_file
 from .yunqi.web.dashboard import Dashboard
 
@@ -151,87 +149,75 @@ class Yunqi(Star):
             yield event.plain_result(await self._answer(event, str(line)))
 
     async def _creative_request(
-        self, event: AstrMessageEvent, op: str, description: str, asset: str = ""
+        self,
+        event: AstrMessageEvent,
+        op: str,
+        description: str,
+        asset: str = "",
+        self_portrait: bool = False,
     ) -> str:
-        turn = event.get_extra(TURN)
-        text = str(event.message_str)
-        pattern = (
-            r"画(?:一|个|张|点|出|图|幅|给|下|一下|你|我|自己)|绘制|绘图|生成.{0,12}(?:图|插画|照片)"
-            r"|(?:请|帮我|给我|为我|麻烦|能不能|可以|能否|想看你).{0,8}画"
-            r"|(?:^|[\s，,。:：])画(?!画|风|家|面|技)(?=\S)"
-            if op == "绘图"
-            else r"(?:发|发表|发布|分享|写).{0,10}(?:空间|说说|动态)"
-        )
-        intent = re.search(pattern, text)
-        cancellation = re.search(
-            r"(?:不要|别|不用|不必|取消|停止)(?:再|给我|帮我|为我|替我)?\s*"
-            + (r"(?:画|绘制|绘图|生成)" if op == "绘图" else r"(?:发|发布|发表)"),
-            text,
-        )
-        if (
-            not supported_event(event)
-            or not self.runtime.enabled
-            or not isinstance(turn, Turn)
-            or turn.activation != self.runtime.activation
-            or not intent
-            or cancellation
-            and cancellation.start() <= intent.start()
-            or re.search(
-                r"算了.{0,5}(?:别画|不要画|不用画|别发|不用发)|取消(?:绘图|发布|这次)", text
-            )
-        ):
-            return "请在当前会话明确提出绘图或发布空间的要求。"
-        key = "yunqi.creative." + op
-        if event.get_extra(key):
-            return "这轮已经提交过此项创作。"
-        event.set_extra(key, True)
-        if (
-            op == "绘图"
-            and not re.search(
-                r"(?:我本人|我自己|我的)(?:的)?(?:自拍|肖像|画像|头像|照片)", text
-            )
-            and re.search(
-                r"你(?:自己)?(?:给我|帮我)?(?:画|拍|发|来).{0,12}自拍"
-                r"|你(?:自己)?的(?:自拍|肖像|画像|头像|照片)"
-                r"|画(?:一张|张|一下|下|个)?你(?:自己|吧|呀|啊|[，。！？,!?]|$)",
-                text,
-            )
-        ):
-            description = ("当前角色本人出镜。\n" + description)[:3000]
-        try:
-            return await creative.request(
-                self.runtime, turn.scope, op, description, asset=asset
-            )
-        except Problem as exc:
-            return exc.message
-        except ValidationError:
-            return "请调整创作内容。"
-        except Exception as exc:
-            self.runtime._warn(exc, "creative")
-            return "暂时无法提交创作任务。"
+        """Submit a model-selected creation using the authenticated conversation."""
+        if not supported_event(event):
+            return "当前平台不支持此创作工具。"
+        if not self.runtime.enabled:
+            return "云栖已停用。"
+        # Coalesce identical tool retries while allowing different requests in
+        # the same turn. Actual limits are reserved transactionally by the queue.
+        lock = event.get_extra("yunqi.creative.lock")
+        if lock is None:
+            lock = asyncio.Lock()
+            event.set_extra("yunqi.creative.lock", lock)
+        key = digest(op, description.strip(), asset, self_portrait)
+        async with lock:
+            results = event.get_extra("yunqi.creative.results") or {}
+            if key in results:
+                return results[key]
+            try:
+                scope = await creative.event_scope(self.runtime, event)
+                result = await creative.request(
+                    self.runtime,
+                    scope,
+                    op,
+                    description,
+                    asset=asset,
+                    self_portrait=self_portrait,
+                )
+                results[key] = result
+                event.set_extra("yunqi.creative.results", results)
+                return result
+            except Problem as exc:
+                return exc.message
+            except ValidationError:
+                return "请调整创作内容。"
+            except Exception as exc:
+                self.runtime._warn(exc, "creative")
+                return "暂时无法提交创作任务。"
 
     @filter.llm_tool(name="yunqi_draw")
-    async def yunqi_draw(self, event: AstrMessageEvent, scene: str):
-        """用户明确提出绘图、生成插画或自拍等请求时调用。遵循角色绘图能力与额度。
-        成功入队后图片将发到当前会话，勿把入队当作已经完成。
+    async def yunqi_draw(
+        self, event: AstrMessageEvent, scene: str, self_portrait: bool = False
+    ):
+        """使用云栖绘图能力生成插画、自拍、示意图或其他画面。结合当前对话理解创作需求后调用。
+        任务受绘图能力与额度控制。成功入队后会将图片发送到当前会话。
 
         Args:
-            scene(string): 完整画面描述。画当前角色本人时写明角色名称或本人出镜，并保留用户指定的主题、预设名称、风格及要求。
+            scene(string): 描述希望生成的画面，保留对话中的主题、场景、风格和具体要求。可写明场景预设名称。
+            self_portrait(boolean): 当前角色本人出镜时设为 true，使用已设置的角色形象和可用自我参考图。
         """
-        return await self._creative_request(event, "绘图", scene)
+        return await self._creative_request(
+            event, "绘图", scene, self_portrait=self_portrait
+        )
 
     @filter.llm_tool(name="yunqi_publish_space")
     async def yunqi_publish_space(
         self, event: AstrMessageEvent, body: str, asset: str = ""
     ):
-        """仅在用户明确要求发表 QQ 空间动态时调用，选择用户明确提供的公开素材。
+        """根据当前对话和角色意愿发表 QQ 空间图文动态，使用已配置账号、可见范围和发布权限。
 
         Args:
-            body(string): 符合用户明确请求的空间正文。
-            asset(string): 用户明确指定的公开作品编号，可留空。
+            body(string): 准备发表的空间动态正文。
+            asset(string): 可选的本角色可发布作品编号，留空时发表文字动态。
         """
-        if asset and asset not in str(event.message_str):
-            return "请明确指定要发布的公开作品编号。"
         return await self._creative_request(event, "发空间", body, asset)
 
     @filter.on_waiting_llm_request(priority=-80)

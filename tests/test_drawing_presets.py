@@ -10,12 +10,22 @@ import pytest
 from PIL import Image
 
 from yunqi.adapters.images import Files, Images, ImageSettings
-from yunqi.domain.core import Conflict, Incoming, Problem, Target, clock, pack, uid, zone
+from yunqi.domain.core import (
+    Conflict,
+    Incoming,
+    Problem,
+    Target,
+    clock,
+    pack,
+    uid,
+    unpack,
+    zone,
+)
 from yunqi.domain.decisions import assess, job_row
 from yunqi.domain.policy import settings
 from yunqi.domain.settings import CreativePolicy, Profile, ScenePreset, WorldConfig
 from yunqi.jobs import background, leases
-from yunqi.services import bindings, initiative, life, media, people
+from yunqi.services import bindings, creative, initiative, life, media, people
 from yunqi.services.prompts import Prompts
 from yunqi.storage import portable
 from yunqi.storage.database import Database, migrate, need
@@ -452,3 +462,111 @@ def test_portable_presets_retain_only_exported_reference_ids(tmp_path):
         assert cfg.self_reference == public and cfg.self_prompt == "银发"
         assert cfg.scene_presets[1].prompt == "晚霞"
         assert media.self_reference_asset(c, imported, public)["public_reference"] == 0
+
+
+def test_model_selected_drawing_uses_verified_event_and_reserves_quota(tmp_path):
+    """Short chat requests, including after intake, can queue a real drawing job."""
+    now = clock()
+    db = Database(tmp_path)
+    target = Target("test", "local", "bot", "one", "one", "Cloud")
+    inc = Incoming(
+        target,
+        "local:FriendMessage:owner",
+        "owner",
+        "Owner",
+        "",
+        "",
+        uid(),
+        now,
+        "好呀，给我看看",
+    )
+
+    async def refresh():
+        pass
+
+    async def resolve(_arrival):
+        return inc
+
+    async def exercise():
+        await db.open()
+        try:
+
+            def seed(c):
+                w = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                scope = people.ingest(c, inc)
+                own = work(c, w, now, "a")
+                save_config(
+                    c,
+                    w,
+                    WorldConfig(
+                        label="Cloud",
+                        self_prompt="银色长发",
+                        self_reference=own,
+                        creative=CreativePolicy(requested_draw=True),
+                    ),
+                    now,
+                )
+                c.execute(
+                    "INSERT INTO service_setting VALUES(?,'images',?,1)",
+                    (
+                        w,
+                        pack(
+                            ImageSettings(
+                                base="http://localhost:8888", model="image-test"
+                            ).model_dump()
+                        ),
+                    ),
+                )
+                return w, scope, own
+
+            w, original, own = await db.write(seed)
+            rt = SimpleNamespace(
+                db=db,
+                timezone="Asia/Shanghai",
+                wake=asyncio.Event(),
+                refresh_routes=refresh,
+                context=SimpleNamespace(get_config=lambda _: {}),
+                identity=SimpleNamespace(
+                    capture=lambda *a, **k: SimpleNamespace(bot=False),
+                    resolve=resolve,
+                    current=lambda _: True,
+                ),
+            )
+            event = SimpleNamespace(
+                unified_msg_origin=inc.umo, message_str=inc.text, get_extra=lambda _: None
+            )
+            scope = await creative.event_scope(rt, event)
+            assert (
+                scope.subject == original.subject
+                and scope.generation == original.generation
+            )
+            result = await creative.request(
+                rt, scope, "绘图", "暖光下的自拍", self_portrait=True
+            )
+            assert result.startswith("已加入绘图队列")
+            task = await db.read(
+                lambda c: need(
+                    c,
+                    "SELECT id,payload FROM background_task WHERE world_id=? AND kind='images'",
+                    (w,),
+                )
+            )
+            drawing = media.Drawing.model_validate(unpack(task["payload"])["draw"])
+            assert drawing.mode == "角色肖像" and drawing.contact == scope.subject
+            info = await db.read(
+                lambda c: media.scene(c, w, drawing, now, origin="requested")
+            )
+            assert [item["id"] for item in info["references"]] == [own]
+            assert "银色长发" in info["fixed"]
+            assert (
+                await db.read(
+                    lambda c: c.execute(
+                        "SELECT count(*) FROM drawing_charge WHERE world_id=?", (w,)
+                    ).fetchone()[0]
+                )
+                == 1
+            )
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())

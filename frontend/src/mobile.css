@@ -192,7 +192,7 @@
     grid-column: 2;
     grid-row: 1/3;
   }
-  .recent .decision-list button {
+  .recent .decision-list > li > button.decision-entry {
     gap: 9px;
   }
   .time-item {
@@ -433,7 +433,7 @@
   .recent .decision-list {
     margin-top: 5px;
   }
-  .recent .decision-list button {
+  .recent .decision-list > li > button.decision-entry {
     gap: 12px;
   }
   .split .card {
@@ -611,10 +611,10 @@
     padding: 11px 12px;
     font-size: 14px;
   }
-  .decision-list button {
+  .decision-list > li > button.decision-entry {
     gap: 10px;
   }
-  .decision-list button strong {
+  .decision-list > li > .decision-entry strong {
     font-size: 14px;
   }
   .decision-list time {

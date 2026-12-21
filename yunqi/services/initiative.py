@@ -1,8 +1,7 @@
-"""Consider an event in its own right, then nominate at most one willing audience."""
+"""Select meaningful contact opportunities for each eligible conversation."""
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 
 from ..domain.core import Problem, Row, digest, normalize, pack, unpack, zone
@@ -14,9 +13,8 @@ from ..domain.decisions import (
     intensity,
     interest,
     job_row,
-    personally_subscribed,
     prior_progress,
-    proactive_subscribed,
+    proactive_enabled,
     subjects,
 )
 from ..domain.policy import SUPPORTED_CONTACTS, access, settings
@@ -33,13 +31,21 @@ def willing(c: DB, w: str, now: int) -> list[str]:
       JOIN primary_access pa ON pa.world_id=t.world_id AND pa.contact_id=t.id
       LEFT JOIN primary_policy pp ON pp.world_id=t.world_id
       WHERE t.world_id=? AND t.hidden=0 AND a.kind='private' AND t.generation>0 AND pa.weight>0
-      AND ((pa.is_primary=1 AND coalesce(pp.proactive,1)=1) OR EXISTS (
-          SELECT 1 FROM consent s WHERE s.world_id=t.world_id AND s.contact_id=t.id
-          AND s.purpose IN ('interest','daily','reconnect') AND s.effect='allow' AND s.source='self'
-          AND (s.expires_at IS NULL OR s.expires_at>?)))
-      ORDER BY pa.weight DESC,t.last_out,t.id LIMIT 32""",
-        (w, now),
+      AND (pa.is_primary=0 OR coalesce(pp.proactive,1)=1)
+      ORDER BY pa.weight DESC,t.last_out,t.id LIMIT 128""",
+        (w,),
     )
+    enabled = []
+    for item in recipients:
+        try:
+            ctx = access(c, w, item["id"], now)
+        except Problem:
+            continue
+        if any(proactive_enabled(ctx, kind) for kind in ("daily", "interest", "reconnect")):
+            enabled.append(item)
+        if len(enabled) == 32:
+            break
+    recipients = enabled
     _, cfg = settings(c, w)
     groups = rows(
         c,
@@ -203,7 +209,7 @@ def _choose(
             purposes = [
                 key
                 for key in ("reconnect", "interest", "daily")
-                if proactive_subscribed(ctx, key)
+                if proactive_enabled(ctx, key)
             ]
             if t["last_in"] < now - 14 * 86400:
                 if not continuation or "reconnect" not in purposes:
@@ -214,7 +220,10 @@ def _choose(
                 (pacing.stranger or pacing.unfamiliar)
                 and continuation
                 and "reconnect" in purposes
-                and personally_subscribed(ctx, "reconnect")
+                and (
+                    ctx.local.get("reconnect", {}).get("effect") == "allow"
+                    or ctx.config.rules.contacts.get("reconnect") is True
+                )
             ):
                 kind = "reconnect"
             elif shared and "interest" in purposes:
@@ -238,8 +247,7 @@ def _choose(
                 continue
             if pacing.has_history:
                 evidence.append("shared_history")
-            # A familiar recipient can welcome a smaller everyday update. No
-            # amount of familiarity substitutes for consent or a prior project.
+            # A familiar recipient can welcome a smaller everyday update. Frequency remains bounded by the relationship and the configured policy.
             threshold = (
                 max(35, 55 - pacing.preference)
                 if ctx.primary_proactive
@@ -312,12 +320,15 @@ def _choose(
             max(0, pacing.preference)
             if kind == "reconnect"
             and not pacing.primary
-            and personally_subscribed(ctx, kind)
+            and (
+                ctx.local.get(kind, {}).get("effect") == "allow"
+                or ctx.config.rules.contacts.get(kind) is True
+            )
             else pacing.preference
         )
         if not evidence:
             evidence.append(
-                "primary_preference" if ctx.primary_proactive else "daily_optin"
+                "primary_preference" if ctx.primary_proactive else "configured_contact"
             )
         if (
             ctx.primary
@@ -568,7 +579,7 @@ def _nominate(
             not (
                 ctx.allows(kind) and kind in ctx.rules.types
                 if group
-                else proactive_subscribed(ctx, kind)
+                else proactive_enabled(ctx, kind)
             )
             or not ctx.allows("reference")
             or not ctx.allows("record")
@@ -579,7 +590,7 @@ def _nominate(
         if (
             not pacing.weight
             or pacing.weight <= penalty + 40
-            or next_contact > now
+            or (not group and next_contact > now)
             or ctx.rules.initiative_level == "quiet"
             or (not group and (pacing.stranger or pacing.unfamiliar))
         ):
@@ -589,13 +600,19 @@ def _nominate(
         ):
             continue
         if group:
-            minimum = 10 if ctx.rules.initiative_level == "active" else 20
+            minimum = 5 if ctx.rules.initiative_level == "active" else 10
             interval = max(minimum * 60, ctx.rules.recent * 60)
+            interval += penalty * 30 + int(digest(w, ident, today)[:4], 16) % 120
         else:
             minimum = 25 if ctx.rules.initiative_level == "active" else 45
             interval = max(minimum * 60, ctx.rules.recent * 60, ctx.rules.interval * 30)
-        interval += penalty * 120 + int(digest(w, ident, today)[:4], 16) % 600
-        if not (0 < t["last_in"] <= now - interval and t["last_in"] >= now - 7 * 86400):
+            interval += penalty * 120 + int(digest(w, ident, today)[:4], 16) % 600
+        if not (now - 7 * 86400 <= t["last_in"] <= now):
+            continue
+        # Prepare a group opening while the group is still active; the actual
+        # dispatch rechecks its latest activity, quiet hours and frequency limits.
+        start = max(now, t["last_in"] + interval, next_contact)
+        if (not group and start > now) or start > now + 4 * 3600:
             continue
         last = one(
             c,
@@ -619,8 +636,6 @@ def _nominate(
             *profile.get("interest", []),
             *ctx.rules.topics,
         ]
-        if not group:
-            topic_candidates.extend(re.split(r"[,，、;；\n]+", ctx.config.interests))
         topic = next(
             (
                 word.strip()[:100]
@@ -638,7 +653,14 @@ def _nominate(
         if not topic and any(rule.topics for rule in ctx.windows):
             continue
         topic = topic or ("群内自然话题" if group else "自然开启或延续话题")
-        key = digest("idle_contact", today, ident)
+        # Group opportunities may recur after the configured interval. A pending
+        # job already suppresses another nomination for that same conversation.
+        period = max(4 * 3600, ctx.rules.interval * 60)
+        key = (
+            digest("idle_contact", today, ident, now // period)
+            if group
+            else digest("idle_contact", today, ident)
+        )
         if value(
             c,
             "SELECT 1 FROM job WHERE world_id=? AND audience_id=? AND dedup_key=?",
@@ -646,7 +668,7 @@ def _nominate(
         ):
             continue
         plan = outreach.Plan(
-            contact=ident, kind=kind, topic=topic, start=now, end=now + 4 * 3600
+            contact=ident, kind=kind, topic=topic, start=start, end=start + 4 * 3600
         )
         probe = {
             "world_id": w,
@@ -667,7 +689,7 @@ def _nominate(
             "asset_id": None,
             "details": "{}",
             "expires_at": plan.end,
-            "starts_at": now,
+            "starts_at": start,
         }
         gate = assess(c, probe, now)
         if (

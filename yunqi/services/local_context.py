@@ -17,6 +17,11 @@ from lunardate import LunarDate
 from ..domain.core import clock, zone
 from ..domain.regions import cities
 
+WEATHER_TOPIC = re.compile(
+    r"天气|气温|气象|降温|升温|寒潮|下雨|雨天|暴雨|下雪|雪天|刮风|台风|雷雨|雾霾|晴天|阴天|"
+    r"冷不冷|热不热|外面冷|外面热|好冷|好热|冷得|热得|冻手|保暖"
+)
+
 if TYPE_CHECKING:
     from ..domain.settings import WorldConfig
     from ..storage.database import DB, Database

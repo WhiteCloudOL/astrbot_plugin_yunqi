@@ -21,27 +21,7 @@ const locks = computed(
         >
       )[props.detail.kind],
 );
-const command: Row = {
-  daily: "日常",
-  interest: "兴趣",
-  care: "关心",
-  reconnect: "重拾",
-  ritual: "仪式",
-  memory: "记忆",
-};
-const note = computed(() => {
-  if (locks.value)
-    return current.value.source === "本人拒绝"
-      ? "只能由本人在原会话恢复"
-      : "上层已禁止，当前设置不能放宽限制";
-  if (
-    props.detail.kind === "private" &&
-    command[props.purpose] &&
-    props.detail.grants?.[props.purpose]?.effect !== "allow"
-  )
-    return "还需本人发送 /云栖 允许 " + command[props.purpose];
-  return "";
-});
+const note = computed(() => locks.value ? "上层已禁止，当前设置不能放宽限制" : "");
 function set(effect: string) {
   if (effect === "inherit" && !props.detail.permissions[props.purpose]) {
     delete model.value[props.purpose];

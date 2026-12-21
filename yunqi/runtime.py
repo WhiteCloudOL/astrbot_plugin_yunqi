@@ -78,11 +78,13 @@ class Runtime:
         self._publish = asyncio.Event()
         self._intake: asyncio.Queue = asyncio.Queue(256)
         self._effects: asyncio.Queue = asyncio.Queue(64)
+        self._air_effects: asyncio.Queue = asyncio.Queue(16)
         self._workers: list[asyncio.Task] = []
         self._watch: set[tuple[str, str]] = set()
         self._ticks: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._counter = 0
         self.turns = Turns()
+        self.profile_samples = profile_learning.ProfileSamples()
         self._similar: OrderedDict[str, tuple[int, list[str]]] = OrderedDict()
         self._refresh_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
@@ -150,6 +152,14 @@ class Runtime:
         await self.identity.refresh(True)
         await self.refresh_routes()
         await self.refresh_admins(force=True)
+        # Reconsider existing schedules on startup; nomination is idempotent and
+        # dispatch still observes the conversation's configured delivery windows.
+        await self.db.write(
+            lambda c: c.execute(
+                "UPDATE cycle SET next_at=min(next_at,?) WHERE kind='initiative'",
+                (clock(),),
+            )
+        )
         self.running = True
         schema, roles, endpoints = await self.db.read(
             lambda c: (
@@ -194,6 +204,10 @@ class Runtime:
             asyncio.create_task(f(), name="yunqi:" + f.__name__) for f in operations
         ]
         self._workers.extend(
+            asyncio.create_task(self._optional(air_only=True), name="yunqi:air")
+            for _ in range(2)
+        )
+        self._workers.extend(
             asyncio.create_task(self.work.worker(flag), name="yunqi:" + label)
             for flag, label in ((False, "planner"), (True, "images"))
         )
@@ -223,9 +237,10 @@ class Runtime:
             if future and not future.done():
                 future.set_result(None)
             self._intake.task_done()
-        while not self._effects.empty():
-            self._effects.get_nowait()
-            self._effects.task_done()
+        for queue in (self._effects, self._air_effects):
+            while not queue.empty():
+                queue.get_nowait()
+                queue.task_done()
         try:
             async with asyncio.timeout(5):
                 await self.memory.revoke()
@@ -237,6 +252,7 @@ class Runtime:
             self.providers.clear()
             self.air.clear()
             self.learning.clear()
+            self.profile_samples.clear()
             self.vision.clear()
         if hasattr(self, "delivery"):
             await self.delivery.close()
@@ -414,6 +430,7 @@ class Runtime:
                     self.delivery.invalidate(w)
                     self.air.clear(w)
                     self.learning.clear(w)
+                    self.profile_samples.clear(w)
                     self.vision.clear()
                     await self.memory.revoke(w)
             active = await self.db.read(lambda c: people.watched_groups(c, clock()))
@@ -437,6 +454,7 @@ class Runtime:
         self.weather.wake()
         self.air.clear(w)
         self.learning.clear(w)
+        self.profile_samples.clear(w)
         self.vision.clear()
         self.providers.clear()
         self._similar.clear()
@@ -624,10 +642,14 @@ class Runtime:
 
     def effect(self, *task) -> None:
         """Drop optional, short-lived work first if the queue is saturated."""
-        if self._effects.full():
+        queue = self._air_effects if task[0] == "air" else self._effects
+        if queue.full():
             self.dropped += 1
-            return
-        self._effects.put_nowait(task)
+            if queue is self._effects:
+                return
+            queue.get_nowait()
+            queue.task_done()
+        queue.put_nowait(task)
 
     async def _listen(self) -> None:
         while self.running:
@@ -679,16 +701,22 @@ class Runtime:
                 elif inc.group and ctx.allows("observe") and ctx.allows("reference"):
                     self.air.remember(s, inc)
                 if (
-                    inc.wake
+                    not self.model_guard()
                     and not inc.command
-                    and not self.model_guard()
-                    and profile_learning.worthwhile(inc.text)
-                ):
-                    self.effect(
-                        "contact_profile",
-                        s,
-                        {"samples": [(s.subject, inc.text[:240])], "group": False},
+                    and all(
+                        ctx.allows(x) for x in ("learn", "record", "reference", "relation")
                     )
+                    and (
+                        inc.wake
+                        or (inc.group and ctx.allows("observe") and ctx.allows("air_model"))
+                    )
+                ):
+                    for group in (False, True) if inc.group else (False,):
+                        samples = self.profile_samples.collect(s, inc, group=group)
+                        if samples:
+                            self.effect(
+                                "contact_profile", s, {"samples": samples, "group": group}
+                            )
                 if (
                     "learning" in ctx.config.features
                     and (ctx.config.study.expression or ctx.config.study.jargon)
@@ -699,17 +727,6 @@ class Runtime:
                 ):
                     if samples := self.learning.collect(s, inc, ctx.config.study):
                         self.effect("learn", s, samples)
-                        if inc.group:
-                            self.effect(
-                                "contact_profile",
-                                s,
-                                {
-                                    "samples": [
-                                        (item.contact, item.text) for item in samples[-10:]
-                                    ],
-                                    "group": True,
-                                },
-                            )
                 if (
                     "semantic" in ctx.config.features
                     and ctx.allows("semantic")
@@ -740,9 +757,10 @@ class Runtime:
             entry = self._similar.get(digest(key, s.generation - 1))
         return entry[1] if entry and entry[0] > clock() else []
 
-    async def _optional(self) -> None:
+    async def _optional(self, *, air_only: bool = False) -> None:
+        queue = self._air_effects if air_only else self._effects
         while self.running:
-            kind, s, payload = await self._effects.get()
+            kind, s, payload = await queue.get()
             try:
                 if not self.enabled or clock() - s.at > 180:
                     continue
@@ -880,7 +898,7 @@ class Runtime:
             except Exception as exc:
                 self._warn(exc, "context")
             finally:
-                self._effects.task_done()
+                queue.task_done()
 
     def _warn(self, exc: Exception, stage: str = "worker") -> None:
         self.errors += 1

@@ -66,6 +66,11 @@ const kind = ref<"active" | "excluded">(
 );
 const adding = ref(state.args.list === "candidate");
 const added = ref(0);
+const pendingPrimary = shallowRef<{ row: Row; mode: "add" | "inherit" }>();
+const effectivePrimary = computed(() => [
+  ...capabilities.filter(cap => original.value[cap.key]).map(cap => cap.label),
+  "按要求发表空间",
+]);
 const list = useList("primary", () => ({ kind: kind.value }), 140);
 const candidates = useList(
   "primary",
@@ -164,6 +169,17 @@ function open() {
   added.value = 0;
   candidates.search = "";
   adding.value = true;
+}
+function requestChange(row: Row, mode: "add" | "exclude" | "inherit") {
+  if (mode === "add" || (mode === "inherit" && row.admin && row.source === "excluded")) {
+    pendingPrimary.value = { row, mode };
+  } else void change(row, mode);
+}
+async function confirmPrimary() {
+  const pending = pendingPrimary.value;
+  if (!pending) return;
+  pendingPrimary.value = undefined;
+  await change(pending.row, pending.mode);
 }
 async function change(row: Row, mode: "add" | "exclude" | "inherit") {
   if (blocked.value) return;
@@ -400,7 +416,7 @@ async function change(row: Row, mode: "add" | "exclude" | "inherit") {
         :list="list"
         :kind="kind"
         :blocked="blocked || list.summary.revision !== revision"
-        @change="change"
+        @change="requestChange"
       >
         <div class="segmented" role="group" aria-label="查看名单">
           <button
@@ -434,7 +450,7 @@ async function change(row: Row, mode: "add" | "exclude" | "inherit") {
       kind="candidate"
       :list="candidates"
       :blocked="blocked || candidates.summary.revision !== revision"
-      @change="change"
+      @change="requestChange"
     />
     <template #footer>
       <small v-if="added" class="grow good-text" role="status"
@@ -447,6 +463,17 @@ async function change(row: Row, mode: "add" | "exclude" | "inherit") {
       >
         {{ added ? "完成" : "关闭" }}
       </button>
+    </template>
+  </Sheet>
+  <Sheet v-if="pendingPrimary" center title="确认设置主要用户" @close="pendingPrimary = undefined">
+    <div class="stack">
+      <p>将「{{ pendingPrimary.row.label }}」设为主要用户后，此人将在当前登录账号下获得更高的互动强度，并可能启用以下权限。</p>
+      <div class="chip-group"><span class="badge brand" v-for="label in effectivePrimary" :key="label">{{ label }}</span></div>
+      <p class="callout warn">请仅将信任的人设为主要用户。实际能力遵循当前角色及会话设置。</p>
+    </div>
+    <template #footer>
+      <button class="secondary" @click="pendingPrimary = undefined">取消</button>
+      <button class="primary" @click="confirmPrimary">确认设置</button>
     </template>
   </Sheet>
 </template>

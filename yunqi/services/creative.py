@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Image
@@ -10,7 +12,79 @@ from ..adapters.images import config as drawing_config
 from ..domain.core import Problem, Scope, Target, clock
 from ..domain.policy import access
 from ..storage.database import DB, need, one
-from . import bindings, media
+from . import bindings, media, people
+
+
+async def event_scope(rt, event) -> Scope:
+    """Resolve the tool caller from the actual host event, including after a reload."""
+    cfg = rt.context.get_config(event.unified_msg_origin)
+    arrival = rt.identity.capture(event, cfg, text_allowed=False)
+    if not arrival or arrival.bot:
+        raise Problem("无法确认当前会话身份，请刷新机器人会话后重试。", 409)
+    inc = await rt.identity.resolve(arrival)
+    if not inc:
+        raise Problem("当前会话尚未关联可用角色。", 409)
+    await rt.refresh_routes()
+    if not rt.identity.current(inc.target):
+        raise Problem("会话或角色已经切换，请重新发起创作。", 409)
+    selected = event.get_extra("_trace_persona_id")
+    if isinstance(selected, str) and selected and selected != inc.target.persona_name:
+        raise Problem("当前角色已经切换，请重新发起创作。", 409)
+    incoming = replace(inc, text="", command=True, wake=True)
+
+    def resolve(c: DB):
+        bound = bindings.discover(c, incoming, rt.timezone)
+        if not bound or bound["state"] != "active":
+            raise Problem("当前角色尚未启用或会话身份已变化。", 409)
+        w, epoch = bound["world_id"], bound["epoch"]
+        scope = people.ingest(c, incoming)
+        if scope:
+            return scope
+        subject = one(
+            c,
+            """SELECT t.id,t.person_id,t.audience_id FROM route r
+               JOIN audience a ON a.world_id=r.world_id AND a.id=r.audience_id
+               JOIN audience_endpoint d ON d.world_id=r.world_id AND d.audience_id=r.audience_id
+               JOIN contact t ON t.world_id=r.world_id AND t.audience_id=r.audience_id
+               JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
+               WHERE r.world_id=? AND r.epoch=? AND r.umo=?
+                 AND a.kind=? AND coalesce(a.group_id,'')=?
+                 AND d.platform=? AND d.adapter=? AND d.bot_account=?
+                 AND p.platform=d.platform AND p.adapter=d.adapter AND p.bot_account=d.bot_account
+                 AND p.account_id=?""",
+            (
+                w,
+                epoch,
+                inc.umo,
+                "group" if inc.group else "private",
+                inc.group,
+                inc.target.platform,
+                inc.target.adapter,
+                inc.target.bot_account,
+                inc.user,
+            ),
+        )
+        if not subject:
+            raise Problem("当前用户与会话无法使用创作能力。", 403)
+        ctx = access(c, w, subject["id"], clock())
+        room = access(c, w, subject["audience_id"], clock()) if inc.group else ctx
+        return Scope(
+            w,
+            epoch,
+            subject["audience_id"],
+            room.contact["id"],
+            subject["id"] if inc.group else "",
+            subject["person_id"],
+            inc.group,
+            inc.umo,
+            room.contact["generation"],
+            ctx.version,
+            inc.at,
+        )
+
+    scope = await rt.db.write(resolve)
+    await rt.refresh_routes()
+    return scope
 
 
 def permitted_space(c: DB, w: str, row: dict, now: int) -> None:
@@ -61,9 +135,12 @@ async def schedule(
     return True
 
 
-async def request(rt, s: Scope, op: str, arg: str, *, asset: str = "") -> str:
+async def request(
+    rt, s: Scope, op: str, arg: str, *, asset: str = "", self_portrait: bool = False
+) -> str:
     from ..jobs.background import Task, enqueue
 
+    arg = arg.strip()
     if not arg or len(arg) > (3000 if op == "绘图" else 1500):
         raise Problem("请提供合适长度的画面描述或动态正文。")
 
@@ -72,11 +149,15 @@ async def request(rt, s: Scope, op: str, arg: str, *, asset: str = "") -> str:
         bindings.binding(c, s.world, s.epoch)
         ctx = access(c, s.world, s.subject, now)
         purpose = "draw" if op == "绘图" else "publish"
-        purposes = ("record", "reference") if op == "绘图" else (purpose,)
-        for required in purposes:
-            ctx.require(required)
-            if s.group:
-                access(c, s.world, s.contact, now).require(required)
+        if op == "绘图":
+            for required in ("record", "reference"):
+                ctx.require(required)
+                if s.group:
+                    access(c, s.world, s.contact, now).require(required)
+        elif not ctx.allows("publish"):
+            # The member's effective permissions include the group's explicit
+            # restrictions. A group's default is not a second user permission.
+            raise Problem("当前用户没有空间发布权限。", 403)
         cfg = media.allowed(c, s.world, purpose)
         policy = cfg.creative
         if op == "绘图":
@@ -94,6 +175,7 @@ async def request(rt, s: Scope, op: str, arg: str, *, asset: str = "") -> str:
                     draw=media.Drawing(
                         title=arg[:80],
                         scene=arg,
+                        mode="角色肖像" if self_portrait else "自由创作",
                         contact=s.subject,
                         revision=rev,
                     ),
@@ -123,8 +205,10 @@ async def request(rt, s: Scope, op: str, arg: str, *, asset: str = "") -> str:
     ident = await rt.db.write(prepare)
     rt.wake.set()
     if op == "绘图":
+        logger.info("Yunqi requested drawing queued task=%s", ident[:8])
         return "已加入绘图队列，画好后会发到当前会话。"
     if await schedule(rt, s.world, s.epoch, ident, contact=s.subject):
+        logger.info("Yunqi requested space publication queued draft=%s", ident[:8])
         return "已加入空间发布队列。"
     return "动态已保存，发布账号暂不可用，请在创作空间查看。"
 

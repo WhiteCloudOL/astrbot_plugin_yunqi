@@ -70,14 +70,51 @@ def test_group_inheritance_updates_both_observation_and_initiative(role):
     assert not access(c, world, group, NOW + 30).allows("observe")
 
 
-def test_local_opt_in_respects_user_refusal_and_global_pause(role):
-    """A local override can replace a default but never consent or a pause."""
+def test_space_publication_defaults_to_primary_users_and_respects_group_override(role):
+    """A primary member may publish, and explicit group rules still apply."""
+    c, world = role
+    main = people.ingest(
+        c, Incoming(BOT, "default:GroupMessage:g", "owner", "", "g", "", uid(), NOW)
+    )
+    guest = people.ingest(
+        c, Incoming(BOT, "default:GroupMessage:g", "guest", "", "g", "", uid(), NOW)
+    )
+    c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (world, main.person))
+    assert access(c, world, main.subject, NOW).allows("publish")
+    assert not access(c, world, guest.subject, NOW).allows("publish")
+    assert not access(c, world, main.contact, NOW).allows("publish")
+    group = people.detail(c, world, main.contact, NOW)
+    group = people.edit(
+        c,
+        world,
+        people.Edit(
+            contact=main.contact,
+            revision=group["revision"],
+            permissions={"publish": {"effect": "allow"}},
+        ),
+        NOW,
+    )
+    assert access(c, world, guest.subject, NOW).allows("publish")
+    people.edit(
+        c,
+        world,
+        people.Edit(
+            contact=main.contact,
+            revision=group["revision"],
+            permissions={"publish": {"effect": "deny"}},
+        ),
+        NOW,
+    )
+    assert not access(c, world, main.subject, NOW).allows("publish")
+
+
+def test_local_settings_respect_global_pause(role):
+    """A local override replaces a default and remains subject to a pause."""
     c, world = role
     dm = people.ingest(
         c, Incoming(BOT, "default:FriendMessage:101", "101", "A", "", "", uid(), NOW)
     )
     ident = dm.contact
-    people.consent(c, world, ident, "daily", True, NOW)
     assert not access(c, world, ident, NOW).allows("daily")
     info = people.detail(c, world, ident, NOW)
     edit = people.Edit(
@@ -90,7 +127,16 @@ def test_local_opt_in_respects_user_refusal_and_global_pause(role):
     assert saved["remark"] == "Art" and saved["effects"]["daily"]["allowed"]
     c.execute("UPDATE control SET paused_until=?", (NOW + 120,))
     assert allowed_time(access(c, world, ident, NOW), NOW) == ("paused", NOW + 120)
-    people.consent(c, world, ident, "daily", False, NOW + 1)
+    people.edit(
+        c,
+        world,
+        people.Edit(
+            contact=ident,
+            revision=saved["revision"],
+            permissions={"daily": {"effect": "deny"}},
+        ),
+        NOW + 1,
+    )
     assert not access(c, world, ident, NOW + 121).allows("daily")
 
 
@@ -276,3 +322,80 @@ def test_drawing_quotas_count_global_and_group_once(role):
         "requested": 2,
         "total": 3,
     }
+
+
+def test_people_sort_and_linked_search_across_pages(role):
+    """Actual conversations precede group members even on a paginated result."""
+    c, world = role
+    dm = people.ingest(
+        c, Incoming(BOT, "default:FriendMessage:101", "101", "A", "", "", uid(), NOW)
+    )
+    members = []
+    for i in range(5):
+        room = str(500 + i)
+        scope = people.ingest(
+            c,
+            Incoming(
+                BOT,
+                f"default:GroupMessage:{room}",
+                "101",
+                "A",
+                room,
+                f"Room-{i}",
+                uid(),
+                NOW + i + 1,
+            ),
+        )
+        members.append(scope.member)
+    first = people.list_people(c, world, limit=2)
+    all_rows = first["items"]
+    while first["next"]:
+        first = people.list_people(c, world, limit=2, after=first["next"])
+        all_rows += first["items"]
+    assert len({row["id"] for row in all_rows}) == 11
+    assert all(row["kind"] in ("private", "group") for row in all_rows[:6])
+    assert all(row["kind"] == "member" for row in all_rows[6:])
+    detail = people.detail(c, world, dm.contact, NOW + 10)
+    assert len(detail["linked_profiles"]) == 3 and detail["linked_profiles_total"] == 5
+    found = people.list_people(c, world, q="Room-0", linked_from=dm.contact)
+    assert [item["id"] for item in found["items"]] == [members[0]]
+
+
+def test_profile_sampler_collects_ordinary_dialogue_and_isolates_subjects(role):
+    """Ordinary conversation can trigger learning, with no cross-person cache reuse."""
+    from yunqi.services.profile_learning import ProfileSamples
+
+    c, world = role
+    sampler = ProfileSamples()
+    final = []
+    for i, msg in enumerate(
+        (
+            "平时下班后会做手冲咖啡。",
+            "大学学的平面设计。",
+            "喜欢玩种田游戏。",
+            "答复习惯先看例子。",
+        )
+    ):
+        for user in ("101", "102"):
+            incoming = Incoming(
+                BOT,
+                f"default:FriendMessage:{user}",
+                user,
+                user,
+                "",
+                "",
+                uid(),
+                NOW + i,
+                msg,
+            )
+            scope = people.ingest(c, incoming)
+            samples = sampler.collect(scope, incoming)
+            if samples:
+                final.append((scope.subject, samples))
+    assert len(final) == 2
+    assert all(
+        len(samples) == 4 and all(member == subject for member, _ in samples)
+        for subject, samples in final
+    )
+    sampler.clear(world)
+    assert not sampler.windows

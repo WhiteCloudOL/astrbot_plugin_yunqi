@@ -114,7 +114,7 @@ function override(
   <OutputField
     name="voice"
     title="自动语音"
-    help="私聊中，对方可发送「/云栖 允许 语音」授权。"
+    help="开启后按角色和会话的语音设置生效。"
   />
   <OutputField
     name="source"

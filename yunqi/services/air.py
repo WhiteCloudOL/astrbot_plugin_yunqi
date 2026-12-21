@@ -6,6 +6,7 @@ import asyncio
 import re
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
@@ -24,6 +25,7 @@ from ..domain.core import (
     speaker_identity,
     uid,
     unpack,
+    zone,
 )
 from ..domain.decisions import (
     REASONS,
@@ -36,7 +38,7 @@ from ..domain.decisions import (
 from ..domain.persona import persona_context
 from ..domain.policy import Access, access, allowed_time
 from ..storage.database import DB, Database, one, rows, value
-from . import people
+from . import life, people
 from .outreach import RESERVED, Plan, create_job
 from .prompts import estimate, public_voice
 
@@ -51,7 +53,8 @@ SERIOUS = re.compile(
     r"遗体|追悼|葬礼|节哀|病危|低落|分手了|亲人离世|情绪不好"
 )
 OPEN_ASK = re.compile(
-    r"有没有人|谁会|谁知道|来晒|分享一下|谁有|求推荐|有人[做试看遇用]|"
+    r"有没有人|谁会|谁知道|来晒|分享一下|谁有|求推荐|有人[做试看遇用玩]|"
+    r"有人.{1,24}(?:吗|嘛|没|[?？])|有.{1,24}的(?:吗|嘛|没|[?？])|"
     r"(?:大家|大伙|各位|群友|有没有).{0,48}(?:吗|呢|[?？]|聊聊|推荐|晒晒|分享|什么|怎么|哪[个些]|有没)"
 )
 ROLE_QUESTION = re.compile(
@@ -92,6 +95,7 @@ PROFILE_TAGS = re.compile(r"[,，、;；。\n]+")
 THREAD_BUDGET = 2000
 CURRENT_BUDGET = 1320
 HISTORY_BUDGET = 900
+HISTORY_RETENTION = 3600
 
 
 def _clip(body: str, limit: int) -> str:
@@ -337,19 +341,26 @@ def _boundary(
     if now - start >= 26 or now - last.at > 17:
         return "topic_changed"
     text = "\n".join(m.text for m in msgs)
-    if SERIOUS.search(text) or DISPUTE.search(text):
+    if not model and (SERIOUS.search(text) or DISPUTE.search(text)):
         return "inappropriate"
     if BOUNDARY.search(text):
         return "occupied"
-    if SHIFT.search(text):
+    if not model and SHIFT.search(text):
         return "topic_changed"
-    if DECLINE.search(text) or CLOSED.search(text):
+    if DECLINE.search(last.text if model else text) or CLOSED.search(
+        last.text if model else text
+    ):
         return "closed"
-    if ANSWERED.search(text):
+    if not model and ANSWERED.search(text):
         return "already_answered"
-    if any(m.quoted or m.mentions or "@" in m.text for m in msgs) or (
-        not called
-        and re.search(r"你(?:觉得|说说|刚才|上次|怎么|那边|不是|先说)|咱俩|你俩", last.text)
+    if not model and (
+        any(m.quoted or m.mentions or "@" in m.text for m in msgs)
+        or (
+            not called
+            and re.search(
+                r"你(?:觉得|说说|刚才|上次|怎么|那边|不是|先说)|咱俩|你俩", last.text
+            )
+        )
     ):
         return "pair_chat"
     if (
@@ -361,14 +372,11 @@ def _boundary(
         return "pair_chat"
     if PENDING.search(last.text):
         return "pending_more"
-    if (
-        not called
-        and SMALL_TALK.fullmatch(last.text.strip())
-        and not (model and len(msgs) > 1 and OPEN_ASK.search(msgs[-2].text))
-    ):
+    if not model and not called and SMALL_TALK.fullmatch(last.text.strip()):
         return "no_increment"
     if (
-        len(msgs) >= 5
+        not model
+        and len(msgs) >= 5
         and len({m.user for m in msgs[-6:]}) >= 3
         and last.at - msgs[-5].at <= 6
         and not (called or OPEN_ASK.search(last.text))
@@ -606,6 +614,12 @@ class Air:
             code, _ = allowed_time(target, at)
             if code != "eligible":
                 return pacing, code
+        local = datetime.fromtimestamp(at, zone(ctx.config.timezone)).strftime("%H:%M")
+        sleep, wake = ctx.config.sleep, ctx.config.wake
+        if (sleep < wake and sleep <= local < wake) or (
+            sleep > wake and (local >= sleep or local < wake)
+        ):
+            return pacing, "rest"
         # Count in the group's day with the stricter member and group ceilings.
         limits = replace(
             ctx, rules=speaker.rules.model_copy(update={"zone": ctx.rules.zone})
@@ -671,13 +685,44 @@ class Air:
         history = self._history.pop(key, deque(maxlen=24))
         if history and (history[-1][0].epoch, history[-1][0].policy) != (s.epoch, s.policy):
             history.clear()
-        while history and history[0][1].at < inc.at - 900:
+        while history and history[0][1].at < inc.at - HISTORY_RETENTION:
             history.popleft()
         if not any(item.fingerprint == inc.fingerprint for _, item in history):
             history.append((s, replace(inc, text=_clip(inc.text, 400))))
         self._history[key] = history
         if len(self._history) > 256:
             self._history.popitem(last=False)
+
+    def recent_dialogue(
+        self, c: DB, ctx: Access, umo: str, epoch: int, now: int
+    ) -> list[Row]:
+        """Return the group's recent ambient conversation for proactive topic selection."""
+        history = self._history.get((ctx.world, ctx.contact["audience_id"], umo), ())
+        result = []
+        remaining = HISTORY_BUDGET
+        for scope, item in reversed(history):
+            if (
+                scope.epoch != epoch
+                or scope.policy != ctx.version
+                or not 0 <= now - item.at <= HISTORY_RETENTION
+                or forbidden(c, ctx, item.text)
+                or not self._speaker(c, scope, (scope.subject,), now, model=True)
+            ):
+                continue
+            entry = {
+                "role": "assistant" if item.bot else "user",
+                "sender": speaker_identity(item.user, item.name),
+                "text": _clip(item.text, 200),
+                "minutes_ago": (now - item.at) // 60,
+            }
+            cost = estimate(pack(entry)) + 1
+            if cost > remaining:
+                continue
+            result.append(entry)
+            remaining -= cost
+            if len(result) >= ctx.rules.recent_dialogue_limit:
+                break
+        return list(reversed(result))
 
     def _thread(
         self,
@@ -848,7 +893,9 @@ class Air:
                     break
         self._lines = OrderedDict((k, v) for k, v in self._lines.items() if v.expires > now)
         self._history = OrderedDict(
-            (k, v) for k, v in self._history.items() if v and v[-1][1].at >= now - 900
+            (k, v)
+            for k, v in self._history.items()
+            if v and v[-1][1].at >= now - HISTORY_RETENTION
         )
         return pending
 
@@ -880,8 +927,16 @@ class Air:
             "跨度秒": max(0, last.at - msgs[0].at),
             "距末条秒": age,
             "末位连续发言": len(msgs) > 1 and last.user == msgs[-2].user,
+            "末位消息引用他人": bool(
+                last.quoted and last.reply_to != last.target.bot_account
+            ),
+            "末位消息提及其他群友": bool(
+                last.mentions and last.target.bot_account not in last.mentions
+            ),
             "建议": patience,
             "群规": profile.get("group_rules", ""),
+            "互动强度": ctx.rules.initiative_level,
+            "角色当前状态": source.get("role_state", {}),
             "群资料": profile_context(
                 profile,
                 group=True,
@@ -896,7 +951,9 @@ class Air:
         if source["id"]:
             contribution["公开经历"] = (source["milestone"] + " " + source["facts"])[:240]
         else:
-            contribution["依据"] = "只根据当前讨论提出有用的新角度。不代入亲身经历。"
+            contribution["依据"] = (
+                "结合当前对话作自然回应、分享观点或接续话题。只有确有依据时才提及个人经历。"
+            )
         if source.get("called"):
             contribution["呼唤"] = "末位发言可能正在呼唤当前角色，请结合完整话轮确认。"
         if source.get("tags"):
@@ -1014,13 +1071,12 @@ class Air:
         discussion = len(_terms(text)) >= 2 and (
             bool(DISCUSS.search(text)) or len(msgs) > 1
         )
-        shared_floor = discussion and len({m.user for m in msgs}) > 1
         recent = tuple(self._history.get((s.world, s.audience, s.umo), ()))
         thread: list[list] = []
         prior_members: tuple[str, ...] = ()
 
         def context(c: DB):
-            nonlocal thread, prior_members, discussion, shared_floor
+            nonlocal thread, prior_members, discussion
             ctx = access(c, s.world, s.contact, now)
             if ctx.contact["generation"] != s.generation or not (
                 speaker := self._speaker(c, s, members, now, model=False)
@@ -1092,7 +1148,6 @@ class Air:
                 and not called
                 and not invite
                 and any(ch.isalnum() for ch in focus)
-                and not SMALL_TALK.fullmatch(focus.strip())
             ):
                 candidate = next(
                     (
@@ -1107,9 +1162,14 @@ class Air:
                     candidate
                     and candidate["text"]
                     and candidate["phase"] in ("submitted", "confirmed")
-                    and candidate["responded_at"] is None
+                    and (
+                        candidate["responded_at"] is None
+                        or msgs[0].at <= candidate["responded_at"] <= last.at
+                    )
                     and candidate["policy_version"] == s.policy
-                    and 0 < s.generation - candidate["generation"] <= len(msgs)
+                    and 0
+                    < s.generation - candidate["generation"]
+                    <= (len(msgs) if ctx.rules.air == "off" else max(6, len(msgs)))
                     and 0 <= last.at - candidate["changed_at"] <= 120
                     and not SENSITIVE.search(candidate["text"])
                     and not forbidden(c, ctx, candidate["text"])
@@ -1129,7 +1189,9 @@ class Air:
                     if (
                         previous.epoch == s.epoch
                         and previous.policy == s.policy
-                        and 0 < s.generation - previous.generation <= len(msgs)
+                        and 0
+                        < s.generation - previous.generation
+                        <= (len(msgs) if ctx.rules.air == "off" else max(6, len(msgs)))
                         and 0 <= last.at - item.at <= 120
                         and (not opening or item.at > opening["at"])
                         and self._speaker(
@@ -1147,7 +1209,7 @@ class Air:
                     break
             if (
                 opening
-                and ctx.rules.air == "off"
+                and (ctx.rules.air == "off" or SMALL_TALK.fullmatch(focus.strip()))
                 and not ROLE_QUESTION.search(opening["text"])
             ):
                 opening = None
@@ -1173,30 +1235,20 @@ class Air:
                 )
                 if opening and not opening["ref"]:
                     opening = None
-                # A topic may continue across separate coalescing windows. This
-                # is evidence for model assessment, never an automatic reply.
-                if ctx.rules.air in ("natural", "active") and _terms(focus):
+                # Recent turns are conversational evidence even when the reply
+                # uses different words (e.g. a short answer or a related joke).
+                if ctx.rules.air in ("natural", "active") and not SMALL_TALK.fullmatch(
+                    focus.strip()
+                ):
                     for item in thread:
                         if (
                             item[6] == "history"
                             and item[5] == "user"
-                            and item[4] >= -90
+                            and item[4] >= -120
                             and item[1].get("user_id") != last.user
-                            and not any(
-                                pattern.search(item[2])
-                                for pattern in (
-                                    CLOSED,
-                                    DECLINE,
-                                    SHIFT,
-                                    SERIOUS,
-                                    DISPUTE,
-                                    ANSWERED,
-                                )
-                            )
-                            and _terms(focus) & _terms(item[2])
+                            and any(ch.isalnum() for ch in item[2])
                         ):
                             discussion = True
-                            shared_floor = True
             source, interested = _contribution(
                 c, ctx, speaker, pacing, s, focus, now, follow and not invite
             )
@@ -1241,23 +1293,25 @@ class Air:
                     "opening": opening,
                 }
                 interested = selected
-            if not source and not (follow and not invite):
-                open_topic = invite and len(_terms(focus)) >= 2
+            if not source:
+                model_mode = ctx.rules.air in ("quiet", "natural", "active")
+                meaningful = bool(_terms(focus)) or bool(
+                    re.search(r"[a-zA-Z0-9]{2,}", focus)
+                )
+                open_topic = invite and (meaningful or len(msgs) > 1)
+                conversational = (
+                    allow_text
+                    and model_mode
+                    and ctx.rules.air != "quiet"
+                    and not SMALL_TALK.fullmatch(focus.strip())
+                    and (meaningful or discussion)
+                )
                 if (
                     (
                         called
-                        or selected
+                        or (selected and not (follow and not invite))
                         or (open_topic and allow_text)
-                        or (
-                            ctx.rules.air in ("natural", "active")
-                            and discussion
-                            and allow_text
-                            and (
-                                shared_floor
-                                or ctx.rules.air == "active"
-                                or not (pacing.unfamiliar or pacing.stranger)
-                            )
-                        )
+                        or conversational
                     )
                     and not any(
                         rule.topics
@@ -1281,7 +1335,37 @@ class Air:
                     }
                     interested = selected
             if source:
+                current = life.state(c, s.world, now)
+                activity = one(
+                    c,
+                    """SELECT visibility,milestone FROM life_event WHERE world_id=? AND status='ongoing'
+                       AND starts_at<=? AND ends_at>? ORDER BY starts_at DESC LIMIT 1""",
+                    (s.world, now, now),
+                )
+                mood = current["mood"]
+                if (
+                    SENSITIVE.search(mood)
+                    or forbidden(c, ctx, mood)
+                    or forbidden(c, speaker, mood)
+                ):
+                    mood = "平常状态"
+                ongoing = "有空闲时间"
+                if activity:
+                    ongoing = "正在处理自己的安排"
+                    if (
+                        activity["visibility"] == "public"
+                        and not SENSITIVE.search(activity["milestone"])
+                        and not forbidden(c, ctx, activity["milestone"])
+                        and not forbidden(c, speaker, activity["milestone"])
+                    ):
+                        ongoing = _clip(activity["milestone"], 100)
                 source.update(
+                    role_state={
+                        "心情": _clip(mood, 100),
+                        "精力": current["energy"],
+                        "交流意愿": current["social"],
+                        "当前活动": ongoing,
+                    },
                     called=called,
                     engagement_penalty=penalty,
                     tags=topic_tags,
@@ -1306,6 +1390,7 @@ class Air:
         reason = ""
         reply = False
         tone = "neutral"
+        reviewed = False
         weight = pacing.weight if pacing else 0
         if gate:
             reason = gate
@@ -1350,62 +1435,36 @@ class Air:
             reason = "model_paused"
         elif mode == "quiet" and not (follow or invite or source["called"]):
             reason = "uncertain"
-        elif pacing.stranger and not (
-            follow
-            or invite
-            or source["called"]
-            or source.get("topic_interest")
-            and discussion
-            or shared_floor
-            or mode == "active"
-            and discussion
-        ):
-            reason = "low_familiarity"
-        elif pacing.unfamiliar and not (
-            follow
-            or invite
-            or source["called"]
-            or interested
-            and source["matched"]
-            or shared_floor
-            or mode == "active"
-            and discussion
-        ):
-            reason = "low_familiarity"
-        elif (
-            follow
-            or invite
-            or source["called"]
-            or (
-                mode in ("natural", "active")
-                and (
-                    interested
-                    or mode == "active"
-                    or shared_floor
-                    or not pacing.stranger
-                    and not pacing.unfamiliar
-                    and discussion
-                    or (weight >= 120 and source["matched"])
-                )
-                and (weight >= 75 or (interested and source["matched"]))
-                and (
-                    discussion
-                    or ((mode == "active" or weight >= 120) and len(last.text) >= 8)
-                )
-            )
-        ):
+        else:
             if pacing.stranger:
-                patience = "初次接触。优先回应确实呼唤自己、公开提问或明确追问；共同讨论有自然发言空隙且能提供具体相关补充时也可接话，普通感叹保持安静。"
+                patience = "初次接触。优先回应呼唤、公开提问或对自己的回应；共同话题里可以随口回应或给出相关观点，保持礼貌与适当距离。"
             elif pacing.unfamiliar:
-                patience = "交流不多。只在明确邀请或能提供直接相关的新内容时参与。"
+                patience = "交流不多。公开讨论中可以简短接话，也可以回应明确邀请；避免主动假定私下关系。"
             else:
-                patience = (
-                    "相互熟悉。可以简短接上共同关注的话题，但不要打断、抢答或自说自话。"
-                )
-            if source.get("engagement_penalty"):
-                patience += " 最近角色的主动发言较少得到回应，减少无明确邀请的参与，只有确实有价值的补充才发言。"
-            character = persona_context(ctx.config, persona, limit=1800, public=True)
+                patience = "相互熟悉。像普通群友一样接话，简短表达看法、共鸣或好奇，尊重别人的话轮。"
+            if source.get("engagement_penalty", 0) >= 40:
+                patience += " 最近多次发言没有获得回应，降低主动加入的频率；对明确接续的内容仍自然回应。"
+            character = persona_context(
+                ctx.config,
+                persona,
+                limit=1800,
+                public=True,
+                include={
+                    "label",
+                    "occupation",
+                    "personality",
+                    "values",
+                    "interests",
+                    "likes",
+                    "dislikes",
+                    "skills",
+                    "voice",
+                    "social_style",
+                    "boundaries",
+                },
+            )
             key = s.world, s.audience
+            reviewed = True
             review = asyncio.create_task(
                 self._judge(
                     window,
@@ -1431,30 +1490,8 @@ class Air:
             finally:
                 if self._reviews.get(key) is review:
                     self._reviews.pop(key)
-            if opening and reply and reason != "follow_up":
-                reason, reply = "uncertain", False
-            if reply and (invite or source["called"]):
+            if reply and reason != "follow_up" and (invite or source["called"]):
                 reason = "open_invitation"
-            elif reply and follow:
-                reason = "follow_up"
-            elif reply and reason == "follow_up":
-                reason = "new_progress"
-            if (
-                reply
-                and pacing.stranger
-                and not (
-                    follow
-                    or reason == "open_invitation"
-                    or interested
-                    and discussion
-                    or shared_floor
-                    or mode == "active"
-                    and discussion
-                )
-            ):
-                reason, reply = "low_familiarity", False
-        else:
-            reason = "uncertain"
 
         def save(c: DB):
             at = clock()
@@ -1543,7 +1580,7 @@ class Air:
         jid, final_reason = await self.db.write(save)
         cause = final_reason if final_reason in REASONS else "other"
         logger.debug(
-            "Yunqi air decision mode=%s result=%s reason=%s messages=%d history=%d own_messages=%d speakers=%d interested=%s weight=%d model=%s",
+            "Yunqi air decision mode=%s result=%s reason=%s messages=%d history=%d own_messages=%d speakers=%d interested=%s weight=%d model_reviewed=%s",
             mode,
             "reply" if jid else "skip",
             cause,
@@ -1553,7 +1590,7 @@ class Air:
             len(members),
             interested,
             weight,
-            model_enabled and allow_text,
+            reviewed,
         )
         if count := aggregate("air." + cause + str(bool(jid)), 60):
             log = (
@@ -1604,6 +1641,7 @@ class Air:
                     },
                     "contribution": relevant if source["id"] else "",
                     "tone": tone,
+                    "role_state": source.get("role_state", {}),
                 },
                 s,
                 members,

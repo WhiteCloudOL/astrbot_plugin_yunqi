@@ -321,7 +321,7 @@ def test_primary_proactive_nomination_schedules_future_milestone_once(tmp_path):
         assert value(c, "SELECT count(*) FROM job") == 1
         assert assess(c, job_row(c, w, job["id"]), NOW + 1200).allowed
         c.execute("INSERT INTO primary_policy(world_id,proactive) VALUES(?,0)", (w,))
-        assert assess(c, job_row(c, w, job["id"]), NOW + 1201).code == "awaiting_consent"
+        assert assess(c, job_row(c, w, job["id"]), NOW + 1201).code == "permission"
 
 
 def test_idle_proactive_is_once_per_day_and_respects_primary_opt_out(tmp_path):
@@ -451,6 +451,52 @@ def test_pending_private_contact_does_not_block_group_opening(tmp_path):
         assert value(c, "SELECT state FROM job WHERE id=?", (private,)) == "waiting"
         initiative.nominate(c, w, NOW + 900)
         assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 1
+
+
+def test_active_groups_get_independent_pending_openings(tmp_path):
+    """A busy group gets an arrangement before its next quiet opportunity."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, _ = _world(c)
+        for group in ("one", "two"):
+            scope = people.ingest(
+                c,
+                Incoming(
+                    TARGET,
+                    f"bot:GroupMessage:{group}",
+                    "user",
+                    "",
+                    group,
+                    "群",
+                    uid(),
+                    NOW - 10,
+                ),
+            )
+            people.edit(
+                c,
+                w,
+                people.Edit(
+                    contact=scope.contact,
+                    revision=people.detail(c, w, scope.contact, NOW)["revision"],
+                    permissions={"group_open": {"effect": "allow"}},
+                ),
+                NOW,
+            )
+        initiative.nominate(c, w, NOW)
+        jobs = c.execute("SELECT id FROM job WHERE state='waiting'").fetchall()
+        assert len(jobs) == 2
+        for row in jobs:
+            job = job_row(c, w, row[0])
+            assert job["kind"] == "group_open" and job["starts_at"] > NOW
+            assert not leases.claim(c, w, job["id"], NOW)
+            # A new group message immediately before the arranged time moves
+            # delivery back to the configured quiet interval.
+            c.execute(
+                "UPDATE contact SET last_in=? WHERE world_id=? AND id=?",
+                (job["starts_at"] - 1, w, job["contact_id"]),
+            )
+            assert assess(c, job, job["starts_at"]).code == "recent"
+        initiative.nominate(c, w, NOW + 30)
+        assert value(c, "SELECT count(*) FROM candidate WHERE kind='group_open'") == 2
 
 
 def test_multiple_private_and_group_conversations_schedule_independently(tmp_path):
@@ -753,7 +799,7 @@ def test_reenable_skips_missed_ritual_and_never_requeues_a_promise(tmp_path):
 def test_group_interest_needs_a_current_open_turn_and_model_agreement(
     tmp_path, monkeypatch
 ):
-    """Interest can nominate a statement without forcing speech or leaking private data."""
+    """Natural mode reviews ordinary statements and model decisions still protect private data."""
     monkeypatch.setattr(air, "clock", lambda: NOW)
     db = Database(tmp_path)
     calls = []
@@ -763,7 +809,7 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
             await db.read(kwargs["check"])
             calls.append(data)
             return {
-                "action": "skip" if len(calls) == 1 else "reply",
+                "action": "skip" if len(calls) <= 2 else "reply",
                 "ref": "m0",
                 "reason": "new_progress",
                 "tone": "light",
@@ -831,7 +877,8 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
                 service.feed(s, inc, 3)
                 await service.evaluate(service.take(NOW)[0], allow_model=True)
                 if text.startswith("最近"):
-                    assert len(calls) == 1
+                    assert len(calls) == 2
+                    assert not await db.read(lambda c: value(c, "SELECT 1 FROM job"))
                     await db.write(
                         lambda c, person=s.person: (
                             c.execute(
@@ -840,7 +887,7 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
                             ).rowcount
                         )
                     )
-            assert len(calls) == 2 and "代号青瓷" not in str(calls)
+            assert len(calls) == 3 and "代号青瓷" not in str(calls)
             assert "给杯子画了雪花纹" in str(calls[-1]) and "整理花架" not in str(calls)
             jid = await db.read(lambda c: value(c, "SELECT id FROM job"))
             j = await db.write(lambda c: leases.claim(c, w, jid, NOW))

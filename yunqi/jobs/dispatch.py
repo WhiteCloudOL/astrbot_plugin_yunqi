@@ -48,7 +48,7 @@ from ..services import bindings, lexicon, life, local_context
 from ..services.delivery import Delivery, Halt, MessagePlan
 from ..services.prompts import public_voice
 from ..services.usage import BudgetExceeded
-from ..storage.database import DB, Database, one, value
+from ..storage.database import DB, Database, one, rows, value
 from . import leases
 from .sender import Sender, moderate
 
@@ -257,7 +257,11 @@ class Dispatch:
             }
 
         state = await self.db.read(current_life) if kind != "group_reply" else {}
-        fact = {"topic": j["topic"], "角色当地": local, "生活状态": state}
+        fact = {
+            "topic": j["topic"],
+            "角色当地": {key: val for key, val in local.items() if key != "天气"},
+            "生活状态": state,
+        }
         if ctx.allows("reference"):
             recipient = {
                 "platform": j["target"].platform,
@@ -304,7 +308,17 @@ class Dispatch:
                     (w, j["audience_id"], now, w, j["audience_id"], now),
                 )
 
-            if await self.db.read(history_allowed):
+            if j["group"]:
+                ambient = await self.db.read(
+                    lambda c: (
+                        self.air.recent_dialogue(c, ctx, j["umo"], j["epoch"], now)
+                        if history_allowed(c)
+                        else []
+                    )
+                )
+                if any(item["role"] == "user" for item in ambient):
+                    fact["recent_dialogue"] = ambient
+            if not fact.get("recent_dialogue") and await self.db.read(history_allowed):
                 unassigned = j["epoch"] == 1 and not await self.db.read(
                     lambda c: value(
                         c,
@@ -332,6 +346,29 @@ class Dispatch:
                     )
                     if recent and any(role == "对方" for role, _ in recent):
                         fact["recent_dialogue"] = recent
+
+            def recent_openings(c: DB):
+                if not history_allowed(c):
+                    return []
+                return [
+                    item["text"][:180]
+                    for item in rows(
+                        c,
+                        """SELECT json_extract(k.details,'$.sent_text') AS text
+                           FROM submission s JOIN candidate k USING(world_id,job_id)
+                           JOIN job_binding b USING(world_id,job_id)
+                           WHERE s.world_id=? AND s.contact_id=? AND b.epoch=?
+                           AND s.job_id!=? AND s.kind IN ('daily','interest','reconnect','group_open')
+                           AND s.at>=? AND json_extract(k.details,'$.sent_text') IS NOT NULL
+                           ORDER BY s.at DESC LIMIT 3""",
+                        (w, j["contact_id"], j["epoch"], jid, now - 3 * 86400),
+                    )
+                    if item["text"] and not forbidden(c, ctx, item["text"])
+                ]
+
+            previous = await self.db.read(recent_openings)
+            if previous:
+                fact["recent_proactive"] = previous
             logger.debug(
                 "Yunqi proactive context job=%s kind=%s dialogue_messages=%d",
                 jid[:8],
@@ -349,6 +386,23 @@ class Dispatch:
                 fact["continuation"] = (
                     "同一项目在原会话里提过的事。自然接上新变化，不复述旧事，不假设对方读过或追问回应。"
                 )
+        # Weather is context for a relevant topic, not a default conversation
+        # starter. Do not let the role's earlier weather messages renew it.
+        human_context = [
+            item.get("text", "") if isinstance(item, dict) else item[1]
+            for item in fact.get("recent_dialogue", [])
+            if (item.get("role") == "user" if isinstance(item, dict) else item[0] == "对方")
+        ]
+        weather_focus = " ".join(
+            [
+                j["topic"],
+                fact.get("activity", ""),
+                fact.get("result", ""),
+                *human_context[-3:],
+            ]
+        )
+        if "天气" in local and local_context.WEATHER_TOPIC.search(weather_focus):
+            fact["角色当地"]["天气"] = local["天气"]
         prompts = await self.db.read(
             lambda c: self.providers.prompts.active(
                 c, w, ctx.contact["audience_id"] if j["group"] else ""
@@ -375,11 +429,19 @@ class Dispatch:
             contribution = {"身份范围": window.get("identity_scope", {})}
             if window["contribution"]:
                 contribution["公开经历"] = window["contribution"]
-            if re.search(
-                r"天气|气温|温度|下雨|下雪|刮风|冷不冷|热不热|几点|周几|节日|放假|日期|当地时间",
-                cue,
-            ):
-                contribution["角色当地"] = local
+            if role_state := window.get("role_state"):
+                contribution["角色当前状态"] = {
+                    key: val
+                    for key, val in role_state.items()
+                    if key in ("心情", "当前活动")
+                }
+            weather_related = local_context.WEATHER_TOPIC.search(cue)
+            if weather_related or re.search(r"几点|周几|节日|放假|日期|当地时间", cue):
+                contribution["角色当地"] = {
+                    key: val
+                    for key, val in local.items()
+                    if key != "天气" or weather_related
+                }
             return (
                 await generate(
                     "group_line",
@@ -401,12 +463,16 @@ class Dispatch:
             timing_fact = {**fact, "角色当地": {"日期": local["日期"]}}
             if recent := fact.get("recent_dialogue"):
                 tail = recent[-4:]
-                if not any(role == "对方" for role, _ in tail):
+                if isinstance(recent[0], dict):
+                    last_user = next(
+                        (item for item in reversed(recent) if item["role"] == "user"), None
+                    )
+                else:
                     last_user = next(
                         (item for item in reversed(recent) if item[0] == "对方"), None
                     )
-                    if last_user:
-                        tail = [last_user, *tail[-3:]]
+                if last_user and last_user not in tail:
+                    tail = [last_user, *tail[-3:]]
                 timing_fact["recent_dialogue"] = tail
             result = await generate(
                 "timing",
@@ -415,16 +481,24 @@ class Dispatch:
                     "progress": timing_fact,
                     "last_turn": {
                         "角色": j["target"].persona_name,
-                        "互动": "最近一小时内聊过"
-                        if ctx.contact["last_in"] > self.now() - 3600
-                        else "目前没有正在进行的对话",
+                        "互动": (
+                            "本群已达到联系策略要求的安静间隔，当前可以考虑自然开启公共话题"
+                            if j["group"]
+                            else "最近一小时内聊过"
+                            if ctx.contact["last_in"] > self.now() - 3600
+                            else "目前没有正在进行的对话"
+                        ),
                         "距上次来讯分钟": max(0, (now - ctx.contact["last_in"]) // 60)
                         if ctx.contact["last_in"]
                         else None,
                         "主要用户主动联系": bool(ctx.primary_proactive),
-                        "回应意愿": "近期较少回应，优先等待或留到普通聊天"
-                        if penalty >= 20
-                        else "按当前话题与时机判断",
+                        "回应意愿": (
+                            "近期多次主动发言少有回应，选择轻量且确实合适的话题，避免重复"
+                            if penalty >= 45
+                            else "此前主动发言未明确获得回应，降低频率，遇到自然话题仍可轻松开场"
+                            if penalty >= 20
+                            else "按当前话题与时机判断"
+                        ),
                         "关系": j["style"].get("initiative", "")
                         if not j["group"] and j.get("style")
                         else "",
@@ -442,6 +516,11 @@ class Dispatch:
                 result["reason"],
             )
             if result["action"] != "now":
+                if j["group"] and result["action"] in ("wait", "next_chat"):
+                    delay = {"quiet": 1800, "natural": 600, "active": 300}[
+                        ctx.rules.initiative_level
+                    ]
+                    return Decision("timing", self.now() + delay)
                 return {
                     "wait": Decision("timing", self.now() + 1800),
                     "next_chat": Decision("next_chat", j["expires_at"], "next_chat"),

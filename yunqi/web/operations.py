@@ -305,7 +305,7 @@ def execute(
             )
             w = require["source"]
         return people.list_people(
-            c, w, p.q, p.kind, p.after, p.group, p.limit, p.modified, p.adapter
+            c, w, p.q, p.kind, p.after, p.group, p.limit, p.modified, p.adapter, p.contact
         )
     if op == "person":
         return people.detail(c, w, p.id, now)

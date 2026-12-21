@@ -36,21 +36,14 @@ const titles: Record<string, string> = {
   air_model: "群聊语境交给模型",
 };
 const notes: Record<string, string> = {
-  private: "控制此范围的主动私聊。角色主动消息开关、暂停与本人授权仍然生效。",
+  private: "控制此范围的主动私聊。遵循角色主动消息开关、频率和勿扰设置。",
   group_open: "在合适时机主动开启或延续群聊话题，可以分享公开活动。",
   observe:
     "开启群聊主动接话或读空气时，未单独设置的观察权限自动跟随参与方式。可按群单独关闭。",
   group_reply:
     "独立控制是否主动参与群聊。模型读空气模式默认启用；规则模式可单独开启。",
   air_model:
-    "模型读空气模式默认跟随开启；相关成员的明确关闭和上级限制始终生效。规则模式可以单独授权模型使用当前窗口原文。",
-};
-const consent: Record<string, string> = {
-  interest: "兴趣",
-  daily: "日常",
-  care: "关心",
-  reconnect: "重拾",
-  ritual: "仪式",
+    "模型读空气模式默认跟随开启；相关成员的明确关闭和上级限制始终生效。规则模式可以单独设置模型是否参考当前窗口。",
 };
 const choices = [
   { value: "inherit", text: "继承" },
@@ -111,12 +104,6 @@ function status(k: string) {
   if (locked(k)) return locked(k);
   if (!enabled(k)) return "";
   if (k in kinds && !rules.value.types.includes(k)) return "联系类型已限制";
-  if (
-    props.detail?.kind === "private" &&
-    consent[k] &&
-    props.detail.grants[k]?.effect !== "allow"
-  )
-    return "待本人授权";
   if (props.detail?.kind === "member")
     return inherited(k) ? "" : "本群尚未开启";
   if (
@@ -128,23 +115,18 @@ function status(k: string) {
   if (k === "observe" && rules.value.air === "off" && !enabled("group_reply"))
     return "暂未启用群聊参与";
   if (["air_model", "group_reply"].includes(k) && !enabled("observe"))
-    return "尚未授权群消息观察";
+    return "群消息观察未开启";
   if (k === "group_reply" && rules.value.air === "watch") return "当前仅观察";
   if (
     k === "group_reply" &&
     !["off", "watch"].includes(rules.value.air) &&
     !enabled("air_model")
   )
-    return "读空气尚未获模型权限";
+    return "读空气模型未启用";
   return "";
 }
 function help(k: string) {
-  if (locked(k))
-    return locked(k) === "本人拒绝"
-      ? "由本人在原会话恢复授权。"
-      : "需先解除上级限制。";
-  if (props.detail?.kind === "private" && consent[k])
-    return "由本人在私聊中发送 /云栖 允许 " + consent[k] + "。";
+  if (locked(k)) return "需先解除上级限制。";
   return notes[k];
 }
 </script>

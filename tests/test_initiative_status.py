@@ -36,7 +36,17 @@ def test_initiative_overview_counts_only_effective_permissions_and_real_cycle(tm
         c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (world, owner.person))
         friend = receive("friend")
         people.consent(c, world, friend.contact, "daily", True, now - 500)
-        receive("unsubscribed")
+        disabled = receive("disabled")
+        people.edit(
+            c,
+            world,
+            people.Edit(
+                contact=disabled.contact,
+                revision=1,
+                permissions={"private": {"effect": "deny"}},
+            ),
+            now,
+        )
         group = receive("member", "room")
         people.edit(
             c,

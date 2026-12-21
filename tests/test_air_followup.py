@@ -1,13 +1,22 @@
 """Verify a real group follow-up through local scheduling and template compilation."""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
 from yunqi.domain.core import Incoming, Target, pack, uid, zone
 from yunqi.jobs import leases
 from yunqi.jobs.dispatch import Dispatch
-from yunqi.services import air, bindings, conversation, life, outreach, people
+from yunqi.services import (
+    air,
+    bindings,
+    conversation,
+    life,
+    local_context,
+    outreach,
+    people,
+)
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, value
 
@@ -497,6 +506,9 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
     async def judge(world, slot, data, **kwargs):
         await db.read(kwargs["check"])
         calls.append(data["thread"])
+        assert {"心情", "精力", "交流意愿", "当前活动"} <= data["rules"][
+            "角色当前状态"
+        ].keys()
         return {
             "action": "reply",
             "reason": "new_progress",
@@ -530,6 +542,7 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
                         ("one", "这几天在研究不同颜色的釉料"),
                     ],
                 ),
+                ("ordinary", [("one", "刚把新买的键盘装好，声音好舒服")]),
             ):
 
                 def receive(c, user, body, at, group=group):
@@ -567,9 +580,215 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
                     == 1
                 )
                 assert [item[2] for item in calls[-1]] == [body for _, body in messages]
-            assert len(calls) == 2
+            assert len(calls) == 3
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET settings=? WHERE world_id=?",
+                    (
+                        pack(
+                            {"sleep": "11:00", "wake": "13:00", "rules": {"air": "natural"}}
+                        ),
+                        world,
+                    ),
+                )
+            )
+            sleeping = Incoming(
+                target,
+                "bot:GroupMessage:resting",
+                "one",
+                "",
+                "resting",
+                "",
+                uid(),
+                now - 4,
+                "新买的键盘到啦",
+                wake=True,
+            )
+            scope = await db.write(lambda c: people.ingest(c, sleeping))
+            sleeping = replace(sleeping, wake=False)
+            service.feed(scope, sleeping, 3)
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert len(calls) == 3
+            assert (
+                await db.read(
+                    lambda c: value(
+                        c,
+                        "SELECT reason FROM observation WHERE contact_id=?",
+                        (scope.contact,),
+                    )
+                )
+                == "rest"
+            )
         finally:
             service.clear()
             await db.close()
 
     asyncio.run(run())
+
+
+def test_group_model_reviews_short_semantic_continuation_across_windows(
+    tmp_path, monkeypatch
+):
+    """Different words in adjacent turns still give the model a chance to participate."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+
+    async def judge(world, slot, data, **kwargs):
+        await db.read(kwargs["check"])
+        assert [(item[2], item[6]) for item in data["thread"]] == [
+            ("刚买了一把新的机械键盘", "history"),
+            ("什么轴", "current"),
+        ]
+        return {"action": "reply", "reason": "new_progress", "ref": "m0", "tone": "light"}
+
+    async def exercise():
+        await db.open()
+        service = air.Air(db, SimpleNamespace(run=judge))
+        try:
+            world = await db.write(
+                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+            )
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (pack({"rules": {"air": "natural"}}), world),
+                )
+            )
+            previous = Incoming(
+                target,
+                "bot:GroupMessage:g",
+                "first",
+                "",
+                "g",
+                "",
+                uid(),
+                now - 50,
+                "刚买了一把新的机械键盘",
+                wake=True,
+            )
+            current = Incoming(
+                target,
+                "bot:GroupMessage:g",
+                "second",
+                "",
+                "g",
+                "",
+                uid(),
+                now - 4,
+                "什么轴",
+                wake=False,
+            )
+            scope = await db.write(lambda c: people.ingest(c, previous))
+            service.remember(scope, previous)
+            scope = await db.write(lambda c: people.ingest(c, current, observing=True))
+            service.feed(scope, current, 3)
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert (
+                await db.read(
+                    lambda c: value(
+                        c, "SELECT count(*) FROM candidate WHERE kind='group_reply'"
+                    )
+                )
+                == 1
+            )
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+def test_group_opening_prefers_recent_public_conversation_and_contextual_weather(
+    tmp_path, monkeypatch
+):
+    """An unrelated group discussion must not be seeded with an unsolicited weather topic."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    monkeypatch.setattr(local_context, "snapshot", lambda *a, **k: {"天气": "晴 2℃"})
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    captured = []
+
+    async def generate(world, slot, data, **kwargs):
+        assert slot == "outreach"
+        captured.append(data["fact"])
+        return {"text": "有点好奇你们怎么想的"}
+
+    async def exercise():
+        await db.open()
+        providers = SimpleNamespace(run=generate, prompts=Prompts())
+        service = air.Air(db, providers)
+        try:
+            world = await db.write(
+                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 7200)
+            )
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (
+                        pack(
+                            {"rules": {"air": "natural", "contacts": {"group_open": True}}}
+                        ),
+                        world,
+                    ),
+                )
+            )
+            for group, body in (
+                ("game", "新地图的剧情挺有意思"),
+                ("weather", "今天外面好冷啊"),
+            ):
+                inc = Incoming(
+                    target,
+                    f"bot:GroupMessage:{group}",
+                    "one",
+                    "",
+                    group,
+                    "",
+                    uid(),
+                    now - 1800,
+                    body,
+                    wake=True,
+                )
+                scope = await db.write(lambda c, inc=inc: people.ingest(c, inc))
+                service.remember(scope, inc)
+                jid = await db.write(
+                    lambda c, scope=scope: outreach.create_job(
+                        c,
+                        world,
+                        outreach.Plan(
+                            contact=scope.contact,
+                            kind="group_open",
+                            topic="群内自然话题",
+                            start=now,
+                            end=now + 3600,
+                        ),
+                        now,
+                        origin="life",
+                        source=uid(),
+                        reason="idle_contact",
+                    )
+                )
+                job = await db.write(lambda c, jid=jid: leases.claim(c, world, jid, now))
+                assert job
+                dispatch = Dispatch(
+                    db,
+                    SimpleNamespace(persona=lambda _: "小云"),
+                    providers,
+                    None,
+                    service,
+                    lambda: False,
+                    lambda *_: 0,
+                    None,
+                    now=lambda: now,
+                )
+                assert await dispatch._text(job, lambda _: None, SimpleNamespace(prompt=""))
+                assert captured[-1]["recent_dialogue"][0]["text"] == body
+            assert "天气" not in captured[0]["角色当地"]
+            assert captured[1]["角色当地"]["天气"] == "晴 2℃"
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())

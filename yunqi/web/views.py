@@ -16,7 +16,7 @@ from ..domain.decisions import (
     frequency,
     job_row,
     permission,
-    proactive_subscribed,
+    proactive_enabled,
     timing,
     usable,
 )
@@ -231,7 +231,7 @@ def initiative_status(c: DB, w: str, now: int) -> Row:
         if not (ctx.allows("record") and ctx.allows("reference")):
             continue
         if ctx.contact["kind"] == "private" and any(
-            proactive_subscribed(ctx, kind) for kind in ("daily", "interest", "reconnect")
+            proactive_enabled(ctx, kind) for kind in ("daily", "interest", "reconnect")
         ):
             private += 1
             primary += int(ctx.primary)

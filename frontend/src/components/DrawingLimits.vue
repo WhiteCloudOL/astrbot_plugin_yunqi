@@ -21,23 +21,23 @@ const defaults = {
 const fields = [
   {
     key: "total",
-    label: "每日绘图总量",
+    label: "绘图合计",
     help: "所有角色、自主与按要求绘图合计。",
   },
-  { key: "auto", label: "每日自主绘图总量", help: "所有角色自行发起的绘图。" },
+  { key: "auto", label: "自主绘图", help: "所有角色自行发起的绘图。" },
   {
     key: "requested",
-    label: "每日按要求绘图总量",
+    label: "按要求绘图",
     help: "聊天请求和工作台手动发起的绘图。",
   },
   {
     key: "session_auto",
-    label: "单会话每日自主绘图",
+    label: "自主绘图",
     help: "用于指定会话的自主绘图，角色独立创作只计入全局和角色上限。",
   },
   {
     key: "session_requested",
-    label: "单会话每日按要求绘图",
+    label: "按要求绘图",
     help: "每个私聊或群聊的默认额度，群内各成员共享群聊额度。",
   },
 ] as const;
@@ -74,31 +74,21 @@ defineExpose({
   />
   <div v-else class="stack">
     <section class="card stack">
-      <h2 class="row"><ChartNoAxesColumn />全局绘图额度</h2>
-      <p class="muted">
-        按安装时区每日计算，填 0 禁用，填 -1 不限次数。每次加入绘图队列计一次。
-      </p>
-      <template v-for="field in fields" :key="field.key">
-        <h3 v-if="field.key === 'session_auto'">单会话默认额度</h3>
-        <label class="field">
-          <div class="row between">
-            <span>{{ field.label }} <HelpTip :text="field.help" /></span>
-            <ResetButton
-              v-if="values[field.key] !== defaults[field.key]"
-              :label="field.label"
-              @reset="values[field.key] = defaults[field.key]"
-            />
-          </div>
-          <div class="row">
-            <input
-              v-model.number="values[field.key]"
-              type="number"
-              min="-1"
-              max="10000"
-              :aria-label="field.label"
-            /><small>次/日</small>
-          </div>
-        </label>
+      <h2 class="row"><ChartNoAxesColumn />每日绘图额度 <HelpTip text="每次入队计一次。0 为禁用，-1 为不限。全部角色额度按安装时区计算，单会话可单独覆盖。" /></h2>
+      <template v-for="scope in [{title: '所有角色合计', fields: fields.slice(0, 3)}, {title: '每个私聊或群聊默认额度', fields: fields.slice(3)}]" :key="scope.title">
+        <h3>{{ scope.title }}</h3>
+        <div class="quota-grid">
+          <label v-for="field in scope.fields" :key="field.key" :class="['field', { 'quota-total': field.key === 'total' }]">
+            <div class="row between">
+              <span>{{ field.label }} <HelpTip :text="field.help" /></span>
+              <ResetButton v-if="values[field.key] !== defaults[field.key]" :label="field.label" @reset="values[field.key] = defaults[field.key]" />
+            </div>
+            <div class="row">
+              <input v-model.number="values[field.key]" type="number" min="-1" max="10000" :aria-label="scope.title + field.label" />
+              <small class="quota-unit">次/日</small>
+            </div>
+          </label>
+        </div>
       </template>
     </section>
     <aside class="card stack">
@@ -114,3 +104,9 @@ defineExpose({
     </aside>
   </div>
 </template>
+
+<style scoped>
+.quota-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 150px),1fr)); gap: 14px; }
+.quota-total { grid-column: 1 / -1; }
+.quota-unit { flex: 0 0 auto; white-space: nowrap; }
+</style>

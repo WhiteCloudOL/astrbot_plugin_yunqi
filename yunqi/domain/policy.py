@@ -37,7 +37,7 @@ class Access:
     primary_proactive: bool = False
 
     def allows(self, action: str) -> bool:
-        """Resolve authorization including the user's own refusal."""
+        """Resolve the effective hierarchical settings."""
         return bool(self.effects.get(action, {}).get("allowed"))
 
     def require(self, action: str) -> None:
@@ -163,6 +163,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
         else None
     )
     if primary and primary["is_primary"]:
+        effects["publish"] = {"allowed": True, "source": "主要用户", "hard": False}
         for key, flag in (
             ("relay_send", "relay"),
             ("relay_receive", "receive"),
@@ -210,56 +211,12 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
                 "hard": r["effect"] == "deny",
                 "expires_at": r["expires_at"],
             }
-    grants = {}
-    for r in rows(
-        c,
-        """SELECT purpose,effect,source,changed_at,expires_at FROM consent
-        WHERE world_id=? AND contact_id=? AND (expires_at IS NULL OR expires_at>?) ORDER BY effect""",
-        (w, t["id"], now),
-    ):
-        key = r["purpose"]
-        if key not in effects and key != "all":
-            continue
-        grants[key] = r
-        if r["effect"] == "deny":
-            affected = ACTIONS if key == "all" else [key]
-            for action in affected:
-                effects[action] = {"allowed": False, "source": "本人拒绝", "hard": True}
-        elif (
-            key in effects
-            and not effects[key]["hard"]
-            and r["source"] == "self"
-            and (key not in cfg.rules.contacts or effects[key]["allowed"])
-        ):
-            # A user can opt into personal processing, never grant group or publication authority.
-            if (
-                (key == "voice" and t["kind"] == "private")
-                or (
-                    key == "relay_receive"
-                    and (t["kind"] == "private" or not t["person_id"])
-                )
-                or key
-                in {
-                    "mention",
-                    "merge",
-                    "fingerprints",
-                    "private",
-                    "memory",
-                    "care",
-                    "ritual",
-                    "interest",
-                    "daily",
-                    "reconnect",
-                    "promise",
-                }
-            ):
-                effects[key] = {"allowed": True, "source": "本人同意", "hard": False}
+    grants = {}  # Legacy response field; effective permissions are stored in policy.
     inherited = cfg.rules.model_dump()
     windows = [cfg.rules]
     for item in [a] if a is t else [a, t]:
         overrides = unpack(item["overrides"])
-        # Per-contact capabilities live in the permission table, with expiry and
-        # consent checks. They never shadow the role's defaults as a nested map.
+        # Per-contact capabilities live in the permission table, with expiry. They never shadow the role's defaults as a nested map.
         overrides.pop("contacts", None)
         if overrides and (not overrides.get("expires_at") or overrides["expires_at"] > now):
             inherited.update(overrides)
@@ -283,7 +240,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
     if t["kind"] == "group" and s["delivery"]:
         model_air = result["air"] in ("quiet", "natural", "active")
         # The setting selects group participation. Missing capability entries
-        # follow that choice; stored overrides and refusals still take priority.
+        # follow that choice; stored overrides still take priority.
         for key, default in (
             ("group_reply", model_air),
             ("observe", result["air"] != "off" or effects["group_reply"]["allowed"]),
