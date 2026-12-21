@@ -792,14 +792,12 @@ onBeforeUnmount(() => clearInterval(timer));
             class="timeline-item pending-item"
             @click="select(r.id)"
           >
-            <span class="row between wrap"
-              ><span class="badge brand">{{ nextTime(r) }}</span
-              ><small>{{ kinds[r.kind] }}</small></span
-            >
-            <strong>{{ r.topic }}</strong>
-            <span class="state-line" :class="tint(reason(r))"
-              ><i />{{ shortReason(r) }}</span
-            >
+            <div class="row between wrap pending-meta">
+              <span class="badge brand"><Clock />{{ nextTime(r) }}</span>
+              <small>{{ kinds[r.kind] }}</small>
+            </div>
+            <div class="row between pending-title"><strong>{{ r.topic }}</strong><ChevronRight /></div>
+            <span class="pending-state" :class="['badge', tint(reason(r))]">{{ shortReason(r) }}</span>
           </button>
           <More :list="pendingList" empty="暂无待发送安排" />
         </section>
@@ -815,10 +813,11 @@ onBeforeUnmount(() => clearInterval(timer));
             <div class="history-bubble">
               <p v-if="r.sent_text">{{ r.sent_text }}</p>
               <p v-else>{{ r.topic }}</p>
-              <small class="row wrap" :class="tint(reason(r))"
-                >{{ shortReason(r) }}<span v-if="!r.sent_text"> · 话题记录</span
-                ><span> · {{ kinds[r.kind] }}</span></small
-              >
+              <div class="history-meta">
+                <span :class="['badge', tint(reason(r))]">{{ shortReason(r) }}</span>
+                <span v-if="!r.sent_text">话题记录</span>
+                <span>{{ kinds[r.kind] }}</span>
+              </div>
             </div>
           </button>
           <More :list="historyList" empty="暂无主动历史" />
@@ -1230,6 +1229,9 @@ onBeforeUnmount(() => clearInterval(timer));
 }
 .timeline-item {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  align-items: start;
   gap: 8px;
   width: 100%;
   text-align: left;
@@ -1242,7 +1244,12 @@ onBeforeUnmount(() => clearInterval(timer));
   border: 1px solid var(--line);
   padding: 14px 16px;
   background: var(--surface);
+  justify-items: stretch;
 }
+.pending-meta .badge svg { width: 14px; height: 14px; }
+.pending-title strong { line-height: 1.5; overflow-wrap: anywhere; }
+.pending-title svg { flex: none; color: var(--muted); }
+.pending-state { justify-self: start; }
 .pending-item:hover,
 .history-item:hover .history-bubble {
   border-color: var(--accent);
@@ -1250,32 +1257,35 @@ onBeforeUnmount(() => clearInterval(timer));
 .sent-timeline {
   border-top: 1px solid var(--line);
   margin-top: 18px;
+  gap: 16px;
 }
 .history-item {
-  gap: 6px;
+  gap: 7px;
   justify-items: end;
-  padding: 5px 0;
+  padding: 0;
 }
 .history-item time {
   font-size: 12px;
   color: var(--muted);
 }
 .history-bubble {
-  max-width: min(100%, 580px);
-  border: 1px solid transparent;
+  width: fit-content;
+  max-width: min(90%, 640px);
+  justify-self: end;
+  border: 1px solid var(--line);
   border-radius: 14px 14px 4px 14px;
   background: var(--subtle);
-  padding: 12px 16px;
+  padding: 13px 16px;
 }
 .history-bubble p {
   white-space: pre-wrap;
   line-height: 1.6;
-  margin: 0 0 6px;
+  margin: 0 0 10px;
+  color: var(--text);
 }
-.history-bubble small {
-  color: var(--muted);
-  font-size: 12px;
-}
+.history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
+.history-meta .badge { flex: 0 0 auto; font-size: 11px; }
+@media (max-width: 500px) { .history-bubble { max-width: 100%; padding: 11px 12px; } }
 .delivery-status {
   width: 100%;
   flex: none;
