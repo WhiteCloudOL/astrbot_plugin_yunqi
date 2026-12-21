@@ -6,12 +6,14 @@ import asyncio
 import re
 import time
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import At, Image, Plain
+from astrbot.core.utils.session_lock import session_lock_manager
 
 from ..diagnostics import aggregate
 from ..domain import addressing
@@ -619,6 +621,8 @@ class Dispatch:
 
         plan = None
         sender = None
+        history_destination = None
+        session = AsyncExitStack()
 
         def check(c: DB) -> None:
             now = self.now()
@@ -700,6 +704,16 @@ class Dispatch:
                 plan,
                 "\n".join(part.visible for part in plan.parts if not part.copy),
             )
+            # Match the host's lock order. A follow-up must see the submitted
+            # assistant message before the native runner loads its context.
+            try:
+                async with asyncio.timeout(3):
+                    await session.enter_async_context(
+                        session_lock_manager.acquire_lock(j["umo"])
+                    )
+            except TimeoutError:
+                outcome = Decision("competing", self.now() + 15)
+                return
             await self.delivery.acquire(plan)
             await self.db.read(check)
             if self._stale(j):
@@ -710,6 +724,10 @@ class Dispatch:
             ):
                 outcome = Decision("login", self.now() + 300)
                 return
+            if j["ctx"].allows("record") and j["ctx"].allows("reference"):
+                history_destination = await self.delivery.history.proactive_destination(
+                    j["umo"], j["target"].persona_name
+                )
             sealed = await self.db.write(
                 lambda c: leases.reserve(
                     c,
@@ -763,28 +781,63 @@ class Dispatch:
         finally:
             if sender and phase == "blocked":
                 phase = sender.incomplete()
-            if plan:
-                state = (
-                    phase
-                    if sealed
-                    else "cancelled"
-                    if outcome and outcome.action == "stop"
-                    else "deferred"
-                )
-                await self.delivery.end(
-                    plan, "cancelled" if state == "blocked" else state, now=self.now()
-                )
+            submitted_text = plan.submitted_dialogue if sealed and plan else ""
+            try:
+                if (
+                    submitted_text
+                    and not history_destination
+                    and j["ctx"].allows("record")
+                    and j["ctx"].allows("reference")
+                ):
+                    logger.warning(
+                        "Yunqi proactive history job=%s kind=%s result=scope_unavailable",
+                        jid[:8],
+                        j["kind"],
+                    )
+                if history_destination and submitted_text:
+                    try:
+
+                        def may_record(c: DB) -> bool:
+                            ctx = access(c, w, j["contact_id"], self.now())
+                            return ctx.allows("record") and ctx.allows("reference")
+
+                        if await self.db.read(may_record):
+                            written = await self.delivery.history.append_proactive(
+                                history_destination, plan.ident, submitted_text
+                            )
+                            report = logger.info if written else logger.warning
+                            report(
+                                "Yunqi proactive history job=%s kind=%s result=%s chars=%d",
+                                jid[:8],
+                                j["kind"],
+                                "saved" if written else "unavailable",
+                                len(submitted_text),
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Yunqi proactive history failed job=%s error_type=%s",
+                            jid[:8],
+                            type(exc).__name__,
+                        )
+            finally:
+                try:
+                    if plan:
+                        state = (
+                            phase
+                            if sealed
+                            else "cancelled"
+                            if outcome and outcome.action == "stop"
+                            else "deferred"
+                        )
+                        await self.delivery.end(
+                            plan,
+                            "cancelled" if state == "blocked" else state,
+                            now=self.now(),
+                        )
+                finally:
+                    await session.aclose()
             if sealed:
                 result = {"cancelled": "blocked", "partial": "unknown"}.get(phase, phase)
-                submitted_text = (
-                    "\n".join(
-                        part.visible
-                        for part in plan.parts
-                        if part.status == "submitted" and part.visible
-                    )
-                    if plan
-                    else ""
-                )
 
                 def finish(c: DB):
                     leases.finish(c, w, jid, result, self.now(), trace=trace)

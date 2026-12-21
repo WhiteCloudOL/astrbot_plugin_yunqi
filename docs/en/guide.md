@@ -8,7 +8,7 @@ Yunqi gives each AstrBot persona a continuing daily routine, including projects,
 
 ## Getting started
 
-Use AstrBot 4.30.5 or later with Python 3.12 or later. Upload `astrbot_plugin_yunqi-v1.1.18.zip` in AstrBot's plugin manager. The bundle includes the dashboard. If your AstrBot profile uses a plugin allowlist, include Yunqi in the profile used by your conversation.
+Use AstrBot 4.30.5 or later with Python 3.12 or later. Upload `astrbot_plugin_yunqi-v1.1.19.zip` in AstrBot's plugin manager. The bundle includes the dashboard. If your AstrBot profile uses a plugin allowlist, include Yunqi in the profile used by your conversation.
 
 1. Open 云栖 and complete the four-step setup guide. Choose a text model and fallback policies, a global interaction preset, daily planning and memory settings, and whether to apply the preset and enable proactive contact for the current role. Reopen the guide later from 设置 → 配置向导.
 2. Select the persona using the top left menu. Current platform sessions attach to their AstrBot persona. Send a normal private message or mention the bot in a group to confirm a new route. WebChat is excluded.
@@ -59,7 +59,7 @@ Primary users can initiate and privately receive relays by default. Voice replie
 
 ## Upgrading
 
-Back up the complete plugin directory, its data folder and any legacy configuration before upgrading. Stop the old instance and use AstrBot’s local ZIP installer to replace the plugin. Keep plugin data in place. AstrBot 4.30.5 can retain previously loaded modules after a manual folder replacement. If you see 独立任务清单不完整, select 重载 on the Yunqi row in the failed plugins list. If it persists, check that the code and resources belong to the same release. Loading version 1.1.18 migrates the database through revision 31. Previous preset defaults for group replies become unlimited per day, while custom ceilings and individual conversation limits continue to apply. Model-based judgments follow token budgets. Review inherited administrators, learning preferences, active roles and the global outbound guard. To roll back, restore the matching code and data snapshot together.
+Back up the complete plugin directory, its data folder and any legacy configuration before upgrading. Stop the old instance and use AstrBot’s local ZIP installer to replace the plugin. Keep plugin data in place. AstrBot 4.30.5 can retain previously loaded modules after a manual folder replacement. If you see 独立任务清单不完整, select 重载 on the Yunqi row in the failed plugins list. If it persists, check that the code and resources belong to the same release. Version 1.1.19 uses database revision 31 and adds newly submitted proactive messages to the selected AstrBot native conversation as assistant turns. Historical deliveries remain as previously recorded. Previous preset defaults for group replies become unlimited per day, while custom ceilings and individual conversation limits continue to apply. Model-based judgments follow token budgets. Review inherited administrators, learning preferences, active roles and the global outbound guard. To roll back, restore the matching code and data snapshot together.
 
 See the [migration guide](../zh/upgrade.md) and [development notes](../zh/development.md) for more details.
 

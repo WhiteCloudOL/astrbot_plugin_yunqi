@@ -1,4 +1,4 @@
-"""Reconcile an interrupted plain reply with AstrBot's revisioned conversation."""
+"""Read and update AstrBot's revisioned conversation for verified deliveries."""
 
 from __future__ import annotations
 
@@ -8,7 +8,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, timedelta
 from typing import TYPE_CHECKING, Any
 
-from ..domain.core import Row, speaker_identity
+from astrbot.api import logger
+from astrbot.core.db.conversation import ConversationConflictError
+
+from ..domain.core import Row, digest, speaker_identity
 
 if TYPE_CHECKING:
     from astrbot.core.db.po import ConversationRevision
@@ -42,6 +45,15 @@ class Snapshot:
         return None
 
 
+@dataclass(frozen=True, slots=True)
+class ProactiveConversation:
+    """Native conversation selected when a proactive delivery begins."""
+
+    umo: str
+    cid: str
+    persona: str
+
+
 def _plain(message: dict, text: str) -> bool:
     # The native runner stores a single TextPart. Refuse tool or signed thinking data.
     return message == {"role": "assistant", "content": text} or message == {
@@ -51,10 +63,95 @@ def _plain(message: dict, text: str) -> bool:
 
 
 class HostHistory:
-    """Correct only a proven, unchanged assistant tail after partial submission."""
+    """Keep native conversation context aligned with confirmed Yunqi submissions."""
 
     def __init__(self, context: Any) -> None:
         self.context = context
+
+    async def proactive_destination(
+        self, umo: str, persona: str
+    ) -> ProactiveConversation | None:
+        """Capture the selected native conversation under the host session lock."""
+        try:
+            async with asyncio.timeout(2):
+                manager = self.context.conversation_manager
+                cid = await manager.get_curr_conversation_id(umo)
+                if cid:
+                    head = await self.context.get_db().conversation_store.read(
+                        cid, include_history=False
+                    )
+                    if (
+                        not head
+                        or head.conversation.umo != umo
+                        or head.conversation.conversation_id != cid
+                        or head.conversation.persona_id not in (None, "", persona)
+                    ):
+                        return None
+                return ProactiveConversation(umo, cid or "", persona)
+        except Exception as exc:
+            logger.warning(
+                "Yunqi proactive history selection failed: %s", type(exc).__name__
+            )
+            return None
+
+    async def append_proactive(
+        self, destination: ProactiveConversation, ident: str, text: str
+    ) -> bool:
+        """Append a confirmed assistant message once without replaying a platform send.
+
+        The caller holds the native session lock. A missing conversation is created
+        only after actual submission, and a selected conversation is never replaced.
+        """
+        if not text.strip():
+            return False
+        try:
+            async with asyncio.timeout(4):
+                manager = self.context.conversation_manager
+                cid = destination.cid
+                if not cid:
+                    cid = await manager.get_curr_conversation_id(destination.umo)
+                    if not cid:
+                        cid = await manager.new_conversation(
+                            destination.umo, persona_id=destination.persona
+                        )
+                store = self.context.get_db().conversation_store
+                draft = {
+                    "type": "message.appended",
+                    "event_id": digest("yunqi-proactive-history", ident),
+                    "payload": {
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": text}],
+                        },
+                        "status": "completed",
+                    },
+                }
+                for attempt in range(2):
+                    head = await store.read(cid, include_history=False)
+                    if (
+                        not head
+                        or head.conversation.umo != destination.umo
+                        or head.conversation.conversation_id != cid
+                        or head.conversation.persona_id
+                        not in (None, "", destination.persona)
+                    ):
+                        return False
+                    try:
+                        result = await store.append(
+                            cid,
+                            [draft],
+                            expected_head=head.revision.head_seq,
+                            expected_leaf=head.revision.leaf_event_id,
+                            origin="plugin",
+                            link_display=False,
+                        )
+                        return bool(result.events)
+                    except ConversationConflictError:
+                        if attempt:
+                            raise
+        except Exception as exc:
+            logger.warning("Yunqi proactive history append failed: %s", type(exc).__name__)
+        return False
 
     async def group_recent(
         self, platform: str, umo: str, before: int, sender: str

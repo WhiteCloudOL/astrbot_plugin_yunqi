@@ -4,7 +4,14 @@ import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+from astrbot.api.message_components import Image, Plain
+from astrbot.core.db.sqlite import SQLiteDatabase
+
 from yunqi.adapters.host_history import HostHistory
+from yunqi.domain.core import Target
+from yunqi.domain.expression import Spoken
+from yunqi.domain.segments import Segment
+from yunqi.services.delivery import MessagePlan
 
 
 def test_recent_dialogue_uses_selected_scope_and_only_plain_authorized_messages():
@@ -93,5 +100,105 @@ def test_group_history_preserves_sender_id_and_current_cutoff():
         assert [item["sender"]["nickname"] for item in history] == ["同名", "同名", "改名"]
         assert await service.group_recent(platform, origin, 4, "200") == []
         assert await service.group_recent(platform, origin, 999, "100") == []
+
+    asyncio.run(scenario())
+
+
+def test_proactive_delivery_appends_confirmed_assistant_content_once(tmp_path):
+    """Use the native event store, so a subsequent host request sees only sent content."""
+
+    async def scenario():
+        db = SQLiteDatabase(str(tmp_path / "host.db"))
+        await db.initialize()
+        selected = {}
+
+        async def current(umo):
+            return selected.get(umo)
+
+        async def new(umo, *, persona_id):
+            conv = await db.conversation_store.create(
+                umo=umo, platform_id="default", persona_id=persona_id
+            )
+            selected[umo] = conv.conversation_id
+            return conv.conversation_id
+
+        service = HostHistory(
+            SimpleNamespace(
+                get_db=lambda: db,
+                conversation_manager=SimpleNamespace(
+                    get_curr_conversation_id=current, new_conversation=new
+                ),
+            )
+        )
+        origin = "default:FriendMessage:one"
+        group = "default:GroupMessage:group"
+        cid = await new(origin, persona_id="role")
+        unrelated = await new("default:FriendMessage:other", persona_id="other")
+        try:
+            destination = await service.proactive_destination(origin, "role")
+            assert destination and destination.cid == cid
+            assert await service.proactive_destination(origin, "other") is None
+            plan = MessagePlan(
+                ident="outreach",
+                target=Target("local", "aiocqhttp", "default", "bot", "role-id", "role"),
+                epoch=1,
+                umo=origin,
+                group="",
+                sender="",
+                ctx=None,
+                profile=None,
+                scene="active",
+                job="job",
+                parts=[
+                    Segment(
+                        "text",
+                        [Plain("杯子做好了")],
+                        spoken=Spoken("杯子做好了", "杯子做好了"),
+                        status="submitted",
+                    ),
+                    Segment(
+                        "voice",
+                        [],
+                        spoken=Spoken("杯子做好了", "杯子做好了"),
+                        copy=True,
+                        status="submitted",
+                    ),
+                    Segment("image", [Image(file="unread.png")], status="submitted"),
+                    Segment(
+                        "text",
+                        [Plain("还没发送")],
+                        spoken=Spoken("还没发送", "还没发送"),
+                        status="cancelled",
+                    ),
+                ],
+            )
+            assert plan.submitted_dialogue == "杯子做好了\n[发送了图片]"
+            assert await service.append_proactive(
+                destination, plan.ident, plan.submitted_dialogue
+            )
+            assert await service.append_proactive(
+                destination, plan.ident, plan.submitted_dialogue
+            )
+            snapshot = await db.conversation_store.read(cid)
+            assert snapshot.messages == [
+                {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": plan.submitted_dialogue}],
+                }
+            ]
+            assert (await db.conversation_store.read(unrelated)).messages == []
+            assert await service.proactive_destination(group, "role") is not None
+            group_destination = await service.proactive_destination(group, "role")
+            assert not group_destination.cid
+            assert await service.append_proactive(
+                group_destination, "group-job", "大家晚上好"
+            )
+            group_snapshot = await db.conversation_store.read(selected[group])
+            assert group_snapshot.conversation.persona_id == "role"
+            assert group_snapshot.messages == [
+                {"role": "assistant", "content": [{"type": "text", "text": "大家晚上好"}]}
+            ]
+        finally:
+            await db.engine.dispose()
 
     asyncio.run(scenario())

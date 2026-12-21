@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from astrbot.api import logger
-from astrbot.api.message_components import At, Reply
+from astrbot.api.message_components import At, Image, Reply
 
 from ..adapters.audio import AudioClip, AudioFiles
 from ..adapters.host_history import HostHistory, Snapshot
@@ -145,6 +145,25 @@ class MessagePlan:
             self.single and (len(self.parts) != 1 or self.parts[0].kind != "text")
         ):
             raise Halt()
+
+    @property
+    def submitted_dialogue(self) -> str:
+        """Project only the confirmed content into native conversation history."""
+        lines: list[str] = []
+        for index, part in enumerate(self.parts):
+            if part.status != "submitted":
+                continue
+            caption_sent = (
+                part.copy
+                and index > 0
+                and self.parts[index - 1].status == "submitted"
+                and self.parts[index - 1].visible == part.visible
+            )
+            if part.visible and not caption_sent:
+                lines.append(part.visible)
+            if any(isinstance(component, Image) for component in part.components):
+                lines.append("[发送了图片]")
+        return "\n".join(lines)
 
     def validate(self, c: DB, now: int) -> Access:
         """Read fresh permission, binding and output versions before a side effect."""
