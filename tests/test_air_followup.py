@@ -72,7 +72,17 @@ def test_continuous_group_traffic_waits_for_a_pause():
     assert window.parts[-1].at == 138
     assert window.parts[-1].at - window.parts[0].at <= air.WINDOW_SPAN
     assert len(window.parts) <= 12
+    # An interjection while the model is running must not erase a still-open turn.
+    interjection = replace(inc, at=144, text="哈哈", fingerprint=uid())
+    service.feed(
+        replace(current, generation=index + 1, at=144), interjection, 5, remember=False
+    )
+    assert not service.take(149)
     service.release(window)
+    (follow,) = service.take(149)
+    assert [m.text for m in list(follow.parts)[-2:]] == [inc.text, "哈哈"]
+    assert window.parts[-1] == inc
+    service.release(follow)
 
 
 def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
@@ -858,6 +868,8 @@ def test_group_opening_prefers_recent_public_conversation_and_contextual_weather
                 )
                 assert await dispatch._text(job, lambda _: None, SimpleNamespace(prompt=""))
                 assert captured[-1]["recent_dialogue"][0]["text"] == body
+                assert captured[-1]["mode"] == "conversation_first"
+                assert "topic" not in captured[-1]
             assert "天气" not in captured[0]["角色当地"]
             assert captured[1]["角色当地"]["天气"] == "晴 2℃"
         finally:

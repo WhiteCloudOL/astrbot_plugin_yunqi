@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import DialogRow from "../components/DialogRow.vue";
 import HelpTip from "../components/HelpTip.vue";
 import Sheet from "../components/Sheet.vue";
 import SearchSelect from "../components/SearchSelect.vue";
 import AudiencePicker from "../components/AudiencePicker.vue";
 import { ref, computed, watch, defineAsyncComponent } from "vue";
-import { Undo2, Play, ScanSearch, ChevronRight, History } from "@lucide/vue";
+import { Undo2, Play, ChevronRight, RotateCcw } from "@lucide/vue";
 import DraftActions from "../components/DraftActions.vue";
 import {
   state,
@@ -13,9 +12,8 @@ import {
   action,
   useDraft,
   useLoad,
-  when,
+  clearDrafts,
   go,
-  amount,
   type Row,
 } from "../state";
 import { kinds } from "../labels";
@@ -24,28 +22,16 @@ import Feedback from "../components/Feedback.vue";
 const Trial = defineAsyncComponent(() => import("../components/Trial.vue"));
 const scope = ref(""),
   slot = ref<string>(state.args.slot || "outreach"),
-  compare = ref<number | null>(null),
-  test = ref(false),
-  panel = ref<"changes" | "history" | "">("");
+  confirming = ref(false),
+  test = ref(false);
 const list = useLoad(() => api("prompts", {}, true));
 const { data, error, loading, reload } = useLoad(
   () => api("prompt", { scope: scope.value, slot: slot.value }, true),
   () => [slot.value, scope.value],
 );
 const d = useDraft();
-const preview = useLoad(
-  async () =>
-    data.value && d.form.slot === slot.value
-      ? api("prompt", { ...d.form, compare: compare.value }, true)
-      : {},
-  () => [d.form, compare.value, data.value?.revision],
-  350,
-);
 const current = computed(() =>
   list.data.value?.slots.find((x: Row) => x.id === slot.value),
-);
-const out = computed(() =>
-  preview.data.value?.after ? preview.data.value : data.value,
 );
 const names: Record<string, string> = {
   ...kinds,
@@ -138,44 +124,36 @@ function reset(fresh = true) {
   );
 }
 watch(data, (x) => {
-  if (x) {
-    panel.value = "";
-    compare.value = null;
-    reset(false);
-  }
+  if (x) reset(false);
 });
 function save() {
   action(
     async () => {
-      await api("prompt_save", d.form);
-      d.discard();
+      const saved = await api("prompt_save", d.form);
+      if (slot.value === saved.slot && scope.value === saved.scope) {
+        d.discard();
+        data.value = saved;
+      }
       state.version++;
     },
-    d.form.draft ? "提示词已保存" : "已恢复继承或默认版本",
+    d.form.draft ? "提示词已保存" : "已恢复上级提示词",
   );
 }
-const diff = computed(() => {
-  if (!out.value) return;
-  const before = out.value.before,
-    after = out.value.after;
-  const old = [...(before.fixed + "\n" + before.dynamic)],
-    now = [...(after.fixed + "\n" + after.dynamic)];
-  let i = 0,
-    n = 0;
-  while (i < old.length && i < now.length && old[i] === now[i]) i++;
-  if (i === old.length && i === now.length) return;
-  while (
-    n < old.length - i &&
-    n < now.length - i &&
-    old[old.length - n - 1] === now[now.length - n - 1]
-  )
-    n++;
-  return {
-    first: i + 1,
-    old: old.slice(i, old.length - n).join(""),
-    now: now.slice(i, now.length - n).join(""),
-  };
-});
+async function resetAll() {
+  if (!data.value) return;
+  const guard = data.value.guard;
+  await action(
+    async () => {
+      await api("prompt_reset", { scope: scope.value, guard, confirm: true });
+      confirming.value = false;
+      d.discard();
+      clearDrafts(scope.value ? "prompt/" + scope.value + "/" : "prompt/");
+      reload(false);
+      state.version++;
+    },
+    scope.value ? "本群提示词已全部恢复继承" : "当前角色的提示词已全部恢复默认",
+  );
+}
 </script>
 <template>
   <div class="policy-layout">
@@ -208,7 +186,7 @@ const diff = computed(() => {
           <span
             >生效范围<HelpTip
               label="任务说明优先级"
-              text="按群聊、角色、内置版本的顺序使用第一项已保存的说明。"
+              text="群聊优先使用本群设置，未单独设置时沿用角色设置。角色默认使用内置提示词。"
           /></span>
           <AudiencePicker
             kind="group"
@@ -236,12 +214,11 @@ const diff = computed(() => {
         >
           查看实际用量<ChevronRight />
         </button>
-        <small>{{ list.data.value.version }}</small>
       </template>
     </section>
     <section class="card stack">
       <Feedback
-        v-if="!data || !out || d.form.slot !== slot"
+        v-if="!data || d.form.slot !== slot || d.form.scope !== scope"
         :error="error"
         :loading="loading"
         @retry="reload"
@@ -249,21 +226,35 @@ const diff = computed(() => {
       <template v-else>
         <div class="row between wrap">
           <h2>{{ current ? title(current) : slot }}</h2>
-          <span class="badge brand">{{
-            data.revision ? "版本 " + data.revision : "使用上层设置"
-          }}</span>
+          <button
+            class="secondary"
+            type="button"
+            :disabled="!!state.busy"
+            @click="confirming = true"
+          >
+            <RotateCcw />{{ scope ? "本群全部恢复继承" : "全部恢复默认" }}
+          </button>
         </div>
         <label class="field"
-          >任务说明<textarea
-            rows="7"
+          ><span
+            >任务说明
+            <small>{{
+              data.custom
+                ? "已自定义"
+                : scope
+                  ? "继承角色设置"
+                  : "使用内置提示词"
+            }}</small></span
+          ><textarea
+            rows="12"
             v-model="d.form.draft"
             maxlength="4000"
-            placeholder="留空并保存即可恢复继承或内置版本"
+            :placeholder="scope ? '保存后沿用角色设置' : '保存后使用内置提示词'"
           />
         </label>
         <p v-if="data.validation" class="fine">{{ data.validation }}</p>
         <div class="row wrap">
-          <button class="link" @click="d.form.draft = ''">
+          <button v-if="data.custom" class="link" @click="d.form.draft = ''">
             <Undo2 />{{ scope ? "恢复继承" : "恢复默认" }}
           </button>
           <span class="grow" />
@@ -276,57 +267,10 @@ const diff = computed(() => {
             <Play />测试模型
           </button>
         </div>
-        <hr />
-        <h3 class="row">
-          版本对比<HelpTip
-            text="用同一份示例资料比较两版提示词。此处仅估算云栖生成的内容，实际用量以服务商统计为准。"
-          />
-        </h3>
-        <label class="field"
-          >比较基准<SearchSelect
-            v-model="compare"
-            label="比较基准"
-            :options="[
-              { value: null, title: '当前生效版本' },
-              { value: 0, title: '内置默认' },
-              ...data.versions.map((h: Row) => ({
-                value: h.revision,
-                title: '版本 ' + h.revision + ' · ' + when(h.at),
-              })),
-            ]"
-        /></label>
-        <p v-if="preview.error.value" class="callout bad">
-          {{ preview.error.value }}
-        </p>
-        <div class="softbox stack tight" v-else>
-          <strong>{{
-            preview.loading.value
-              ? "正在更新对比…"
-              : out.first_change === null
-                ? "固定内容未变化"
-                : "固定内容从第 " + (out.first_change + 1) + " 个字符起变化"
-          }}</strong>
-          <p>
-            预计用量 {{ amount(out.before.estimate) }} →
-            {{ amount(out.after.estimate) }} Token
-          </p>
-        </div>
-        <div class="row wrap">
-          <button
-            class="secondary"
-            @click="panel = 'changes'"
-            :disabled="preview.loading.value || !!preview.error.value"
-          >
-            <ScanSearch />查看差异与完整内容
-          </button>
-          <button class="link" @click="panel = 'history'">
-            <History />历史版本 · {{ data.versions.length }}
-          </button>
-        </div>
         <DraftActions
           :draft="d"
           :revision="data.revision"
-          label="保存新版本"
+          label="保存提示词"
           @save="save"
           @reset="reset()"
         />
@@ -334,51 +278,25 @@ const diff = computed(() => {
     </section>
   </div>
   <Sheet
-    v-if="panel && data && out"
-    :title="panel === 'history' ? '历史版本' : '提示词对比'"
-    :sub="current ? title(current) : slot"
-    wide
-    @close="panel = ''"
+    v-if="confirming"
+    :title="scope ? '本群全部恢复继承？' : '全部恢复默认？'"
+    center
+    @close="confirming = false"
   >
-    <template v-if="panel === 'history'">
-      <Feedback v-if="!data.versions.length" empty="尚无历史版本" />
-      <article
-        class="stack tight softbox"
-        v-for="h in data.versions"
-        :key="h.revision"
-      >
-        <div class="row between wrap">
-          <b>版本 {{ h.revision }} · {{ when(h.at) }}</b>
-          <button
-            class="link"
-            @click="
-              d.form.draft = h.instruction;
-              panel = '';
-            "
-          >
-            载入编辑区
-          </button>
-        </div>
-        <pre>{{ h.instruction || "恢复上层设置" }}</pre>
-      </article>
-    </template>
-    <template v-else>
-      <div v-if="diff" class="stack tight">
-        <h3>从第 {{ diff.first }} 个字符开始变化</h3>
-        <pre class="danger-text" v-if="diff.old">− {{ diff.old }}</pre>
-        <pre class="good-text" v-if="diff.now">+ {{ diff.now }}</pre>
-      </div>
-      <p v-else class="callout">当前内容与所选版本一致。</p>
-      <h3>固定内容</h3>
-      <pre>{{ out.after.fixed }}</pre>
-      <h3>动态内容示例</h3>
-      <pre>{{ out.after.dynamic || "当前任务没有动态变量" }}</pre>
-      <DialogRow v-if="out.schema" title="输出格式" wide>
-        <pre>{{ JSON.stringify(JSON.parse(out.schema), null, 2) }}</pre>
-      </DialogRow>
-    </template>
+    <p>
+      {{
+        scope
+          ? "本群所有任务将沿用角色提示词。"
+          : "当前角色及其所有群聊的全部任务将使用内置提示词。"
+      }}该范围内已保存的自定义提示词和未保存的草稿都会清除。
+    </p>
     <template #footer>
-      <button class="secondary" @click="panel = ''">关闭</button>
+      <button class="secondary" data-focus @click="confirming = false">
+        取消
+      </button>
+      <button class="primary" :disabled="!!state.busy" @click="resetAll">
+        {{ scope ? "确认恢复继承" : "确认恢复默认" }}
+      </button>
     </template>
   </Sheet>
   <Trial
@@ -390,8 +308,11 @@ const diff = computed(() => {
   />
 </template>
 <style scoped>
-pre {
-  max-height: 320px;
-  overflow: auto;
+.field small {
+  margin-left: 8px;
+  font-weight: 400;
+}
+textarea {
+  line-height: 1.7;
 }
 </style>

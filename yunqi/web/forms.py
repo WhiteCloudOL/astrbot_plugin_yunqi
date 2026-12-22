@@ -180,8 +180,13 @@ class Prompt(Form):
     slot: Title
     scope: Short = ""
     draft: str | None = Field(None, max_length=4000)
-    compare: int | None = None
-    revision: int = 0
+    revision: int = Field(0, ge=0)
+
+
+class PromptReset(Form):
+    scope: Short
+    guard: int = Field(ge=0)
+    confirm: Literal[True]
 
 
 class UsageFilter(Form):
@@ -336,6 +341,7 @@ SCHEMAS: dict[str, type[Form]] = {
     "prompts": Form,
     "prompt": Prompt,
     "prompt_save": Prompt,
+    "prompt_reset": PromptReset,
     "quotas": Form,
     "quota_save": usage.Quota,
     "quota_remove": usage.Quota,

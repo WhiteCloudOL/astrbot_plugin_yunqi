@@ -452,7 +452,13 @@ export function useDraft() {
   onBeforeUnmount(retain);
   return reactive({ form, dirty, open, discard, restored, retain });
 }
-export const clearDrafts = () => drafts.clear();
+export function clearDrafts(prefix = "") {
+  if (!prefix) return drafts.clear();
+  const currentPrefix = snapshot() + "|" + prefix;
+  for (const key of drafts.keys()) {
+    if (key.startsWith(currentPrefix)) drafts.delete(key);
+  }
+}
 const formats = new Map<string, Intl.DateTimeFormat>();
 export function local(sec: number, z = zone.value) {
   if (!sec) return "";

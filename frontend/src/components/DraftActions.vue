@@ -15,11 +15,11 @@ const emit = defineEmits<{ save: []; reset: []; defaults: [] }>();
 </script>
 <template>
   <div class="callout warn" v-if="draft.form.revision !== revision">
-    已保留旧版本的草稿，请对照最新设置。<button
+    设置已在其他地方更改，你的草稿仍在。<button
       class="link"
       @click="emit('reset')"
     >
-      使用最新版本
+      载入最新设置
     </button>
   </div>
   <div class="callout" v-else-if="draft.restored">

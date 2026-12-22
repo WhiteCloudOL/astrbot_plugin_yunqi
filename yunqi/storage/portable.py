@@ -243,8 +243,7 @@ def snapshot(c: DB, w: str, epoch: int, revision: int) -> Row:
     ]
     data["prompts"] = rows(
         c,
-        """SELECT slot,instruction FROM template_revision t WHERE world_id=? AND scope='' AND instruction!=''
-              AND revision=(SELECT max(revision) FROM template_revision WHERE world_id=t.world_id AND scope='' AND slot=t.slot)""",
+        """SELECT slot,instruction FROM template_revision WHERE world_id=? AND scope='' AND instruction!='' ORDER BY slot""",
         (w,),
     )
     bundle["counts"] = {k: len(v) for k, v in data.items()}

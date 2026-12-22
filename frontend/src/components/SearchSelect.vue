@@ -1,13 +1,6 @@
 <script setup lang="ts" generic="T extends string | number | boolean | null">
-import {
-  computed,
-  nextTick,
-  onBeforeUnmount,
-  ref,
-  shallowRef,
-  useId,
-  watch,
-} from "vue";
+import { computed, nextTick, ref, useId, watch } from "vue";
+import { useSelectPanel } from "./useSelectPanel";
 import { Check, ChevronDown, Search, X } from "@lucide/vue";
 
 type Option = {
@@ -33,12 +26,8 @@ const emit = defineEmits<{
   change: [value: T];
 }>();
 const id = useId();
-const trigger = ref<HTMLButtonElement>();
-const panel = ref<HTMLElement>();
 const input = ref<HTMLInputElement>();
 const list = ref<HTMLUListElement>();
-const host = shallowRef<HTMLElement>();
-const open = ref(false);
 const query = ref("");
 const cursor = ref(-1);
 const batch = 72;
@@ -79,54 +68,30 @@ const visible = computed(() => matches.value.slice(0, rendered.value));
 const activeId = computed(() =>
   cursor.value < 0 ? undefined : id + "-" + cursor.value,
 );
-let frame = 0;
-let observer: ResizeObserver | undefined;
-let visibility: IntersectionObserver | undefined;
 let typed = "";
 let typedAt = 0;
 
-function place() {
-  const menu = panel.value;
-  const button = trigger.value;
-  if (!open.value || !menu || !button) return;
-  const r = button.getBoundingClientRect();
-  const viewport = window.visualViewport;
-  const x = viewport?.offsetLeft ?? 0;
-  const y = viewport?.offsetTop ?? 0;
-  const height = viewport?.height ?? innerHeight;
-  const width = viewport?.width ?? document.documentElement.clientWidth;
-  const margin = 10;
-  const below = y + height - r.bottom;
-  const above = r.top - y;
-  if (r.width === 0 || r.height === 0 || r.right <= x || r.left >= x + width) {
-    hide(false);
-    return;
-  }
-  const upward = below < (searchable.value ? 270 : 185) && above > below;
-  const available = (upward ? above : below) - margin - 6;
-  const w = Math.min(
-    width - 2 * margin,
-    Math.max(r.width, searchable.value || hint.value ? 294 : 192),
-  );
-  const limit = Math.min(352, Math.max(124, available), height - 2 * margin);
-  menu.style.width = w + "px";
-  menu.style.maxHeight = limit + "px";
-  menu.style.left =
-    Math.max(x + margin, Math.min(x + width - w - margin, r.left)) + "px";
-  const h = menu.offsetHeight;
-  menu.style.top =
-    Math.max(
-      y + margin,
-      Math.min(y + height - h - margin, upward ? r.top - 6 - h : r.bottom + 6),
-    ) + "px";
-}
+const {
+  trigger,
+  panel,
+  host,
+  open,
+  show: openPanel,
+  hide,
+  place,
+} = useSelectPanel(
+  () => searchable.value || !!hint.value,
+  () => {
+    (input.value || list.value)?.focus({ preventScroll: true });
+    resetCursor();
+  },
+);
 
-function layout(e?: Event) {
-  if (frame || !open.value || e?.target === list.value) return;
-  frame = requestAnimationFrame(() => {
-    frame = 0;
-    place();
-  });
+function show() {
+  if (props.disabled || open.value) return;
+  query.value = "";
+  typed = "";
+  return openPanel();
 }
 
 function loadMore() {
@@ -165,62 +130,6 @@ function resetCursor() {
         (o) => o.value === props.modelValue && !o.disabled,
       );
   highlight(Math.max(0, i));
-}
-
-function outside(e: Event) {
-  if (
-    !panel.value?.contains(e.target as Node) &&
-    !trigger.value?.contains(e.target as Node)
-  )
-    hide(false);
-}
-
-function hide(focus = true) {
-  if (!open.value) return;
-  open.value = false;
-  observer?.disconnect();
-  visibility?.disconnect();
-  cancelAnimationFrame(frame);
-  frame = 0;
-  panel.value?.hidePopover?.();
-  document.removeEventListener("pointerdown", outside, true);
-  document.removeEventListener("focusin", outside, true);
-  document.removeEventListener("scroll", layout, true);
-  window.removeEventListener("resize", layout);
-  window.visualViewport?.removeEventListener("resize", layout);
-  window.visualViewport?.removeEventListener("scroll", layout);
-  if (focus) trigger.value?.focus({ preventScroll: true });
-}
-
-async function show() {
-  const button = trigger.value;
-  if (open.value || props.disabled || !button || button.matches(":disabled"))
-    return;
-  // Stay inside native modal dialogs. The rest of the document is inert there.
-  host.value = button.closest("dialog[open]") ?? document.body;
-  query.value = "";
-  typed = "";
-  open.value = true;
-  await nextTick();
-  if (!panel.value || !open.value) return;
-  panel.value.showPopover?.();
-  place();
-  if (!open.value) return;
-  (input.value || list.value)?.focus({ preventScroll: true });
-  resetCursor();
-  observer = new ResizeObserver(() => layout());
-  observer.observe(button);
-  observer.observe(panel.value);
-  visibility = new IntersectionObserver(([entry]) => {
-    if (entry && !entry.isIntersecting) hide(false);
-  });
-  visibility.observe(button);
-  document.addEventListener("pointerdown", outside, true);
-  document.addEventListener("focusin", outside, true);
-  document.addEventListener("scroll", layout, true);
-  window.addEventListener("resize", layout);
-  window.visualViewport?.addEventListener("resize", layout);
-  window.visualViewport?.addEventListener("scroll", layout);
 }
 
 function choose(option?: Option) {
@@ -286,7 +195,6 @@ watch(
     if (disabled) hide(false);
   },
 );
-onBeforeUnmount(() => hide(false));
 </script>
 <template>
   <div class="search-select">

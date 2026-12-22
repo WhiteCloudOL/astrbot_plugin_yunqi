@@ -346,7 +346,19 @@ class Dispatch:
                         )
                     )
                     if recent and any(role == "对方" for role, _ in recent):
-                        fact["recent_dialogue"] = recent
+                        if j["group"]:
+                            fact["recent_dialogue"] = [
+                                {
+                                    "role": "user" if role == "对方" else "assistant",
+                                    "text": text,
+                                }
+                                for role, text in recent
+                            ]
+                            fact["history_source"] = (
+                                "同群历史片段，时间和群友身份未标注，仅供理解话题"
+                            )
+                        else:
+                            fact["recent_dialogue"] = recent
 
             def recent_openings(c: DB):
                 if not history_allowed(c):
@@ -358,17 +370,37 @@ class Dispatch:
                         """SELECT json_extract(k.details,'$.sent_text') AS text
                            FROM submission s JOIN candidate k USING(world_id,job_id)
                            JOIN job_binding b USING(world_id,job_id)
+                           JOIN outbox o USING(world_id,job_id)
                            WHERE s.world_id=? AND s.contact_id=? AND b.epoch=?
+                           AND o.phase IN ('submitted','confirmed') AND k.policy_version=?
                            AND s.job_id!=? AND s.kind IN ('daily','interest','reconnect','group_open')
                            AND s.at>=? AND json_extract(k.details,'$.sent_text') IS NOT NULL
                            ORDER BY s.at DESC LIMIT 3""",
-                        (w, j["contact_id"], j["epoch"], jid, now - 3 * 86400),
+                        (
+                            w,
+                            j["contact_id"],
+                            j["epoch"],
+                            j["policy_version"],
+                            jid,
+                            now - 3 * 86400,
+                        ),
                     )
                     if item["text"] and not forbidden(c, ctx, item["text"])
                 ]
 
             previous = await self.db.read(recent_openings)
-            if previous:
+            own = [
+                item["text"] if isinstance(item, dict) else item[1]
+                for item in fact.get("recent_dialogue", [])
+                if (
+                    item["role"] == "assistant"
+                    if isinstance(item, dict)
+                    else item[0] == "角色"
+                )
+            ]
+            if previous := [
+                line for line in previous if not any(t.startswith(line) for t in own)
+            ]:
                 fact["recent_proactive"] = previous
             logger.debug(
                 "Yunqi proactive context job=%s kind=%s dialogue_messages=%d",
@@ -376,8 +408,6 @@ class Dispatch:
                 kind,
                 len(fact.get("recent_dialogue", [])),
             )
-        if not event and j["origin"] == "life" and kind in ("daily", "group_open"):
-            fact["mode"] = "topic_start"
         if event:
             fact.update(
                 activity=event["milestone"], status=event["status"], result=event["facts"]
@@ -394,13 +424,30 @@ class Dispatch:
             for item in fact.get("recent_dialogue", [])
             if (item.get("role") == "user" if isinstance(item, dict) else item[0] == "对方")
         ]
-        weather_focus = " ".join(
-            [
-                j["topic"],
-                fact.get("activity", ""),
-                fact.get("result", ""),
-                *human_context[-3:],
-            ]
+        focus = " ".join(human_context[-4:])
+        contextual = bool(
+            focus
+            and j["origin"] == "life"
+            and kind in ("daily", "group_open")
+            and not j.get("commitment_id")
+        )
+        if contextual:
+            fact["mode"] = "conversation_first"
+            if (
+                not event
+                and not j["asset"]
+                and not any(rule.topics for rule in ctx.windows)
+            ):
+                # A scheduler's idle-contact label is not a topic from the chat.
+                fact.pop("topic")
+                if j["group"]:
+                    fact.pop("生活状态")
+        weather_focus = (
+            focus
+            if contextual
+            else " ".join(
+                [j["topic"], fact.get("activity", ""), fact.get("result", ""), focus]
+            )
         )
         if "天气" in local and local_context.WEATHER_TOPIC.search(weather_focus):
             fact["角色当地"]["天气"] = local["天气"]
@@ -430,16 +477,14 @@ class Dispatch:
             contribution = {"身份范围": window.get("identity_scope", {})}
             if target := window.get("target_ref"):
                 contribution["接话目标"] = target
+            if opening := window.get("opening_ref"):
+                contribution["角色上一条发言编号"] = opening
             if intent := window.get("intent"):
                 contribution["接话意图"] = intent
             if window["contribution"]:
                 contribution["公开经历"] = window["contribution"]
             if role_state := window.get("role_state"):
-                contribution["角色当前状态"] = {
-                    key: val
-                    for key, val in role_state.items()
-                    if key in ("心情", "当前活动")
-                }
+                contribution["语气参考"] = role_state.get("心情", "")
             weather_related = local_context.WEATHER_TOPIC.search(cue)
             if weather_related or re.search(r"几点|周几|节日|放假|日期|当地时间", cue):
                 contribution["角色当地"] = {
@@ -460,25 +505,31 @@ class Dispatch:
                     cue=cue,
                 )
             )["text"]
+        profile_hints = profile_context(
+            profile,
+            group=bool(j["group"]),
+            purpose="air" if contextual and j["group"] else "outreach",
+            focus=focus if contextual else j["topic"],
+            limit=500 if j["group"] else 750,
+        )
+        if j["group"] and profile_hints:
+            fact["群聊背景"] = profile_hints
         if ctx.rules.use_timing and kind not in ("ritual", "promise"):
             # A verified, bounded dialogue tail is used only for this generation.
             penalty, _ = await self.db.read(
                 lambda c: engagement(c, ctx, kind, now, exclude=jid)
             )
             timing_fact = {**fact, "角色当地": {"日期": local["日期"]}}
-            if recent := fact.get("recent_dialogue"):
+            if not j["group"] and (recent := fact.get("recent_dialogue")):
                 tail = recent[-4:]
-                if isinstance(recent[0], dict):
-                    last_user = next(
-                        (item for item in reversed(recent) if item["role"] == "user"), None
-                    )
-                else:
-                    last_user = next(
-                        (item for item in reversed(recent) if item[0] == "对方"), None
-                    )
+                last_user = next(
+                    (item for item in reversed(recent) if item[0] == "对方"), None
+                )
                 if last_user and last_user not in tail:
                     tail = [last_user, *tail[-3:]]
                 timing_fact["recent_dialogue"] = tail
+            if j["group"] and profile.get("group_rules"):
+                timing_fact["群规"] = profile["group_rules"]
             result = await generate(
                 "timing",
                 {
@@ -487,7 +538,7 @@ class Dispatch:
                     "last_turn": {
                         "角色": j["target"].persona_name,
                         "互动": (
-                            "本群已达到联系策略要求的安静间隔，当前可以考虑自然开启公共话题"
+                            "按本群最近发言的对象、语气和间隔判断现在有没有人愿意接着聊"
                             if j["group"]
                             else "最近一小时内聊过"
                             if ctx.contact["last_in"] > self.now() - 3600
@@ -500,7 +551,7 @@ class Dispatch:
                         "回应意愿": (
                             "近期多次主动发言少有回应，选择轻量且确实合适的话题，避免重复"
                             if penalty >= 45
-                            else "此前主动发言未明确获得回应，降低频率，遇到自然话题仍可轻松开场"
+                            else "此前主动发言未明确获得回应，降低频率，遇到自然的接话机会仍可参与"
                             if penalty >= 20
                             else "按当前话题与时机判断"
                         ),
@@ -509,7 +560,9 @@ class Dispatch:
                         else "",
                         "进展": "此前在这个会话中提过"
                         if j.get("prior")
-                        else "第一次提起，不暗示对方知情",
+                        else "首次分享"
+                        if event
+                        else "",
                     },
                 },
             )
@@ -531,16 +584,15 @@ class Dispatch:
                     "next_chat": Decision("next_chat", j["expires_at"], "next_chat"),
                     "drop": Decision("empty", action="stop"),
                 }[result["action"]]
-        profile_hints = profile_context(
-            profile, group=bool(j["group"]), purpose="outreach", focus=j["topic"], limit=750
-        )
         style = [
             ctx.rules.persona_style,
             ctx.config.boundaries,
             profile.get("boundaries"),
             profile.get("attitude"),
-            pack(profile_hints) if profile_hints else "",
-            "自然分享新内容或开启已知兴趣，不催促回复，也不因对方沉默而责备或施压。",
+            pack(profile_hints) if profile_hints and not j["group"] else "",
+            "从对话里选一句值得接的话，沿着其中的细节说。没有自然的落点就留空。"
+            if contextual
+            else "不催促回复，也不因对方沉默而责备或施压。",
         ]
         if j["group"]:
             style += [prompts["host.dialogue.group"][0], profile.get("group_rules")]
@@ -583,6 +635,7 @@ class Dispatch:
                 else "",
                 "media": media_hint,
             },
+            cue=focus if contextual else "",
         )
         return content["text"]
 
@@ -841,6 +894,11 @@ class Dispatch:
             code = (
                 "quota"
                 if isinstance(exc, BudgetExceeded)
+                else "topic_changed"
+                if j["kind"] == "group_reply"
+                and isinstance(exc, Problem)
+                and exc.code == 409
+                and self._stale(j)
                 else "template"
                 if isinstance(exc, Problem) and exc.code == 422
                 else "model"

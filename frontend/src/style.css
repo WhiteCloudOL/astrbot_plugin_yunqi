@@ -556,17 +556,27 @@ button.selectlike:focus,
   color: var(--muted);
 }
 .choices {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 100;
+  color: var(--ink);
+  text-align: left;
+  overscroll-behavior: contain;
   background: var(--surface);
   box-shadow: 0 6px 24px rgba(30, 46, 78, 0.09);
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 10px;
-  max-height: 275px;
   overflow-y: auto;
-  margin-top: 6px;
 }
 .choices > .row:first-child {
-  margin-bottom: 6px;
+  position: sticky;
+  top: -10px;
+  padding-block: 10px 6px;
+  margin-top: -10px;
+  z-index: 1;
+  background: var(--surface);
 }
 .choice {
   justify-content: flex-start;

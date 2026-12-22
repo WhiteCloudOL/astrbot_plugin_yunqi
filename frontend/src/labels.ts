@@ -7,7 +7,7 @@ export const kinds: Record<string, string> = {
   ritual: "定期仪式",
   reconnect: "重拾话题",
   group_reply: "群内接话",
-  group_open: "群里开话题",
+  group_open: "群聊主动消息",
 };
 export const permissions: Record<string, string> = {
   reply: "普通回复",

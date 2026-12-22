@@ -565,10 +565,12 @@ def execute(
                 {"id": k, "name": title, "background": k in prompts.templates}
                 for k, title in prompts.titles.items()
             ],
-            "version": prompts.version,
         }
     if op == "prompt":
-        return prompts.preview(c, w, p.slot, p.scope, p.draft, p.compare)
+        return prompts.preview(c, w, p.slot, p.scope)
+    if op == "prompt_reset":
+        prompts.reset(c, w, p.scope, p.guard, now)
+        return {}
     if op == "prompt_save":
         return prompts.save(c, w, p.scope, p.slot, p.revision, p.draft or "", now)
     if op == "quotas":

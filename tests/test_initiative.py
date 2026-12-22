@@ -1088,7 +1088,19 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
                 )
 
             await db.write(submit)
-            clock_at[0] = NOW + 15
+            if mode == "natural":
+                recent = await db.read(
+                    lambda c: service.recent_dialogue(
+                        c, access(c, w, s.contact, NOW + 1), s.umo, s.epoch, NOW + 1
+                    )
+                )
+                assert [(turn["role"], turn["text"]) for turn in recent[-3:]] == [
+                    ("assistant", "你们有没有那种玩了好久还舍不得通关的游戏"),
+                    ("user", "原神"),
+                    ("assistant", "游戏里的猫和狗你更喜欢哪个？"),
+                ]
+            reply_at = NOW + (2 if mode == "natural" else 11)
+            clock_at[0] = reply_at + 4
             reply = Incoming(
                 TARGET,
                 "bot:GroupMessage:g",
@@ -1097,13 +1109,19 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
                 "g",
                 "",
                 uid(),
-                NOW + 11,
+                reply_at,
                 "猫",
                 wake=False,
             )
             next_scope = await db.write(lambda c: people.ingest(c, reply, observing=True))
             service.feed(next_scope, reply, 3)
             await service.evaluate(service.take(clock_at[0])[0], allow_model=True)
+            if mode == "natural":
+                # The answer arrived during the cooldown and is still current.
+                assert not service.take(clock_at[0])
+                clock_at[0] = service.deadline(NOW + 32)
+                assert clock_at[0] < reply_at + 30
+                await service.evaluate(service.take(clock_at[0])[0], allow_model=True)
             second = await db.read(
                 lambda c: value(
                     c,

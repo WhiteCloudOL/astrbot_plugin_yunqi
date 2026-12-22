@@ -36,6 +36,7 @@ INVALIDATE = {
     "batch_remove",
     "remove",
     "prompt_save",
+    "prompt_reset",
     "binding",
     "bind",
     "transfer",

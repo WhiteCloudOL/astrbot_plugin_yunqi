@@ -2,12 +2,16 @@
 
 import asyncio
 import json
+from contextlib import closing
+from shutil import copyfile
 
-from yunqi.domain.core import Target, pack
-from yunqi.services import air, bindings
+import pytest
+
+from yunqi.domain.core import Conflict, Incoming, Target, pack
+from yunqi.services import air, bindings, people
 from yunqi.services.prompts import Prompts, estimate, prune_duplicates
 from yunqi.services.usage import normalize_usage
-from yunqi.storage.database import Database
+from yunqi.storage.database import MIGRATIONS, Database, migrate, value
 
 
 def test_background_fixed_prefix_survives_changes_in_role_and_facts():
@@ -215,3 +219,46 @@ def test_reported_output_cache_is_not_inferred():
         ).output_cached
         is None
     )
+
+
+def test_prompt_upgrade_and_scoped_reset(tmp_path):
+    """Keep only the latest override, including explicit inheritance and stale edit guards."""
+    old = tmp_path / "old"
+    old.mkdir()
+    for step in MIGRATIONS.glob("*.sql"):
+        if int(step.name[:3]) <= 33:
+            copyfile(step, old / step.name)
+    path = tmp_path / "settings.sqlite"
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    now = 1798000000
+    with closing(migrate(path, old)) as c:
+        world = bindings.create(c, target, "", "Asia/Shanghai", now)
+        group = people.ingest(
+            c, Incoming(target, "bot:GroupMessage:g", "one", "", "g", "", "msg", now)
+        ).audience
+        for scope, newest in (("", "群友语气"), (group, "")):
+            for i, line in enumerate(("旧说明", newest), 1):
+                c.execute(
+                    "INSERT INTO template_revision VALUES(?,?,?,?,?,?,1)",
+                    (world, scope, "air", i, line, now),
+                )
+        c.commit()
+    with closing(migrate(path)) as c:
+        prompts = Prompts()
+        assert value(c, "SELECT count(*) FROM template_revision") == 2
+        inherited = prompts.preview(c, world, "air", group)
+        assert inherited["instructions"] == "群友语气" and not inherited["custom"]
+        saved = prompts.save(c, world, group, "air", 2, "本群说明", now)
+        assert saved["instructions"] == "本群说明"
+        assert value(c, "SELECT count(*) FROM template_revision") == 2
+        with pytest.raises(Conflict):
+            prompts.reset(c, world, "", inherited["guard"], now)
+        prompts.reset(c, world, group, saved["guard"], now)
+        current = prompts.preview(c, world, "air", group)
+        assert current["instructions"] == "群友语气"
+        with pytest.raises(Conflict):
+            prompts.save(c, world, group, "air", saved["revision"], "过期草稿", now)
+        other = prompts.save(c, world, group, "group_line", 0, "本群接话", now)
+        prompts.reset(c, world, "", other["guard"], now)
+        for slot in ("air", "group_line"):
+            assert prompts.active(c, world, group)[slot][0] == prompts.default[slot]

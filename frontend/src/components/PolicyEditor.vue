@@ -251,7 +251,7 @@ function setLimit(key: string, ev: Event) {
     <template v-if="!member">
       <InheritedField
         title="自主联系级别"
-        help="决定新话题的筛选要求、交流间隔和未获回应后的降频程度。所有级别遵守联系上限和对象许可。"
+        help="决定参与讨论的积极程度、交流间隔和未获回应后的降频程度。所有级别遵守联系上限和对象许可。"
         :custom="changed('initiative_level')"
         :source="
           source +
@@ -443,11 +443,7 @@ function setLimit(key: string, ev: Event) {
         title="话题与消息类型"
         :record="form"
         :summary="
-          rules.topics.length
-            ? rules.topics.length + ' 个话题'
-            : group
-              ? '未设开场话题'
-              : '不限话题'
+          rules.topics.length ? rules.topics.length + ' 个话题' : '不限话题'
         "
       >
         <div class="stack tight">
@@ -490,7 +486,7 @@ function setLimit(key: string, ev: Event) {
                 }}<HelpTip
                   v-if="key === 'topics'"
                   label="限定话题范围"
-                  text="群聊主动开场需匹配至少一个限定话题。私聊留空时不限定话题。"
+                  text="留空时不限话题。填写后，主动联系需匹配至少一个限定话题。"
               /></b>
               <ResetButton
                 :label="key === 'topics' ? '限定话题' : '禁用话题'"

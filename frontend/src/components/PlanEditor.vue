@@ -149,7 +149,7 @@ function openSettings() {
         >联系类型<SearchSelect
           v-model="form.kind"
           label="联系类型"
-          :options="group ? { group_open: '群里开话题' } : options"
+          :options="group ? { group_open: '群聊主动消息' } : options"
       /></label>
       <div class="field">
         <span>关联日程 <small>可选</small></span

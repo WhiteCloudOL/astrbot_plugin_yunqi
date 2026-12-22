@@ -1,4 +1,4 @@
-"""Deterministic prompt compilation and versioned administration."""
+"""Deterministic prompt compilation and scoped overrides."""
 
 from __future__ import annotations
 
@@ -6,12 +6,11 @@ import json
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
-from itertools import zip_longest
 
 from .. import RESOURCES
 from ..domain.core import IDENTITY_GUIDANCE, Conflict, Problem, Row, pack
 from ..domain.outputs import SCHEMAS, parse
-from ..storage.database import DB, audit, need, rows, value
+from ..storage.database import DB, audit, need, one, rows, value
 
 GROUPS = ("relationship", "dialogue", "life_stage", "proactive_purpose", "address")
 _IDENTITY_TASKS = {"air", "group_line", "outreach", "timing", "contact_profile"}
@@ -69,7 +68,7 @@ SITUATIONS = {
     "ritual": "定期仪式",
     "reconnect": "重拾话题",
     "group_reply": "群内接话",
-    "group_open": "群里开话题",
+    "group_open": "群聊主动消息",
     "omit": "不称呼",
     "preferred": "首选称呼",
     "ambiguous": "需要消歧",
@@ -204,7 +203,7 @@ class Request:
 
 
 class Prompts:
-    """Version templates against whitelisted variable sets and typed output contracts."""
+    """Compile templates against whitelisted variable sets and typed output contracts."""
 
     def __init__(self):
         base = json.loads((RESOURCES / "prompts.json").read_text("utf8"))
@@ -259,15 +258,6 @@ class Prompts:
         if not all(isinstance(v, str) and v.strip() for v in self.default.values()):
             raise Problem("提示词缺少有效说明。")
 
-    def versions(self, c: DB, w: str, scope: str = "", slot: str = "") -> list[Row]:
-        """Return recent revisions for an exact administrative scope."""
-        return rows(
-            c,
-            """SELECT revision,instruction,at FROM template_revision
-            WHERE world_id=? AND scope=? AND slot=? ORDER BY revision DESC LIMIT 12""",
-            (w, scope, slot),
-        )
-
     def active(self, c: DB, w: str, scope: str = "") -> dict[str, tuple[str, int]]:
         """Apply the latest override at each scope in a deterministic hierarchy."""
         # Only cache committed read snapshots. Writers may preview an override
@@ -286,11 +276,9 @@ class Prompts:
         result = {k: (v, 0) for k, v in self.default.items()}
         for r in rows(
             c,
-            """SELECT t.slot,t.instruction,t.revision,t.scope FROM template_revision t
-            JOIN (SELECT scope,slot,max(revision) AS rev FROM template_revision WHERE world_id=?
-            AND scope IN ('',?) GROUP BY scope,slot) r ON r.scope=t.scope AND r.slot=t.slot AND t.revision=r.rev
-            WHERE t.world_id=? ORDER BY t.scope,t.slot""",
-            (w, scope, w),
+            """SELECT slot,instruction,revision FROM template_revision
+            WHERE world_id=? AND scope IN ('',?) ORDER BY scope,slot""",
+            (w, scope),
         ):
             if r["slot"] in result and r["instruction"]:
                 result[r["slot"]] = (r["instruction"], r["revision"])
@@ -426,16 +414,8 @@ class Prompts:
             )
         return Request(fixed, payload, version, slot)
 
-    def preview(
-        self,
-        c: DB,
-        w: str,
-        slot: str,
-        scope: str = "",
-        draft: str | None = None,
-        compare: int | None = None,
-    ) -> Row:
-        """Compare two versions on identical synthetic inputs, never a live conversation."""
+    def preview(self, c: DB, w: str, slot: str, scope: str = "") -> Row:
+        """Read the effective task instructions and the scope's edit guard."""
         if slot not in self.default:
             raise Problem("未知提示词。")
         if scope:
@@ -444,56 +424,54 @@ class Prompts:
                 "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
                 (w, scope),
             )
-        history = self.versions(c, w, scope, slot)
-        active = self.active(c, w, scope)
-        original = active[slot][0]
-        proposal = original if draft is None else draft.strip()
-        if not proposal:
-            proposal = self.active(c, w)[slot][0] if scope else self.default[slot]
-        if compare is not None:
-            original = (
-                self.default[slot]
-                if compare == 0
-                else need(
-                    c,
-                    "SELECT instruction FROM template_revision WHERE world_id=? AND scope=? AND slot=? AND revision=?",
-                    (w, scope, slot, compare),
-                )["instruction"]
-                or self.default[slot]
-            )
-        example = self.examples.get(slot, {}).get("input", {})
-
-        def render(text: str) -> Request:
-            plan = {**active, slot: (text, 0)}
-            if slot in self.templates:
-                return self.compile(slot, example, plan)
-            if slot == "background.fixed_instruction":
-                return self.compile("timing", self.examples["timing"]["input"], plan)
-            if slot == "host.fixed_instruction":
-                return Request(text, "", 0, slot)
-            return Request(
-                plan["host.fixed_instruction"][0], pack({"style": [text]}), 0, slot
-            )
-
-        a, b = render(original), render(proposal)
-        diff = next(
-            (i for i, (x, y) in enumerate(zip_longest(a.fixed, b.fixed)) if x != y), None
+        own = one(
+            c,
+            "SELECT revision,instruction FROM template_revision WHERE world_id=? AND scope=? AND slot=?",
+            (w, scope, slot),
         )
         return {
             "slot": slot,
-            "instructions": active[slot][0],
-            "default": self.default[slot],
-            "revision": history[0]["revision"] if history else 0,
-            "versions": history,
+            "scope": scope,
+            "instructions": self.active(c, w, scope)[slot][0],
+            "revision": own["revision"] if own else 0,
+            "custom": bool(own and own["instruction"]),
+            "guard": value(
+                c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,)
+            ),
             "fields": self.templates.get(slot, {}).get("fields", []),
-            "before": {"fixed": a.fixed, "dynamic": a.dynamic, "estimate": a.estimate},
-            "after": {"fixed": b.fixed, "dynamic": b.dynamic, "estimate": b.estimate},
-            "first_change": diff,
-            "schema": self.grammar.get(slot, ""),
-            "example": example,
             "validation": self.templates.get(slot, {}).get("validation", ""),
-            "version": self.version,
         }
+
+    def reset(self, c: DB, w: str, scope: str, guard: int, now: int) -> None:
+        """Clear current overrides atomically, keeping stale drafts from overwriting a reset.
+
+        Args:
+            c: Write transaction.
+            w: Verified role.
+            scope: One group, or an empty string for the role and all its groups.
+            guard: Settings snapshot confirmed by the operator.
+            now: Current timestamp.
+        """
+        if scope:
+            need(
+                c,
+                "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
+                (w, scope),
+            )
+        if guard != value(
+            c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,)
+        ):
+            raise Conflict()
+        c.execute(
+            """UPDATE template_revision SET instruction='',revision=revision+1,at=?
+               WHERE world_id=? AND (?='' OR scope=?) AND instruction!=''""",
+            (now, w, scope, scope),
+        )
+        c.execute(
+            "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
+            (w,),
+        )
+        audit(c, w, "admin", "template.reset", scope)
 
     def save(
         self,
@@ -505,7 +483,7 @@ class Prompts:
         instruction: str,
         now: int,
     ) -> Row:
-        """Append a revision, or an empty inheritance marker for restore."""
+        """Replace the scope's instruction, with an empty string meaning inherit."""
         if (
             slot not in self.default
             or len(instruction) > 4000
@@ -518,11 +496,18 @@ class Prompts:
                 "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
                 (w, scope),
             )
-        old = self.versions(c, w, scope, slot)
-        if revision != (old[0]["revision"] if old else 0):
+        old = value(
+            c,
+            "SELECT revision FROM template_revision WHERE world_id=? AND scope=? AND slot=?",
+            (w, scope, slot),
+            0,
+        )
+        if revision != old:
             raise Conflict()
         c.execute(
-            "INSERT INTO template_revision VALUES(?,?,?,?,?,?,1)",
+            """INSERT INTO template_revision VALUES(?,?,?,?,?,?,1)
+               ON CONFLICT(world_id,scope,slot) DO UPDATE SET
+               revision=excluded.revision,instruction=excluded.instruction,at=excluded.at""",
             (w, scope, slot, revision + 1, instruction.strip(), now),
         )
         c.execute(

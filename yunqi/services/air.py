@@ -30,6 +30,7 @@ from ..domain.core import (
 from ..domain.decisions import (
     REASONS,
     ContactIntensity,
+    Decision,
     engagement,
     forbidden,
     frequency,
@@ -356,9 +357,16 @@ def _boundary(
         return "occupied"
     if not model and SHIFT.search(text):
         return "topic_changed"
-    if DECLINE.search(last.text if model else text) or CLOSED.search(
-        last.text if model else text
-    ):
+    if DECLINE.search(last.text if model else text):
+        return "closed"
+    # A phrase like "解决了" may be followed by a new question or a punchline.
+    if model:
+        if re.search(
+            rf"(?:^|[，。！\s])(?:问题|算了|已经)?(?:{CLOSED.pattern})[。！!~～\s]*$",
+            last.text,
+        ):
+            return "closed"
+    elif CLOSED.search(text):
         return "closed"
     if not model and ANSWERED.search(text):
         return "already_answered"
@@ -379,7 +387,9 @@ def _boundary(
         and sum(a.user != b.user for a, b in zip(msgs, msgs[1:], strict=False)) >= 2
     ):
         return "pair_chat"
-    if PENDING.search(last.text):
+    if PENDING.search(last.text) and not (
+        model and last.text.rstrip().endswith(("…", "..."))
+    ):
         return "pending_more"
     if not model and not called and SMALL_TALK.fullmatch(last.text.strip()):
         return "no_increment"
@@ -612,27 +622,27 @@ class Air:
     @staticmethod
     def _gate(
         c: DB, ctx: Access, speaker: Access, at: int, jid: str = "", opening_job: str = ""
-    ) -> tuple[ContactIntensity, str]:
+    ) -> tuple[ContactIntensity, Decision | None]:
         pacing = intensity(c, speaker)
         if not pacing.weight:
-            return pacing, "initiative_off"
+            return pacing, Decision("initiative_off")
         if (
             not ctx.allows("group_reply")
             or "group_reply" not in speaker.rules.types
             or speaker.rules.air == "watch"
             or pacing.stage.get("contact") == "never"
         ):
-            return pacing, "permission"
+            return pacing, Decision("permission")
         for target in (ctx, speaker):
             code, _ = allowed_time(target, at)
             if code != "eligible":
-                return pacing, code
+                return pacing, Decision(code)
         local = datetime.fromtimestamp(at, zone(ctx.config.timezone)).strftime("%H:%M")
         sleep, wake = ctx.config.sleep, ctx.config.wake
         if (sleep < wake and sleep <= local < wake) or (
             sleep > wake and (local >= sleep or local < wake)
         ):
-            return pacing, "rest"
+            return pacing, Decision("rest")
         # Count in the group's day with the stricter member and group ceilings.
         limits = replace(
             ctx, rules=speaker.rules.model_copy(update={"zone": ctx.rules.zone})
@@ -644,7 +654,7 @@ class Air:
             "opening_job": opening_job,
         }
         gate = frequency(c, candidate, limits, at, pacing=pacing)
-        return pacing, gate.code if gate else ""
+        return pacing, gate
 
     def valid(self, c: DB, j: Row, now: int) -> bool:
         """Recheck all speakers before model use and before sharing the result."""
@@ -706,31 +716,95 @@ class Air:
         if len(self._history) > 256:
             self._history.popitem(last=False)
 
+    @staticmethod
+    def _submissions(
+        c: DB, ctx: Access, umo: str, epoch: int, since: int, until: int
+    ) -> list[Row]:
+        """Return the role's submitted speech on the current group binding only."""
+        return rows(
+            c,
+            """SELECT k.job_id,k.kind,k.generation,k.policy_version,o.changed_at,o.phase,
+               sub.at AS submitted_at,sub.responded_at,json_extract(k.details,'$.sent_text') AS text
+               FROM submission sub JOIN candidate k USING(world_id,job_id)
+               JOIN job j ON j.world_id=sub.world_id AND j.id=sub.job_id
+               JOIN outbox o USING(world_id,job_id) JOIN job_binding b USING(world_id,job_id)
+               JOIN audience_endpoint d ON d.world_id=j.world_id AND d.audience_id=j.audience_id
+               WHERE j.world_id=? AND j.audience_id=? AND sub.contact_id=? AND b.epoch=? AND d.umo=?
+               AND sub.at BETWEEN ? AND ? AND k.policy_version=? AND o.phase IN ('submitted','confirmed')
+               ORDER BY sub.at DESC,j.id LIMIT 24""",
+            (
+                ctx.world,
+                ctx.contact["audience_id"],
+                ctx.contact["id"],
+                epoch,
+                umo,
+                since,
+                until,
+                ctx.version,
+            ),
+        )
+
     def recent_dialogue(
         self, c: DB, ctx: Access, umo: str, epoch: int, now: int
     ) -> list[Row]:
-        """Return the group's recent ambient conversation for proactive topic selection."""
+        """Merge observed speech with the role's actual replies, within one group budget."""
         history = self._history.get((ctx.world, ctx.contact["audience_id"], umo), ())
-        result = []
-        remaining = HISTORY_BUDGET
-        for scope, item in reversed(history):
+        if not history:
+            return []
+        target = history[-1][1].target
+        turns = []
+        for item in self._submissions(c, ctx, umo, epoch, now - HISTORY_RETENTION, now):
+            if (
+                item["text"]
+                and item["changed_at"] <= now
+                and not SENSITIVE.search(item["text"])
+                and not forbidden(c, ctx, item["text"])
+            ):
+                turns.append(
+                    (
+                        item["changed_at"],
+                        {
+                            "role": "assistant",
+                            "sender": speaker_identity(
+                                target.bot_account, target.persona_name
+                            ),
+                            "text": _clip(item["text"], 200),
+                        },
+                    )
+                )
+        verified: dict[str, bool] = {}
+        for scope, message in history:
             if (
                 scope.epoch != epoch
                 or scope.policy != ctx.version
-                or not 0 <= now - item.at <= HISTORY_RETENTION
-                or forbidden(c, ctx, item.text)
-                or not self._speaker(c, scope, (scope.subject,), now, model=True)
+                or not 0 <= now - message.at <= HISTORY_RETENTION
+                or forbidden(c, ctx, message.text)
             ):
                 continue
+            if scope.subject not in verified:
+                verified[scope.subject] = bool(
+                    self._speaker(c, scope, (scope.subject,), now, model=True)
+                )
+            if not verified[scope.subject]:
+                continue
             entry = {
-                "role": "assistant" if item.bot else "user",
-                "sender": speaker_identity(item.user, item.name),
-                "text": _clip(item.text, 200),
-                "minutes_ago": (now - item.at) // 60,
+                "role": "assistant" if message.bot else "user",
+                "sender": speaker_identity(message.user, message.name),
+                "text": _clip(message.text, 200),
             }
+            if message.mentions:
+                entry["mentioned_user_ids"] = list(message.mentions[:8])
+            if message.reply_to:
+                entry["reply_to_user_id"] = message.reply_to
+            turns.append((message.at, entry))
+        turns.sort(key=lambda pair: pair[0])
+        result = []
+        remaining = HISTORY_BUDGET
+        for at, entry in reversed(turns):
+            entry["minutes_ago"] = (now - at) // 60
             cost = estimate(pack(entry)) + 1
             if cost > remaining:
-                continue
+                break
             result.append(entry)
             remaining -= cost
             if len(result) >= ctx.rules.recent_dialogue_limit:
@@ -790,8 +864,6 @@ class Air:
         for item in submissions:
             if (
                 item["text"]
-                and item["phase"] in ("submitted", "confirmed")
-                and item["policy_version"] == s.policy
                 and now - 900 <= item["changed_at"] <= msgs[-1].at
                 and not SENSITIVE.search(item["text"])
                 and not forbidden(c, ctx, item["text"])
@@ -877,6 +949,12 @@ class Air:
             return
         key = (s.world, s.audience, inc.umo)
         old = self._windows.pop(key, None)
+        # The running judgment will be stale. Keep its unanswered messages
+        # eligible as targets when a short interjection arrives mid-inference.
+        if old is None and (pending := self._claimed.get(key[:2])):
+            old = replace(
+                pending, parts=pending.parts.copy(), members=pending.members.copy()
+            )
         if (
             old is None
             or old.scope.epoch != s.epoch
@@ -951,6 +1029,13 @@ class Air:
         age = max(0, clock() - last.at)
         profile = unpack(ctx.contact["profile"])
         floor = {
+            "近期群友人数": len(
+                {item[1].get("user_id") for item in thread if item[5] == "user"}
+            ),
+            "最近一分钟自己的发言数": sum(
+                item[5] == "assistant" and item[4] >= last.at - msgs[0].at - 60
+                for item in thread
+            ),
             "人数": len({x.user for x in msgs}),
             "身份范围": {
                 "platform": last.target.platform,
@@ -981,14 +1066,10 @@ class Air:
             ),
         }
         contribution = {
-            "话题相关": "与角色正在做的事或兴趣有关" if interested else "只按当前对话判断",
+            "兴趣相关": interested,
         }
         if source["id"]:
             contribution["公开经历"] = (source["milestone"] + " " + source["facts"])[:240]
-        else:
-            contribution["依据"] = (
-                "结合当前对话作自然回应、分享观点或接续话题。只有确有依据时才提及个人经历。"
-            )
         if source.get("called"):
             contribution["呼唤"] = "末位发言可能正在呼唤当前角色，请结合完整话轮确认。"
         if source.get("tags"):
@@ -1139,9 +1220,10 @@ class Air:
         recent = tuple(self._history.get((s.world, s.audience, s.umo), ()))
         thread: list[list] = []
         prior_members: tuple[str, ...] = ()
+        resume_at = 0
 
         def context(c: DB):
-            nonlocal thread, prior_members, discussion
+            nonlocal thread, prior_members, discussion, resume_at
             ctx = access(c, s.world, s.contact, now)
             if ctx.contact["generation"] != s.generation or not (
                 speaker := self._speaker(c, s, members, now, model=False)
@@ -1191,18 +1273,7 @@ class Air:
             # Read once per merged window. Both follow-up detection and the
             # model context use the same verified submission snapshot.
             submissions = (
-                rows(
-                    c,
-                    """SELECT j.id AS job_id,k.kind,k.generation,k.policy_version,o.changed_at,o.phase,
-                   sub.at AS submitted_at,sub.responded_at,json_extract(k.details,'$.sent_text') AS text
-                   FROM submission sub JOIN candidate k USING(world_id,job_id)
-                   JOIN job j ON j.world_id=sub.world_id AND j.id=sub.job_id
-                   JOIN outbox o USING(world_id,job_id) JOIN job_binding b USING(world_id,job_id)
-                   JOIN audience_endpoint d ON d.world_id=j.world_id AND d.audience_id=j.audience_id
-                   WHERE j.world_id=? AND j.audience_id=? AND sub.contact_id=? AND b.epoch=? AND d.umo=?
-                   AND sub.at BETWEEN ? AND ? ORDER BY sub.at DESC,j.id LIMIT 24""",
-                    (s.world, s.audience, s.contact, s.epoch, s.umo, now - 1200, last.at),
-                )
+                self._submissions(c, ctx, s.umo, s.epoch, now - 1200, last.at)
                 if allow_text
                 else []
             )
@@ -1225,12 +1296,10 @@ class Air:
                 if (
                     candidate
                     and candidate["text"]
-                    and candidate["phase"] in ("submitted", "confirmed")
                     and (
                         candidate["responded_at"] is None
                         or msgs[0].at <= candidate["responded_at"] <= last.at
                     )
-                    and candidate["policy_version"] == s.policy
                     and 0
                     < s.generation - candidate["generation"]
                     <= (len(msgs) if ctx.rules.air == "off" else max(6, len(msgs)))
@@ -1286,13 +1355,19 @@ class Air:
                 for rule in speaker.windows
             ):
                 opening = None
-            pacing, gate = self._gate(
+            pacing, blocked = self._gate(
                 c, ctx, speaker, now, opening_job=opening["job_id"] if opening else ""
             )
+            if blocked:
+                if (
+                    opening
+                    and blocked.code in ("cooldown", "engagement_cooldown")
+                    and now < blocked.next_at <= last.at + 25
+                ):
+                    resume_at = blocked.next_at
+                return ctx, None, False, False, blocked.code, None
             penalty, _ = engagement(c, ctx, "group_reply", now)
             pacing = replace(pacing, weight=max(0, pacing.weight - penalty))
-            if gate:
-                return ctx, None, False, False, gate, None
             if allow_text:
                 thread, prior_members = self._thread(
                     c, s, msgs, ctx, speaker, now, recent, submissions, opening
@@ -1301,18 +1376,10 @@ class Air:
                     opening = None
                 # Recent turns are conversational evidence even when the reply
                 # uses different words (e.g. a short answer or a related joke).
-                if ctx.rules.air in ("natural", "active") and not SMALL_TALK.fullmatch(
-                    focus.strip()
-                ):
-                    for item in thread:
-                        if (
-                            item[6] == "history"
-                            and item[5] == "user"
-                            and item[4] >= -120
-                            and item[1].get("user_id") != last.user
-                            and any(ch.isalnum() for ch in item[2])
-                        ):
-                            discussion = True
+                if ctx.rules.air in ("natural", "active"):
+                    discussion = discussion or any(
+                        item[4] >= -120 and _terms(item[2]) for item in thread[:-1]
+                    )
             source, interested = _contribution(
                 c, ctx, speaker, pacing, s, focus, now, follow and not invite
             )
@@ -1367,8 +1434,13 @@ class Air:
                     allow_text
                     and model_mode
                     and ctx.rules.air != "quiet"
-                    and not SMALL_TALK.fullmatch(focus.strip())
                     and (meaningful or discussion)
+                    and (
+                        not SMALL_TALK.fullmatch(focus.strip())
+                        or any(
+                            item[6] == "current" and _terms(item[2]) for item in thread[:-1]
+                        )
+                    )
                 )
                 if (
                     (
@@ -1443,6 +1515,11 @@ class Air:
 
         data = await self.db.read(context)
         if not data or self._claimed.get((s.world, s.audience)) is not window:
+            return
+        if resume_at:
+            key = (s.world, s.audience, s.umo)
+            if key not in self._windows and len(self._windows) < 256:
+                self._windows[key] = replace(window, due=resume_at)
             return
         ctx, source, interested, allow_text, gate, pacing = data
         opening = source.get("opening") if source else None
@@ -1588,8 +1665,8 @@ class Air:
                     c, fresh, speaker, at, opening_job=opening["job_id"] if opening else ""
                 )[1]
             ):
-                observe_log(c, s, prevented, at)
-                return None, prevented
+                observe_log(c, s, prevented.code, at)
+                return None, prevented.code
             if not reply or not source or not fresh.allows("group_reply"):
                 observe_log(c, s, reason, at)
                 return None, reason
@@ -1617,10 +1694,17 @@ class Air:
                     (last.at, s.world, opening["job_id"]),
                 )
             if opening and reason == "follow_up":
+                # The chosen answer can precede an interjection from another member.
+                ref = judgment.get("ref")
+                respondent = (
+                    window.members[len(window.members) - len(msgs) + int(ref[1:])]
+                    if ref
+                    else s.subject
+                )
                 people.evidence(
                     c,
                     s.world,
-                    s.subject,
+                    respondent,
                     digest("conversation", at // 1800),
                     "conversation",
                     at,
@@ -1712,6 +1796,7 @@ class Air:
                     "public_thread": summary,
                     "cue": _clip(target[2] if target else focus, 300) if allow_text else "",
                     "target_ref": target[0] if target else "",
+                    "opening_ref": opening["ref"] if opening else "",
                     "intent": judgment.get("intent", "") if allow_text else "",
                     "opening_job": opening["job_id"] if opening else "",
                     "identity_scope": {

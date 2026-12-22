@@ -30,14 +30,14 @@ const scopes = computed(() => {
 });
 const titles: Record<string, string> = {
   private: "主动私聊",
-  group_open: "主动开启群聊话题",
+  group_open: "群聊主动消息",
   observe: "群消息观察",
   group_reply: "主动接话",
   air_model: "群聊语境交给模型",
 };
 const notes: Record<string, string> = {
   private: "控制此范围的主动私聊。遵循角色主动消息开关、频率和勿扰设置。",
-  group_open: "在合适时机主动开启或延续群聊话题，可以分享公开活动。",
+  group_open: "优先延续近期群聊话题，合适时也可以分享公开活动。",
   observe:
     "开启群聊主动接话或读空气时，未单独设置的观察权限自动跟随参与方式。可按群单独关闭。",
   group_reply:
