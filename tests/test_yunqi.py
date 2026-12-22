@@ -363,3 +363,19 @@ def test_atomic_quota_and_stable_prompt(world):
     first = p.compile("timing", sample, templates)
     second = p.compile("timing", {**sample, "last_turn": "已空闲"}, templates)
     assert first.fixed == second.fixed and first.dynamic != second.dynamic
+
+
+def test_usage_cancellation_is_distinct_from_model_failure(world):
+    """Incomplete usage remains visible, but cancellation is not a failed model request."""
+    c, w = world
+    call = usage.Call(w, "air", "provider", "model", NOON, 50, 10)
+    for error in ("cancelled", "timeout", ""):
+        ident = usage.reserve(c, call)
+        usage.settle(c, ident, None if error else usage.Usage(50, 3), 10, error)
+    report = usage.report(c, w, NOON - 1, NOON + 1, {})
+    assert report["totals"]["requests"] == 3
+    assert report["totals"]["failures"] == 1
+    assert report["totals"]["cancelled"] == 1
+    assert report["totals"]["missing"] == 2
+    filtered = usage.report(c, w, NOON - 1, NOON + 1, {"failure": True})
+    assert [item["error"] for item in filtered["items"]] == ["timeout"]

@@ -40,6 +40,8 @@ class Air(Form):
     reason: Reason
     ref: Title | None
     tone: Literal["light", "neutral", "calm"]
+    intent: Short = ""
+    use_fact: bool = False
 
 
 class Timing(Form):
@@ -363,7 +365,72 @@ def parse(slot: str, raw: str, data: Row) -> Row:
             decoded = {"text": raw}
         if message_only and isinstance(decoded, str):
             decoded = {"text": decoded}
+        if isinstance(decoded, dict) and slot == "feeling":
+            # This model sometimes appends an empty metadata placeholder.
+            if decoded.get("_") in (None, 0, "", [], {}):
+                decoded.pop("_", None)
+        if slot in ("feeling", "reschedule") and isinstance(decoded, dict):
+            event = data["event"]
+            ref = event["ref"] if isinstance(event, dict) else event[0]
+            entries = [decoded] if slot == "feeling" else decoded.get("changes", [])
+            if isinstance(entries, list):
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    candidate = item.get("ref")
+                    # Only these tasks have exactly one event. A malformed event
+                    # number cannot identify a different candidate in this input.
+                    if isinstance(candidate, str) and re.fullmatch(
+                        r"e\d+(?:[\s:：].*)?", candidate.strip(), re.S
+                    ):
+                        item["ref"] = ref
+        if slot == "contact_profile" and isinstance(decoded, dict):
+            changes = decoded.get("changes")
+            if isinstance(changes, list):
+                allowed = set(data["fields"])
+                references = {item[0] for item in data["turns"]}
+                verified = []
+                for change in changes:
+                    try:
+                        item = ProfileChange.model_validate(change)
+                    except ValidationError:
+                        continue
+                    if item.field in allowed and item.refs and set(item.refs) <= references:
+                        verified.append(item)
+                # Conflicting changes for the same field are ambiguous. Keep
+                # independent valid fields and leave the ambiguous ones untouched.
+                decoded["changes"] = [
+                    item.model_dump()
+                    for item in verified
+                    if sum(other.field == item.field for other in verified) == 1
+                ][:8]
+        if slot == "learning_review" and isinstance(decoded, dict):
+            decisions = decoded.get("items")
+            if isinstance(decisions, list) and decisions:
+                allowed = {item[0] for item in data["candidates"]}
+                verified_reviews = []
+                for decision in decisions:
+                    if (
+                        isinstance(decision, dict)
+                        and decision.get("reason_placeholder") is None
+                    ):
+                        decision.pop("reason_placeholder", None)
+                    try:
+                        item = ReviewDecision.model_validate(decision)
+                    except ValidationError:
+                        continue
+                    if item.ref in allowed:
+                        verified_reviews.append(item)
+                decoded["items"] = [
+                    item.model_dump()
+                    for item in verified_reviews
+                    if sum(other.ref == item.ref for other in verified_reviews) == 1
+                ]
+                if not decoded["items"]:
+                    raise ValueError("No verifiable review decisions")
         result = SCHEMAS[slot].model_validate(decoded).model_dump()
+        if slot == "reschedule" and len(result["changes"]) > 1:
+            raise ValueError("Multiple changes for one event")
         if slot == "plan":
             if result["seed"] and (
                 data["projects"]
@@ -396,7 +463,12 @@ def parse(slot: str, raw: str, data: Row) -> Row:
             if len(fields) != len(set(fields)) or not set(fields) <= set(data["fields"]):
                 raise ValueError("Unknown or duplicate profile field")
         if slot in ("feeling", "reschedule"):
-            refs = {data["event"][0]}
+            event = data["event"]
+            refs = {event["ref"] if isinstance(event, dict) else event[0]}
+        if slot == "air" and result["action"] != "reply":
+            result["ref"] = None
+            result["intent"] = ""
+            result["use_fact"] = False
         if slot == "vision":
             refs = set(data["media_refs"])
             if [v["ref"] for v in result["images"]] != data["media_refs"]:
@@ -429,8 +501,15 @@ def parse(slot: str, raw: str, data: Row) -> Row:
                 raise ValueError("No such free interval")
         if slot == "voice" and result["style"] not in data["allowed_styles"]:
             raise ValueError("Unsupported voice")
-        if slot == "air" and result["action"] == "reply" and not result["ref"]:
-            raise ValueError("No reply target")
+        if (
+            slot == "air"
+            and result["action"] == "reply"
+            and not any(
+                item[0] == result["ref"] and item[5] == "user" and item[6] == "current"
+                for item in data["thread"]
+            )
+        ):
+            raise ValueError("No current human reply target")
         if slot == "image_brief" and any(
             x in result["prompt"] for x in ("file://", "http://", "https://", "../", "..\\")
         ):

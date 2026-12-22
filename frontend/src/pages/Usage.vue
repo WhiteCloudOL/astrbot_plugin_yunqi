@@ -157,10 +157,18 @@ const errors: Record<string, string> = {
   empty: "模型未返回正文",
   reasoning_blocked: "上游未返回正文，请检查模型的思考强度设置。",
   provider: "服务错误",
-  cancelled: "已取消",
+  cancelled: "本次请求已取消，服务商未返回完整结果。",
   format: "格式无效",
   interrupted: "中断",
   host: "普通对话异常",
+};
+const requestStatus = (r: Row) => {
+  if (!r.error) return status[r.state];
+  if (r.error === "cancelled") return "已取消";
+  if (r.error === "timeout") return "请求超时";
+  if (r.error === "format") return "格式错误";
+  if (/^http_[345]\d\d$/.test(r.error)) return "HTTP " + r.error.slice(5);
+  return "失败";
 };
 const metrics = computed(() => [
   [
@@ -443,6 +451,9 @@ function download() {
                 失败请求<b>{{ amount(totals.failures) }}</b>
               </div>
               <div class="fact">
+                已取消<b>{{ amount(totals.cancelled) }}</b>
+              </div>
+              <div class="fact">
                 已定价 {{ totals.priced }} 次<b>{{ cost(totals.cost) }}</b>
               </div>
             </div>
@@ -499,9 +510,10 @@ function download() {
               {{ r.output_cached == null ? "未上报" : amount(r.output_cached) }}
             </p>
           </div>
-          <span :class="['badge', tint(r.error ? 'failed' : r.state)]">{{
-            r.error ? "失败" : status[r.state]
-          }}</span>
+          <span
+            :class="['badge', tint(r.error === 'cancelled' ? 'cancelled' : r.error ? 'failed' : r.state)]"
+            :title="r.error ? errors[r.error] : undefined"
+          >{{ requestStatus(r) }}</span>
         </button>
       </div>
       <button v-if="cursor" class="soft" @click="more" :disabled="!!state.busy">
@@ -604,11 +616,11 @@ function download() {
         </h3>
         <p>
           {{ chosen.provider_id }} · {{ when(chosen.started_at) }} ·
-          {{ status[chosen.state] }}
+          {{ requestStatus(chosen) }}
         </p>
         <small>编号 {{ chosen.id }}</small>
       </div>
-      <p class="callout bad" v-if="chosen.error">
+      <p :class="['callout', chosen.error === 'cancelled' ? '' : 'bad']" v-if="chosen.error">
         {{
           errors[chosen.error] ||
           (/^http_[345]\d\d$/.test(chosen.error)

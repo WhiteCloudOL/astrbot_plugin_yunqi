@@ -667,7 +667,7 @@ def report(
             where.append(f"{key}=?")
             args.append(filters[key])
     if filters.get("failure"):
-        where.append("error IS NOT NULL")
+        where.append("error IS NOT NULL AND error<>'cancelled'")
     sql = " AND ".join(where)
     totals = {}
     if not after:
@@ -680,7 +680,9 @@ def report(
              sum(cached=0) AS zero_hits,sum(cached=0 AND input_tokens>=1024) AS long_zero,
              count(cached) AS verified_requests,
              sum(cached IS NULL AND category!='injection') AS missing_cache,sum(cache_state='unsupported') AS unsupported,
-             sum(estimate) AS estimated,sum(state='unknown') AS missing,sum(error IS NOT NULL) AS failures,
+             sum(estimate) AS estimated,sum(state='unknown') AS missing,
+             count(CASE WHEN error IS NOT NULL AND error<>'cancelled' THEN 1 END) AS failures,
+             count(CASE WHEN error='cancelled' THEN 1 END) AS cancelled,
              sum(cost) AS cost,count(cost) AS priced,sum(units) AS units FROM usage_request WHERE {sql}""",
             args,
         )

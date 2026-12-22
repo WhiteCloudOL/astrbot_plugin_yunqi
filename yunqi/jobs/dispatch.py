@@ -427,6 +427,10 @@ class Dispatch:
                 window["tone"],
             ]
             contribution = {"身份范围": window.get("identity_scope", {})}
+            if target := window.get("target_ref"):
+                contribution["接话目标"] = target
+            if intent := window.get("intent"):
+                contribution["接话意图"] = intent
             if window["contribution"]:
                 contribution["公开经历"] = window["contribution"]
             if role_state := window.get("role_state"):

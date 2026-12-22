@@ -390,6 +390,7 @@ class Providers:
         measure: Callable[[T], usage.Usage],
         *,
         deadline: int = 55,
+        budget_until: float | None = None,
         before: Callable[[DB], None] | None = None,
         validate: Callable[[T], None] | None = None,
     ) -> T:
@@ -400,6 +401,9 @@ class Providers:
         async with self._pool, limit:
             if self.guard():
                 raise Problem("额外模型调用已暂停。", 403)
+            loop = asyncio.get_running_loop()
+            if budget_until is not None and loop.time() >= budget_until:
+                raise clean_output.ModelFailure("timeout")
             call = replace(call, started=clock())
 
             def start(c: DB):
@@ -412,14 +416,23 @@ class Providers:
             result = None
             error = ""
             try:
-                async with asyncio.timeout(deadline):
+                timeout = (
+                    min(deadline, max(0, budget_until - loop.time()))
+                    if budget_until is not None
+                    else deadline
+                )
+                async with asyncio.timeout(timeout):
                     response = await operation()
                 result = measure(response)
                 if validate:
                     validate(response)
                 return response
             except asyncio.CancelledError:
-                error = "cancelled"
+                error = (
+                    "timeout"
+                    if budget_until is not None and loop.time() >= budget_until
+                    else "cancelled"
+                )
                 raise
             except Problem as exc:
                 error = clean_output.diagnose(exc)
@@ -474,6 +487,7 @@ class Providers:
         persona: str = "",
         policy: int = 0,
         deadline: int = 55,
+        budget_until: float | None = None,
         check: Callable[[DB], None] | None = None,
         validate_output: Callable[[Row], None] | None = None,
     ) -> Row:
@@ -637,6 +651,7 @@ class Providers:
                 invoke,
                 usage.normalize_usage,
                 deadline=max(deadline, 120) if slot == "plan" and not trial else deadline,
+                budget_until=budget_until,
                 before=before,
                 validate=validate,
             )

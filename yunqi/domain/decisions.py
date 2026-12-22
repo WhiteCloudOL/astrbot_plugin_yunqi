@@ -365,7 +365,7 @@ def frequency(
     recent += min(1800, recent * margin // 200)
     if kind != "group_reply" and t["last_in"] and t["last_in"] + recent > now:
         return Decision("recent", t["last_in"] + recent)
-    if kind != "group_reply":
+    if kind != "group_reply" and ctx.config.account_cap >= 0:
         total = value(
             c,
             """SELECT count(*) FROM submission s

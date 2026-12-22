@@ -625,6 +625,47 @@ def test_presets_and_unanswered_contact_backoff(tmp_path):
             assert engagement(c, ctx, kind, NOW) == (0, 0)
 
 
+def test_account_contact_cap_defaults_to_unlimited(tmp_path):
+    """Other conversations never consume a recipient's default daily allowance."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, _ = _world(c)
+        first = people.ingest(
+            c,
+            Incoming(TARGET, "bot:FriendMessage:one", "one", "", "", "", uid(), NOW - 3600),
+        )
+        second = people.ingest(
+            c,
+            Incoming(TARGET, "bot:FriendMessage:two", "two", "", "", "", uid(), NOW - 3600),
+        )
+        at = NOW - 3600
+        for index in range(20):
+            job = outreach.create_job(
+                c,
+                w,
+                outreach.Plan(
+                    contact=first.contact,
+                    kind="daily",
+                    topic=str(index),
+                    start=at,
+                    end=NOW + 3600,
+                ),
+                at,
+                origin="life",
+                source=uid(),
+            )
+            c.execute("INSERT INTO outbox VALUES(?,?,'confirmed',?,NULL)", (w, job, at))
+            c.execute(
+                "INSERT INTO submission VALUES(?,?,?,?,?,?,?,NULL)",
+                (w, job, first.contact, "daily", digest(index), at, at + 1),
+            )
+        ctx = access(c, w, second.contact, NOW)
+        assert ctx.config.account_cap == -1
+        candidate = {"world_id": w, "id": uid(), "kind": "daily", "topic": "新的话题"}
+        assert frequency(c, candidate, ctx, NOW) is None
+        ctx.config.account_cap = 1
+        assert frequency(c, candidate, ctx, NOW).code == "account_cap"
+
+
 def test_group_reply_has_no_implicit_daily_or_account_cap(tmp_path):
     """Group replies have separate limits and cannot exhaust proactive opening quotas."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
@@ -813,6 +854,8 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
                 "ref": "m0",
                 "reason": "new_progress",
                 "tone": "light",
+                "intent": "分享杯子上的雪花纹",
+                "use_fact": True,
             }
 
     def setup(c):

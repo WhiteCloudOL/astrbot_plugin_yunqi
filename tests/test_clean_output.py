@@ -37,6 +37,35 @@ def test_dialogue_only_output_recovers_plain_text_and_unescaped_newlines():
         parse("air", "可以接话", {})
 
 
+def test_single_event_reference_and_independent_candidate_validation():
+    event = {"event": {"ref": "e1", "facts": "活动已经完成"}}
+    for ref in ("e2", "e1 活动记录"):
+        result = parse(
+            "feeling",
+            f'{{"ref":"{ref}","mood":"neutral","impression":"平静","_":0}}',
+            event,
+        )
+        assert result["ref"] == "e1"
+    assert parse(
+        "reschedule",
+        '{"changes":[{"ref":"e2","slot":"18:00"}]}',
+        {"event": ["e1", "活动"], "future_slots": ["18:00"]},
+    )["changes"] == [{"ref": "e1", "slot": "18:00"}]
+    reviews = '{"items":[{"ref":"p0","decision":"use","confidence":0.9,"reason":"有依据","reason_placeholder":null},{"ref":"p1","decision":"use","confidence":0.9,"reason":"有依据"}]}'
+    result = parse("learning_review", reviews, {"candidates": [["p0", {}]]})
+    assert [item["ref"] for item in result["items"]] == ["p0"]
+    with pytest.raises(Problem):
+        parse("learning_review", reviews, {"candidates": [["p2", {}]]})
+
+
+def test_profile_changes_keep_only_independent_verified_fields():
+    data = {"fields": {"interest": "兴趣"}, "turns": [["m1", {}, "喜欢摄影"]]}
+    raw = '{"changes":[{"field":"interest","value":["摄影"],"refs":["m1"],"confidence":0.95},{"field":"group_rules","value":"新规则","refs":["m1"],"confidence":0.99}]}'
+    result = parse("contact_profile", raw, data)
+    assert [item["field"] for item in result["changes"]] == ["interest"]
+    assert parse("contact_profile", '{"changes":[]}', data) == {"changes": []}
+
+
 def test_marker_must_be_a_standalone_record_outside_code():
     """A copied log entry can be safely removed without losing a normal reply."""
     assert output.clean_text(MARK) == ""

@@ -20,7 +20,9 @@
       "action": "reply",
       "reason": "open_invitation",
       "ref": "m1",
-      "tone": "light"
+      "tone": "light",
+      "intent": "回答群友关于杯子的公开问题，分享猫耳杯的具体特点",
+      "use_fact": true
     }
   },
   "timing": {
@@ -234,10 +236,7 @@
   },
   "reschedule": {
     "input": {
-      "event": [
-        "e1",
-        "窑位推迟一天"
-      ],
+      "event": {"ref": "e1", "title": "窑位推迟一天"},
       "future_slots": [
         "周五 17:00–18:00"
       ],
@@ -257,10 +256,7 @@
   "feeling": {
     "input": {
       "persona": "喜欢手作，偶尔有点要强",
-      "event": [
-        "e1",
-        "作品左耳歪了"
-      ],
+      "event": {"ref": "e1", "milestone": "作品左耳歪了", "facts": "作品已取回"},
       "baseline": "平静"
     },
     "output": {

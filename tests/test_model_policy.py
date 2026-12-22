@@ -11,10 +11,57 @@ from yunqi.adapters.images import ImageSettings
 from yunqi.adapters.providers import Providers
 from yunqi.domain.core import Problem, Target, clock
 from yunqi.domain.settings import ModelRule, WorldConfig
-from yunqi.services import bindings, retries
+from yunqi.services import bindings, retries, usage
 from yunqi.services.clean_output import ModelFailure
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database
+
+
+def test_air_deadline_is_recorded_as_timeout(tmp_path):
+    """Expiry of the complete review budget is a timeout, not a voluntary cancellation."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            w = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            providers = Providers(SimpleNamespace(), db, Prompts(), lambda: False)
+            started = asyncio.Event()
+
+            async def wait():
+                started.set()
+                await asyncio.Event().wait()
+
+            call = usage.Call(w, "air", "provider", "model", clock(), 20, 10)
+            budget_until = asyncio.get_running_loop().time() + 0.2
+            with pytest.raises((TimeoutError, ModelFailure)):
+                async with asyncio.timeout_at(budget_until):
+                    await providers.metered(
+                        call,
+                        wait,
+                        usage.normalize_usage,
+                        deadline=10,
+                        budget_until=budget_until,
+                    )
+            assert started.is_set()
+            rows = await db.read(
+                lambda c: [
+                    tuple(r) for r in c.execute("SELECT state,error FROM usage_request")
+                ]
+            )
+            assert rows == [("unknown", "timeout")]
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
 
 
 def test_image_size_accepts_display_multiplication_sign():

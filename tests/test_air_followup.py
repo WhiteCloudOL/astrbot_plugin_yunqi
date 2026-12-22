@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
-from yunqi.domain.core import Incoming, Target, pack, uid, zone
+from yunqi.domain.core import Incoming, Scope, Target, pack, uid, zone
 from yunqi.jobs import leases
 from yunqi.jobs.dispatch import Dispatch
 from yunqi.services import (
@@ -19,6 +19,37 @@ from yunqi.services import (
 )
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, value
+
+
+def test_continuous_group_traffic_waits_for_a_pause():
+    """A sustained burst never starts a new model request at the old window boundary."""
+    service = air.Air(None, None)
+    target = Target("demo", "local", "bot", "login", "stable", "云")
+    scope = Scope(
+        "w", 1, "room", "group", "member", "person", "g", "bot:GroupMessage:g", 0, 0, 0
+    )
+    for index, at in enumerate(range(100, 140, 2), 1):
+        current = replace(scope, generation=index, at=at)
+        inc = Incoming(
+            target,
+            current.umo,
+            "u",
+            "",
+            "g",
+            "",
+            uid(),
+            at,
+            f"正在讨论第 {index} 条消息",
+            wake=False,
+        )
+        service.feed(current, inc, 5, remember=False)
+        assert not service.take(at)
+    assert not service.take(142)
+    (window,) = service.take(143)
+    assert window.parts[-1].at == 138
+    assert window.parts[-1].at - window.parts[0].at <= air.WINDOW_SPAN
+    assert len(window.parts) <= 12
+    service.release(window)
 
 
 def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
@@ -199,12 +230,13 @@ def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
 
 
 def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, monkeypatch):
-    """A new speaker supersedes a pending decision even before its model returns."""
+    """New turns coalesce while the active request settles and stale decisions cannot send."""
     now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
     monkeypatch.setattr(air, "clock", lambda: now)
     db = Database(tmp_path)
     target = Target("demo", "local", "bot", "login", "stable", "云")
     started = asyncio.Event()
+    finished = asyncio.Event()
     calls = []
 
     def incoming(user, text, at, *, wake=False):
@@ -241,7 +273,7 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
         calls.append(data["rules"])
         if len(calls) == 1:
             started.set()
-            await asyncio.Event().wait()
+            await finished.wait()
         return {
             "action": "reply",
             "reason": "open_invitation",
@@ -272,10 +304,15 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
             async with asyncio.timeout(2):
                 await started.wait()
                 await receive("two", "已经讲完了，谢谢你", now - 4)
+                assert not pending.done()
+                assert not service.take(now)
+                assert len(calls) == 1
+                finished.set()
                 await pending
             await evaluate()
             assert not await db.read(lambda c: value(c, "SELECT count(*) FROM job"))
             assert not service._reviews
+            assert not service._claimed
             await receive("one", "大家知道怎么拍照才能看清小猫胡须吗？", now - 3)
             await evaluate()
             assert len(calls) == 2 and calls[-1]["人数"] == 1
@@ -641,7 +678,13 @@ def test_group_model_reviews_short_semantic_continuation_across_windows(
             ("刚买了一把新的机械键盘", "history"),
             ("什么轴", "current"),
         ]
-        return {"action": "reply", "reason": "new_progress", "ref": "m0", "tone": "light"}
+        return {
+            "action": "reply",
+            "reason": "new_progress",
+            "ref": "m0",
+            "tone": "light",
+            "intent": "接着讨论机械键盘的轴体",
+        }
 
     async def exercise():
         await db.open()
@@ -693,6 +736,13 @@ def test_group_model_reviews_short_semantic_continuation_across_windows(
                 )
                 == 1
             )
+            job = await db.read(
+                lambda c: value(c, "SELECT job_id FROM candidate WHERE kind='group_reply'")
+            )
+            line = service.line(job, scope.generation)
+            assert line["target_ref"] == "m0"
+            assert line["cue"] == "什么轴"
+            assert line["intent"] == "接着讨论机械键盘的轴体"
         finally:
             service.clear()
             await db.close()

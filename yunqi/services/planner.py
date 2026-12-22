@@ -477,7 +477,7 @@ class Planner:
                 result = await generate(
                     "reschedule",
                     {
-                        "event": ["e1", original["title"]],
+                        "event": {"ref": "e1", "title": original["title"]},
                         "future_slots": list(slots),
                         "locked": source["plan"]["anchors"],
                     },
@@ -722,7 +722,11 @@ class Planner:
                 "feeling",
                 {
                     "persona": persona,
-                    "event": ["e1", e["milestone"], e["facts"]],
+                    "event": {
+                        "ref": "e1",
+                        "milestone": e["milestone"],
+                        "facts": e["facts"],
+                    },
                     "baseline": cfg.baseline,
                 },
             )

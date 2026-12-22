@@ -422,14 +422,14 @@ function setLimit(key: string, ev: Event) {
           <InheritedField
             v-if="!detail"
             title="账号每日主动联系上限"
-            help="限制主动发起的私聊和群聊消息。群聊接话使用独立的每日接话上限。"
+            help="默认不限（-1）。需要限制整个账号的主动私聊与群聊总次数时填写数值，0 为关闭。各会话的上限独立生效。"
             :custom="form.cap !== baseCap"
-            :source="source + ' · ' + baseCap"
+            :source="source + ' · ' + (baseCap === -1 ? '不限' : baseCap)"
             @reset="form.cap = baseCap"
           >
             <input
               type="number"
-              min="0"
+              min="-1"
               max="10000"
               v-model.number="form.cap"
               aria-label="账号每日主动联系上限"

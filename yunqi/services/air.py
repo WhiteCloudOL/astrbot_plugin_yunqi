@@ -96,6 +96,9 @@ THREAD_BUDGET = 2000
 CURRENT_BUDGET = 1320
 HISTORY_BUDGET = 900
 HISTORY_RETENTION = 3600
+WINDOW_SPAN = 20
+REVIEW_HORIZON = 40
+REPLY_HORIZON = 65
 
 
 def _clip(body: str, limit: int) -> str:
@@ -326,7 +329,7 @@ def _called(text: str, names: list[str]) -> bool:
 
 
 def _boundary(
-    msgs: list[Incoming], now: int, start: int, called: bool = False, *, model: bool = False
+    msgs: list[Incoming], now: int, called: bool = False, *, model: bool = False
 ) -> str:
     """Do not revive an earlier invitation after someone else has taken the floor."""
     last = msgs[-1]
@@ -338,7 +341,7 @@ def _boundary(
         for m in msgs
     ):
         return "host_reply"
-    if now - start >= 26 or now - last.at > 17:
+    if now - last.at > 30:
         return "topic_changed"
     text = "\n".join(m.text for m in msgs)
     if not model and (SERIOUS.search(text) or DISPUTE.search(text)):
@@ -532,7 +535,7 @@ def observe_log(c: DB, s: Scope, reason: str, at: int) -> None:
 
 
 class Air:
-    """Debounce rule evaluation per group and thread with a hard twenty-second horizon."""
+    """Coalesce group turns and keep at most one decision in flight per group."""
 
     def __init__(self, db: Database, providers: Any):
         self.db = db
@@ -541,12 +544,16 @@ class Air:
         self._history: OrderedDict[tuple, deque[tuple[Scope, Incoming]]] = OrderedDict()
         self._lines: OrderedDict[tuple[str, int], ReplyEvidence] = OrderedDict()
         self._reviews: dict[tuple[str, str], asyncio.Task] = {}
+        self._claimed: dict[tuple[str, str], Window] = {}
 
     def clear(self, world: str = "") -> None:
         """Drop transient evidence on opt-out or binding changes."""
         for key in tuple(self._reviews):
             if not world or key[0] == world:
                 self._reviews.pop(key).cancel()
+        for key in tuple(self._claimed):
+            if not world or key[0] == world:
+                self._claimed.pop(key)
         self._windows = OrderedDict(
             (k, v) for k, v in self._windows.items() if world and v.scope.world != world
         )
@@ -853,8 +860,6 @@ class Air:
             return
         if remember:
             self.remember(s, inc)
-        if previous := self._reviews.pop((s.world, s.audience), None):
-            previous.cancel()
         if inc.wake or inc.command or not inc.text or SENSITIVE.search(inc.text):
             for key in list(self._windows):
                 if key[:2] == (s.world, s.audience):
@@ -864,7 +869,6 @@ class Air:
         old = self._windows.pop(key, None)
         if (
             old is None
-            or inc.at - old.start >= 20
             or old.scope.epoch != s.epoch
             or old.scope.policy != s.policy
             or old.scope.umo != s.umo
@@ -873,21 +877,35 @@ class Air:
             old = Window(inc.at, inc.at + delay, s)
         old.parts.append(inc)
         old.members.append(s.subject)
+        while old.parts and inc.at - old.parts[0].at > WINDOW_SPAN:
+            old.parts.popleft()
+            old.members.popleft()
+        old.start = old.parts[0].at
         old.scope = s
-        old.due = min(old.start + 20, inc.at + delay)
+        # Wait for a real pause, even when the group is continuously active.
+        # The bounded history still supplies context outside the current window.
+        old.due = inc.at + delay
         self._windows[key] = old
         if len(self._windows) > 256:
             self._windows.popitem(last=False)
 
     def deadline(self, default: int) -> int:
         """Expose the next coalescing deadline to the shared alarm."""
-        return min((window.due for window in self._windows.values()), default=default)
+        return min(
+            (
+                window.due
+                for key, window in self._windows.items()
+                if key[:2] not in self._claimed
+            ),
+            default=default,
+        )
 
     def take(self, now: int) -> list[Window]:
         """Drain due windows without allocating per-message tasks."""
         pending = []
         for key, window in list(self._windows.items()):
-            if window.due <= now:
+            if window.due <= now and key[:2] not in self._claimed:
+                self._claimed[key[:2]] = window
                 pending.append(self._windows.pop(key))
                 if len(pending) >= 8:
                     break
@@ -898,6 +916,12 @@ class Air:
             if v and v[-1][1].at >= now - HISTORY_RETENTION
         )
         return pending
+
+    def release(self, window: Window) -> None:
+        """Release this exact queued window, including work dropped by the scheduler."""
+        key = window.scope.world, window.scope.audience
+        if self._claimed.get(key) is window:
+            self._claimed.pop(key)
 
     async def _judge(
         self,
@@ -910,7 +934,7 @@ class Air:
         patience: str,
         persona: str,
         thread: list[list],
-    ) -> tuple[str, str, bool]:
+    ) -> tuple[str, str, bool, Row]:
         """Give the model a bounded decision window with verified platform senders."""
         s = window.scope
         last = msgs[-1]
@@ -960,7 +984,7 @@ class Air:
             contribution["关注话题"] = source["tags"]
         if opening := source.get("opening"):
             contribution["角色上一条发言编号"] = opening["ref"]
-        deadline = min(window.start + 40, last.at + 28)
+        deadline = last.at + REVIEW_HORIZON
 
         def check(c: DB):
             at = clock()
@@ -991,10 +1015,11 @@ class Air:
 
         remaining = deadline - clock()
         if remaining <= 1:
-            return "topic_changed", "neutral", False
+            return "topic_changed", "neutral", False, {}
         try:
             # Bound all attempts, including queueing and switching to the alternate.
-            async with asyncio.timeout(remaining):
+            budget_until = asyncio.get_running_loop().time() + remaining
+            async with asyncio.timeout_at(budget_until):
                 result = await self.providers.run(
                     s.world,
                     "air",
@@ -1010,15 +1035,16 @@ class Air:
                     epoch=s.epoch,
                     policy=s.policy,
                     deadline=remaining,
+                    budget_until=budget_until,
                     check=check,
                 )
         except TimeoutError:
-            return "air_timeout", "neutral", False
+            return "air_timeout", "neutral", False, {}
         except Problem as exc:
             if exc.code == 429:
-                return "quota", "neutral", False
+                return "quota", "neutral", False, {}
             if exc.code == 409:
-                return "topic_changed", "neutral", False
+                return "topic_changed", "neutral", False, {}
             return (
                 (
                     "air_timeout"
@@ -1027,6 +1053,7 @@ class Air:
                 ),
                 "neutral",
                 False,
+                {},
             )
         reason = result["reason"]
         reply = result["action"] == "reply" and reason in (
@@ -1034,11 +1061,38 @@ class Air:
             "follow_up",
             "new_progress",
         )
-        if reply and result["ref"] != thread[-1][0]:
-            return "topic_changed", "neutral", False
-        return reason, result["tone"], reply
+        target = result["ref"] if reply else ""
+        if reply and not any(
+            item[0] == target and item[5] == "user" and item[6] == "current"
+            for item in thread
+        ):
+            return "topic_changed", "neutral", False, {}
+        return (
+            reason,
+            result["tone"],
+            reply,
+            {
+                "ref": target,
+                "intent": result.get("intent", ""),
+                "use_fact": result.get("use_fact", False),
+            }
+            if reply
+            else {},
+        )
 
     async def evaluate(
+        self, window: Window, *, allow_model: bool = False, persona: str = ""
+    ) -> None:
+        """Finish the active window before allowing the next one to run."""
+        key = window.scope.world, window.scope.audience
+        if self._claimed.get(key) is not window:
+            return
+        try:
+            await self._evaluate(window, allow_model=allow_model, persona=persona)
+        finally:
+            self.release(window)
+
+    async def _evaluate(
         self, window: Window, *, allow_model: bool = False, persona: str = ""
     ) -> None:
         """Reject direct address, closed threads, interruptions and stale model results."""
@@ -1096,7 +1150,6 @@ class Air:
             boundary = _boundary(
                 msgs,
                 now,
-                window.start,
                 called,
                 model=ctx.rules.air in ("quiet", "natural", "active"),
             )
@@ -1378,7 +1431,7 @@ class Air:
             return ctx, source, interested, allow_text, "", pacing
 
         data = await self.db.read(context)
-        if not data:
+        if not data or self._claimed.get((s.world, s.audience)) is not window:
             return
         ctx, source, interested, allow_text, gate, pacing = data
         opening = source.get("opening") if source else None
@@ -1390,6 +1443,7 @@ class Air:
         reason = ""
         reply = False
         tone = "neutral"
+        judgment: Row = {}
         reviewed = False
         weight = pacing.weight if pacing else 0
         if gate:
@@ -1478,11 +1532,9 @@ class Air:
                     thread,
                 )
             )
-            if previous := self._reviews.get(key):
-                previous.cancel()
             self._reviews[key] = review
             try:
-                reason, tone, reply = await review
+                reason, tone, reply, judgment = await review
             except asyncio.CancelledError:
                 if (worker := asyncio.current_task()) and worker.cancelling():
                     raise
@@ -1490,8 +1542,19 @@ class Air:
             finally:
                 if self._reviews.get(key) is review:
                     self._reviews.pop(key)
-            if reply and reason != "follow_up" and (invite or source["called"]):
-                reason = "open_invitation"
+            if reply and source["id"] and not judgment.get("use_fact"):
+                # The selected reply can be about the conversation alone. Do not
+                # bind an unrelated life event or offer it to the reply model.
+                source.update(
+                    id="",
+                    revision=0,
+                    milestone="、".join(source["tags"])[:80] or "群内讨论",
+                    facts="",
+                )
+                relevant = ""
+
+        if self._claimed.get((s.world, s.audience)) is not window:
+            return
 
         def save(c: DB):
             at = clock()
@@ -1500,7 +1563,7 @@ class Air:
             if fresh.version != s.policy or not speaker:
                 return None, "permission"
             if fresh.contact["generation"] != s.generation or (
-                reply and at >= min(window.start + 40, last.at + 28)
+                reply and at >= last.at + REVIEW_HORIZON
             ):
                 observe_log(c, s, "topic_changed", at)
                 return None, "topic_changed"
@@ -1557,7 +1620,7 @@ class Air:
                 event=source["id"],
                 topic=source["milestone"],
                 start=at,
-                end=last.at + 50,
+                end=last.at + REPLY_HORIZON,
             )
             jid = create_job(
                 c,
@@ -1607,6 +1670,9 @@ class Air:
                 count,
             )
         if jid:
+            target = next((item for item in thread if item[0] == judgment.get("ref")), None)
+            if target is None and allow_text and thread:
+                target = thread[-1]
             if allow_text:
                 summary = "\n".join(
                     pack(
@@ -1629,10 +1695,12 @@ class Air:
             else:
                 summary = "群聊正在讨论已设定的兴趣方向：" + "、".join(source["tags"])
             self._lines[jid, s.generation] = ReplyEvidence(
-                last.at + 50,
+                last.at + REPLY_HORIZON,
                 {
                     "public_thread": summary,
-                    "cue": _clip(focus, 300) if allow_text else "",
+                    "cue": _clip(target[2] if target else focus, 300) if allow_text else "",
+                    "target_ref": target[0] if target else "",
+                    "intent": judgment.get("intent", "") if allow_text else "",
                     "opening_job": opening["job_id"] if opening else "",
                     "identity_scope": {
                         "platform": last.target.platform,

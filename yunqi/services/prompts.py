@@ -329,6 +329,44 @@ class Prompts:
                 body.pop("viewpoint")
         instruction, version = active[slot]
         common = active["background.fixed_instruction"][0]
+        if slot == "air":
+            body["thread"] = [
+                dict(
+                    zip(
+                        (
+                            "ref",
+                            "sender",
+                            "text",
+                            "reply_to",
+                            "seconds_from_window",
+                            "role",
+                            "window",
+                        ),
+                        row,
+                        strict=True,
+                    )
+                )
+                for row in body["thread"]
+            ]
+        elif slot == "contact_profile":
+            body["turns"] = [
+                {"ref": ref, "sender": sender, "text": text}
+                for ref, sender, text in body["turns"]
+            ]
+        elif slot == "learning_review":
+            body["candidates"] = [
+                {"ref": ref, "candidate": candidate}
+                for ref, candidate in body["candidates"]
+            ]
+        elif slot == "diary":
+            body["events"] = [
+                {
+                    "ref": event[0],
+                    "milestone": event[1],
+                    "facts": event[2] if len(event) > 2 else "",
+                }
+                for event in body["events"]
+            ]
         if slot in ("outreach", "group_line"):
             # The profile usually already contains several voice and boundary
             # notes. Omit exact repeats while retaining the declared field.

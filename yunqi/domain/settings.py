@@ -387,7 +387,7 @@ class PresetValues(Form):
     """Settings shared by new roles and individual role overrides."""
 
     rules: Rules = Rules()
-    account_cap: int = Field(10, ge=0, le=10000)
+    account_cap: int = Field(-1, ge=-1, le=10000)
     proactive_delivery: bool = False
     creative: CreativeIntent = CreativeIntent()
     features: list[

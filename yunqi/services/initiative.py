@@ -106,6 +106,7 @@ def _choose(
     starts_at = max(now, event["ends_at"]) if upcoming else now
     ranked = []
     reason = "no_audience"
+    related_pending = False
     for ident in willing(c, w, now) if recipients is None else recipients:
         try:
             ctx = access(c, w, ident, now)
@@ -154,7 +155,7 @@ def _choose(
                 AND (e.project_id=? OR k.topic=?) LIMIT 1""",
             (w, ident, now - 86400, now, event["project_id"], topic),
         ):
-            reason = "similar_pending"
+            related_pending = True
             continue
         evidence = []
         prior = prior_progress(c, ctx, event)
@@ -364,7 +365,9 @@ def _choose(
             score -= 25
         ranked.append((score, -t["last_out"], ident, kind, gate, evidence))
     if not ranked:
-        return "next_chat" if reason == "similar_pending" else "drop", reason, None, []
+        if related_pending:
+            return "next_chat", "similar_pending", None, []
+        return "drop", reason, None, []
     score, _, ident, kind, gate, evidence = max(ranked, key=lambda x: x[:3])
     picture = value(
         c,

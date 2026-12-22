@@ -647,7 +647,8 @@ class Runtime:
             self.dropped += 1
             if queue is self._effects:
                 return
-            queue.get_nowait()
+            _, _, dropped = queue.get_nowait()
+            self.air.release(dropped)
             queue.task_done()
         queue.put_nowait(task)
 
@@ -898,6 +899,9 @@ class Runtime:
             except Exception as exc:
                 self._warn(exc, "context")
             finally:
+                if kind == "air":
+                    self.air.release(payload)
+                    self.wake.set()
                 queue.task_done()
 
     def _warn(self, exc: Exception, stage: str = "worker") -> None:
