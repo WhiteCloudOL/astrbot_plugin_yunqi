@@ -71,6 +71,10 @@ DISPUTE = re.compile(
 BOUNDARY = re.compile(
     r"群公告|全体禁言|管理员通知|系统通知|会议纪要|接龙[:：]|禁止.{0,5}(?:闲聊|插话|发言)"
 )
+GROUP_NOTICE = re.compile(
+    r"(?:一位成员|一名成员|有位成员|群成员)\s*(?:已退出本群|已加入本群|已被移出本群|已离开本群)[。!！]?"
+    r"(?:\s*(?:退群|入群|退出|加入)时间\s*[:：]\s*[\d\-:/年月日时分秒 ]+)?\s*"
+)
 SMALL_TALK = re.compile(
     r"(?:[哈嘿呜嘻啊哦嗯噢好行对呀诶哇嗷嘤笑]+|收到|同上|确实|就是|支持|赞同|顶|蹲|笑死|[6+1]+)[～~！!。.，…]*"
 )
@@ -343,6 +347,8 @@ def _boundary(
         return "host_reply"
     if now - last.at > 30:
         return "topic_changed"
+    if GROUP_NOTICE.fullmatch(last.text.strip()):
+        return "no_increment"
     text = "\n".join(m.text for m in msgs)
     if not model and (SERIOUS.search(text) or DISPUTE.search(text)):
         return "inappropriate"
@@ -776,6 +782,7 @@ class Air:
                     item.reply_key,
                     item.quoted,
                     scope.subject,
+                    item.mentions,
                 )
             )
         # Proactive submissions survive a plugin reload. Only actual, successful
@@ -801,6 +808,7 @@ class Air:
                         "",
                         False,
                         "",
+                        (),
                     )
                 )
         history.sort(key=lambda item: item[0])
@@ -817,7 +825,7 @@ class Air:
         refs = {item[1]: f"h{i}" for i, item in enumerate(history)}
         refs.update({item.fingerprint: f"m{i}" for i, item in enumerate(msgs)})
         thread = []
-        for at, key, user, name, body, bot, reply_key, quoted, member in history:
+        for at, key, user, name, body, bot, reply_key, quoted, member, mentions in history:
             thread.append(
                 [
                     refs[key],
@@ -827,6 +835,7 @@ class Air:
                     at - msgs[0].at,
                     "assistant" if bot else "user",
                     "current" if bot and at > msgs[0].at else "history",
+                    list(mentions[:8]),
                 ]
             )
             if member:
@@ -841,6 +850,7 @@ class Air:
                     item.at - msgs[0].at,
                     "user",
                     "current",
+                    list(item.mentions[:8]),
                 ]
             )
         # Stable ordering ensures a same-second assistant entry comes before
@@ -946,6 +956,7 @@ class Air:
                 "platform": last.target.platform,
                 "platform_instance": last.target.adapter,
                 "group_id": last.group,
+                "self": speaker_identity(last.target.bot_account, last.target.persona_name),
             },
             "消息数": len(msgs),
             "跨度秒": max(0, last.at - msgs[0].at),
@@ -1684,6 +1695,7 @@ class Air:
                             "reply_to": item[3],
                             "seconds_from_window": item[4],
                             "window": item[6],
+                            "mentioned_user_ids": item[7] if len(item) > 7 else [],
                         }
                     )
                     for item in thread
@@ -1706,6 +1718,9 @@ class Air:
                         "platform": last.target.platform,
                         "platform_instance": last.target.adapter,
                         "group_id": last.group,
+                        "self": speaker_identity(
+                            last.target.bot_account, last.target.persona_name
+                        ),
                     },
                     "contribution": relevant if source["id"] else "",
                     "tone": tone,

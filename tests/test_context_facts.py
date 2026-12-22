@@ -1,13 +1,17 @@
 """Regressions for role-local dialogue, disclosure and activity changes during a request."""
 
+import json
 from contextlib import closing
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
+from astrbot.api.message_components import At, Plain
 
 from yunqi.domain.core import Incoming, Target, pack, uid, zone
 from yunqi.domain.persona import persona_context
 from yunqi.domain.settings import Anchor, Relation, Rules, WorldConfig
+from yunqi.host.chat import attach_group_identity
 from yunqi.services import bindings, book, conversation, life, local_context, media, people
 from yunqi.services.prompts import Prompts, prune_duplicates
 from yunqi.storage.database import migrate
@@ -402,3 +406,33 @@ def test_user_identity_follows_account_across_nickname_changes(chat):
     injected = conversation.inject(c, later, "host", "model", NOW + 3)
     assert "123456789" in injected and "987654321" not in injected
     assert "不同 ID 即使同名" in injected
+
+
+def test_native_group_reply_identifies_current_sender_without_recording_intake():
+    extras = {}
+    event = SimpleNamespace(
+        unified_msg_origin="local:GroupMessage:group",
+        get_group_id=lambda: "group",
+        is_stopped=lambda: False,
+        get_extra=extras.get,
+        set_extra=extras.__setitem__,
+        get_messages=lambda: [At(qq="bot"), Plain("一位成员已退出本群")],
+        get_platform_name=lambda: "test",
+        get_platform_id=lambda: "local",
+        get_self_id=lambda: "bot",
+        get_sender_id=lambda: "group-notifier",
+        get_sender_name=lambda: "通知助手",
+    )
+    runtime = SimpleNamespace(
+        enabled=True, context=SimpleNamespace(get_config=lambda _: {"plugin_set": ["*"]})
+    )
+    request = SimpleNamespace(extra_user_content_parts=[])
+    attach_group_identity(runtime, event, request)
+    attach_group_identity(runtime, event, request)
+    assert len(request.extra_user_content_parts) == 1
+    part = request.extra_user_content_parts[0]
+    context = json.loads(part.text.splitlines()[-1])
+    assert context["self"]["user_id"] == "bot"
+    assert context["sender"]["user_id"] == "group-notifier"
+    assert context["mentioned_users"] == [{"user_id": "bot"}]
+    assert part._no_save

@@ -40,7 +40,7 @@
 
 > **从旧版升级**　先备份插件、设置和数据。新版按 AstrBot 人设组织角色，保留已有的角色资料与授权。多账号、更换人设或需要回退时，请先看[升级与恢复](docs/zh/upgrade.md)。
 
-1. 在 AstrBot 管理面板打开「插件」，使用本地安装上传 [正式安装包](https://github.com/WhiteCloudOL/astrbot_plugin_yunqi/releases/latest) `astrbot_plugin_yunqi-v1.1.21.zip`。安装包自带界面，无需构建前端。若通过目录安装，解压后应能直接找到 `data/plugins/astrbot_plugin_yunqi/main.py`。
+1. 在 AstrBot 管理面板打开「插件」，使用本地安装上传 [正式安装包](https://github.com/WhiteCloudOL/astrbot_plugin_yunqi/releases/latest) `astrbot_plugin_yunqi-v1.1.22.zip`。安装包自带界面，无需构建前端。若通过目录安装，解压后应能直接找到 `data/plugins/astrbot_plugin_yunqi/main.py`。
 2. 在目标会话使用的 AstrBot 配置中检查「可用插件」。如果使用了指定名单，请勾选「云栖」并保存。
 3. 打开左侧「云栖」，依次选择模型与重试策略、全局互动预设、日程与云笺联动。确认是否将预设应用到当前角色以及是否开启主动消息，最后点击「完成设置」。
 4. 在平时使用的私聊里说句话，或在群里正常唤醒机器人。到「用户与群聊」查看平台、联系人和群聊。可按备注、昵称或账号搜索，选中后直接编辑。

@@ -342,12 +342,15 @@ class Prompts:
                             "role",
                             "window",
                         ),
-                        row,
+                        row[:7],
                         strict=True,
                     )
                 )
                 for row in body["thread"]
             ]
+            for message, row in zip(body["thread"], data["thread"], strict=True):
+                if len(row) > 7 and row[7]:
+                    message["mentioned_user_ids"] = row[7]
         elif slot == "contact_profile":
             body["turns"] = [
                 {"ref": ref, "sender": sender, "text": text}

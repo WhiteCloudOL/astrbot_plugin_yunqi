@@ -2,7 +2,7 @@
   "air": {
     "input": {
       "mode": "自然",
-      "rules": "只讨论手工作品，不点名。",
+      "rules": {"身份范围": {"self": {"user_id": "bot", "nickname": "みう"}}, "群规": "讨论手工作品"},
       "thread": [
         [
           "m1",
@@ -14,7 +14,7 @@
           "current"
         ]
       ],
-      "contribution": "自己的猫耳杯刚出窑"
+      "contribution": {"公开经历": "自己的猫耳杯刚出窑"}
     },
     "output": {
       "action": "reply",
@@ -52,9 +52,9 @@
   "group_line": {
     "input": {
       "persona": "みう，轻快",
-      "public_thread": "大家都做了什么杯子呀",
-      "contribution": "有只左耳歪了的猫耳杯",
-      "tone": "轻松"
+      "public_thread": [{"ref": "m1", "sender": {"user_id": "10001", "nickname": "甲"}, "role": "user", "window": "current", "text": "大家都做了什么杯子呀"}],
+      "contribution": {"身份范围": {"self": {"user_id": "bot", "nickname": "みう"}}, "接话目标": "m1", "接话意图": "分享自己已经做好的杯子", "公开经历": "有只左耳歪了的猫耳杯"},
+      "tone": ["轻松"]
     },
     "output": {
       "text": "我做了只猫耳杯，一只耳朵站岗，另一只已经下班了"

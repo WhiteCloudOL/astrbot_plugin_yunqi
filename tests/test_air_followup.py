@@ -21,6 +21,29 @@ from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, value
 
 
+def test_membership_notice_waits_for_an_actual_conversation_and_keeps_native_mentions():
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    notice = Incoming(
+        target,
+        "local:GroupMessage:g",
+        "notifier",
+        "通知助手",
+        "g",
+        "",
+        uid(),
+        100,
+        "一位成员 已退出本群。\n退群时间：2026-12-22 23:12:56",
+        wake=False,
+    )
+    assert air._boundary([notice], 101, model=True) == "no_increment"
+    assert (
+        air._boundary(
+            [replace(notice, wake=True, mentions=(target.bot_account,))], 101, model=True
+        )
+        == "host_reply"
+    )
+
+
 def test_continuous_group_traffic_waits_for_a_pause():
     """A sustained burst never starts a new model request at the old window boundary."""
     service = air.Air(None, None)

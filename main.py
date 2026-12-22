@@ -248,6 +248,7 @@ class Yunqi(Star):
         try:
             self.runtime.ensure_conversation(event)
             await chat.request(self.runtime, event, req)
+            chat.attach_group_identity(self.runtime, event, req)
         except Exception as exc:
             self.runtime._warn(exc, "request")
 

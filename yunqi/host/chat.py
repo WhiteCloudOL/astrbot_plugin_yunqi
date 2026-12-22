@@ -13,7 +13,16 @@ from astrbot.api.message_components import At, Image, Plain, Reply
 from astrbot.core.agent.message import TextPart
 
 from ..diagnostics import aggregate
-from ..domain.core import Incoming, Problem, clock, digest, unpack
+from ..domain.core import (
+    IDENTITY_GUIDANCE,
+    Incoming,
+    Problem,
+    clock,
+    digest,
+    pack,
+    speaker_identity,
+    unpack,
+)
 from ..domain.decisions import job_row
 from ..domain.policy import access
 from ..runtime import INTAKE, TURN, Runtime
@@ -23,13 +32,59 @@ from ..services.conversation import Turn
 from ..services.delivery import Halt
 from ..services.prompts import prune_duplicates
 from ..storage.database import DB, value
-from . import presentation
+from . import plugin_allowed, presentation
 
 FRAGMENTS = "yunqi.fragments.v1"
 CLAIM = "yunqi.chat.claim.v1"
+GROUP_IDENTITY = "yunqi.chat.group_identity.v1"
 IMMEDIATE = re.compile(
     r"[?？\n/]|请|帮|如何|怎么|啥|什么|这样吗|谁|哪|为什么|吗|呢|求|急|马上|救|不要|别再|停止|不同意|确认|取消|记得|约定|提醒"
 )
+
+
+def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
+    """Supply current-message identities when native chat has no Yunqi context block."""
+    if (
+        not rt.enabled
+        or event.is_stopped()
+        or not event.get_group_id()
+        or event.get_extra(GROUP_IDENTITY)
+    ):
+        return
+    cfg = rt.context.get_config(event.unified_msg_origin)
+    if (
+        not plugin_allowed(cfg)
+        or cfg.get("agent", {}).get("runtime", "astrbot") != "astrbot"
+    ):
+        return
+    existing = req.extra_user_content_parts or []
+    if any(
+        str(
+            part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "")
+        ).startswith("云栖本轮参考资料")
+        for part in existing
+    ):
+        event.set_extra(GROUP_IDENTITY, True)
+        return
+    parts = event.get_messages() or []
+    identity = {
+        "platform": event.get_platform_name(),
+        "platform_instance": event.get_platform_id(),
+        "self": speaker_identity(event.get_self_id(), None),
+        "sender": speaker_identity(event.get_sender_id(), event.get_sender_name()),
+        "mentioned_users": [
+            speaker_identity(part.qq, None) for part in parts if isinstance(part, At)
+        ][:8],
+    }
+    if quoted := next((part for part in parts if isinstance(part, Reply)), None):
+        identity["quoted_sender"] = speaker_identity(quoted.sender_id, None)
+    req.extra_user_content_parts = [
+        *existing,
+        TextPart(
+            text="云栖本轮身份定位\n" + IDENTITY_GUIDANCE + "\n" + pack(identity)
+        ).mark_as_temp(),
+    ]
+    event.set_extra(GROUP_IDENTITY, True)
 
 
 async def coalesce(rt: Runtime, event: Any) -> None:
@@ -230,7 +285,7 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
         history_id = event.get_extra("_current_platform_message_history_id")
         if isinstance(history_id, int):
             recent = await rt.delivery.history.group_recent(
-                i.target.adapter, s.umo, history_id, i.user
+                i.target.adapter, s.umo, history_id, i.user, i.target.bot_account
             )
             if recent:
                 turn.payload["group_identity_history"] = recent

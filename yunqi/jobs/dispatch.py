@@ -266,6 +266,7 @@ class Dispatch:
             recipient = {
                 "platform": j["target"].platform,
                 "platform_instance": j["target"].adapter,
+                "self": speaker_identity(j["target"].bot_account, j["target"].persona_name),
             }
             if j["group"]:
                 recipient["group_id"] = j["group"]

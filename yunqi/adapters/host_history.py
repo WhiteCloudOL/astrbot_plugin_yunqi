@@ -154,7 +154,7 @@ class HostHistory:
         return False
 
     async def group_recent(
-        self, platform: str, umo: str, before: int, sender: str
+        self, platform: str, umo: str, before: int, sender: str, self_id: str = ""
     ) -> list[Row]:
         """Read a small group window anchored to the current host history record."""
         if not isinstance(before, int) or before <= 0:
@@ -206,7 +206,13 @@ class HostHistory:
                 continue
             identity = speaker_identity(record.sender_id, record.sender_name)
             if "user_id" in identity:
-                result.append({"sender": identity, "text": text[:180]})
+                result.append(
+                    {
+                        "role": "assistant" if identity["user_id"] == self_id else "user",
+                        "sender": identity,
+                        "text": text[:180],
+                    }
+                )
         return result[-8:]
 
     async def recent(
