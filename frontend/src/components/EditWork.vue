@@ -143,7 +143,7 @@ function updatePictures(rows: Row[]) {
 function destination() {
   f.value.publisher_key =
     choices.value.length === 1 ? choices.value[0].value : "";
-  f.value.visibility = f.value.target === "misskey" ? "followers" : "private";
+  f.value.visibility = "private";
 }
 const members = [
   "id",
@@ -359,9 +359,7 @@ function download() {
       >
         {{
           ext
-            ? "到期后将发布到" +
-              (qq ? " QQ 空间" : " Misskey") +
-              "。发布后请在对应平台管理。"
+            ? "到期后将发布到 QQ 空间。发布后请在 QQ 空间管理。"
             : "到期后仅保存到本地动态墙。"
         }}
       </p>

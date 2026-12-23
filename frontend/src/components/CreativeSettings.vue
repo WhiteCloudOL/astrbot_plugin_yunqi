@@ -7,6 +7,7 @@ import {
   clone,
   go,
   state,
+  when,
   useDraft,
   useLoad,
   type Row,
@@ -21,6 +22,15 @@ import SearchSelect from "./SearchSelect.vue";
 import PublisherAccountSelect from "./PublisherAccountSelect.vue";
 import { publisherOption } from "../publication";
 import Toggle from "./Toggle.vue";
+import Tags from "./Tags.vue";
+const weekdays = ["一", "二", "三", "四", "五", "六", "日"];
+const slotLabels: Record<string, string> = {
+  waiting: "待生成",
+  running: "处理中",
+  published: "已发布",
+  unknown: "待确认，请先核对空间",
+  cancelled: "已取消或过期",
+};
 
 const props = defineProps<{ mode: "draw" | "space" }>();
 const space = computed(() => props.mode === "space");
@@ -41,6 +51,18 @@ const defaults: Row = space.value
       space_account: "",
       space_visibility: "friends",
       space_image: true,
+      space_image_probability: 100,
+      space_timed: false,
+      space_days: [1, 2, 3, 4, 5, 6, 7],
+      space_start: "18:00",
+      space_end: "21:00",
+      space_read_own: false,
+      space_read_friends: false,
+      space_watch: [],
+      space_interval: 30,
+      space_reply_mode: "off",
+      space_reply_probability: 30,
+      space_reply_daily: 5,
     }
   : { auto_draw: false, requested_draw: false, draw_daily: 3 };
 const options = computed(() => [
@@ -58,7 +80,10 @@ function open(fresh = false) {
   if (!data.value) return;
   const w = data.value.world;
   const fields = Object.fromEntries(
-    Object.keys(defaults).map((key) => [key, w.config.creative[key]]),
+    Object.keys(defaults).map((key) => [
+      key,
+      w.config.creative[key] ?? clone(defaults[key]),
+    ]),
   );
   const drawingPresets = Object.fromEntries(
     Object.keys(presetDefaults).map((key) => [key, w.config[key]]),
@@ -100,16 +125,55 @@ const chooseRoleWork = (r: Row) =>
 const resettable = computed(
   () =>
     !!v.value &&
-    (Object.keys(defaults).some((key) => v.value[key] !== defaults[key]) ||
+    (Object.keys(defaults).some(
+      (key) => JSON.stringify(v.value[key]) !== JSON.stringify(defaults[key]),
+    ) ||
       (space.value && draft.form.enabled) ||
       (!space.value &&
         JSON.stringify(presets.value) !== JSON.stringify(presetDefaults))),
 );
+const readEnabled = computed(
+  () =>
+    space.value &&
+    (v.value.space_read_own ||
+      v.value.space_read_friends ||
+      v.value.space_watch.length > 0),
+);
+const spaceError = computed(() => {
+  if (!space.value || !v.value) return "";
+  const p = v.value;
+  if (
+    !p.space_start ||
+    !p.space_end ||
+    p.space_start === p.space_end ||
+    !p.space_days.length
+  )
+    return "请至少选择一天，开始和结束时间不能相同。";
+  if (
+    p.space_watch.length > 10 ||
+    p.space_watch.some((x: string) => !/^[1-9][0-9]{4,11}$/.test(x))
+  )
+    return "最多填写 10 个 QQ 号，每个为 5 至 12 位数字。";
+  if (
+    !Number.isInteger(p.space_interval) ||
+    p.space_interval < 5 ||
+    p.space_interval > 1440
+  )
+    return "读取间隔应为 5 至 1440 分钟。";
+  if (
+    !Number.isInteger(p.space_reply_daily) ||
+    p.space_reply_daily < 1 ||
+    p.space_reply_daily > 50
+  )
+    return "每天可互动 1 至 50 次。";
+  return "";
+});
 const invalid = computed(
   () =>
     !v.value ||
     (!space.value && !presets.value) ||
     invalidPresets.value ||
+    !!spaceError.value ||
     !Number.isInteger(v.value[dailyField]) ||
     v.value[dailyField] < 1 ||
     v.value[dailyField] > 10,
@@ -122,8 +186,7 @@ const accountSelected = computed(
 const accountPending = computed(
   () =>
     space.value &&
-    draft.form.enabled &&
-    (v.value?.auto_space || v.value?.requested_space) &&
+    (draft.form.enabled || readEnabled.value) &&
     !accountSelected.value,
 );
 function pickSoleAccount(enabled: boolean) {
@@ -136,7 +199,7 @@ function pickSoleAccount(enabled: boolean) {
     v.value.space_account = options.value[1].value;
 }
 function reset() {
-  Object.assign(v.value, defaults);
+  Object.assign(v.value, clone(defaults));
   if (space.value) draft.form.enabled = false;
   else draft.form.presets = clone(presetDefaults);
 }
@@ -183,7 +246,8 @@ defineExpose({
       <div v-if="space" class="creative-row">
         <b
           >启用空间发布
-          <HelpTip text="此角色可以发布空间动态，独立于主动消息开关。"
+          <HelpTip
+            text="允许此角色发布动态和评论，关闭后仍可浏览和定期读取。仅支持 AiocqHttp（OneBot）与 SnowLuma 扩展。"
         /></b>
         <Toggle
           v-model="draft.form.enabled"
@@ -240,7 +304,12 @@ defineExpose({
       <label class="field">
         <span
           >当前角色每日自主{{ space ? "发布" : "绘图" }}上限
-          <HelpTip :text="space ? '按角色当地日期计算。' : '只限制当前角色自行创作的次数；同时受右侧所有角色额度约束。'"
+          <HelpTip
+            :text="
+              space
+                ? '按角色当地日期计算。'
+                : '只限制当前角色自行创作的次数；同时受右侧所有角色额度约束。'
+            "
         /></span>
         <div class="row">
           <input
@@ -267,7 +336,7 @@ defineExpose({
           />
         </label>
         <p v-if="accountPending" class="muted">
-          选择可用发布账号后，空间发布能力才会生效。
+          请选择已连接 SnowLuma 的 AiocqHttp 账号，发布和定期读取都使用此账号。
         </p>
         <label class="field"
           ><span>可见范围</span>
@@ -279,12 +348,149 @@ defineExpose({
         </label>
         <div class="creative-row">
           <b
-            >优先使用配图
+            >自主发布时配图
             <HelpTip
               text="自主发表空间时结合人设、当前场景和绘图预设创作配图。"
           /></b>
-          <Toggle v-model="v.space_image" label="优先使用配图" />
+          <Toggle v-model="v.space_image" label="自主发布时配图" />
         </div>
+        <label v-if="v.space_image" class="field">
+          <span class="row between"
+            >配图概率 <strong>{{ v.space_image_probability }}%</strong></span
+          >
+          <input
+            class="probability"
+            type="range"
+            min="0"
+            max="100"
+            v-model.number="v.space_image_probability"
+          />
+          <small
+            >按动态抽取一次。使用绘图服务与角色预设，无法配图时发布纯文字。</small
+          >
+        </label>
+        <div class="creative-row">
+          <h3>定时主动发布</h3>
+          <Toggle
+            label="定时主动发布"
+            v-model="v.space_timed"
+            @update:model-value="pickSoleAccount"
+          />
+        </div>
+        <template v-if="v.space_timed">
+          <small
+            >按{{
+              data.world.config.timezone
+            }}时区，在选中日期随机发布一次。无需等日程结束，优先占用每日自主发布额度。</small
+          >
+          <div class="row between wrap">
+            <b>发布日</b
+            ><button class="link" @click="v.space_days = [1, 2, 3, 4, 5, 6, 7]">
+              每天
+            </button>
+          </div>
+          <div class="week">
+            <label v-for="(name, i) in weekdays" :key="i"
+              ><input
+                type="checkbox"
+                :value="i + 1"
+                v-model="v.space_days"
+              /><span>周{{ name }}</span></label
+            >
+          </div>
+          <div class="hours">
+            <label class="field"
+              >开始时间<input type="time" v-model="v.space_start" /></label
+            ><label class="field"
+              >结束时间{{ v.space_end < v.space_start ? "（次日）" : ""
+              }}<input type="time" v-model="v.space_end"
+            /></label>
+          </div>
+          <small
+            >明确失败后从 5
+            分钟起延后重试，最迟到次日同一开始时间。平台结果未知时暂停重发。</small
+          >
+        </template>
+        <h3 class="section-title">定期读取与互动</h3>
+        <div class="creative-row">
+          <b>我的空间评论</b
+          ><Toggle
+            label="我的空间评论"
+            v-model="v.space_read_own"
+            @update:model-value="pickSoleAccount"
+          />
+        </div>
+        <div class="creative-row">
+          <b>好友动态与评论</b
+          ><Toggle
+            label="好友动态与评论"
+            v-model="v.space_read_friends"
+            @update:model-value="pickSoleAccount"
+          />
+        </div>
+        <label class="field"
+          >指定 QQ 的空间<Tags
+            v-model="v.space_watch"
+            label="指定 QQ 的空间"
+            placeholder="选填，多个 QQ 号用逗号分隔"
+            @update:model-value="pickSoleAccount(true)"
+        /></label>
+        <template v-if="readEnabled">
+          <label class="field"
+            >读取间隔（分钟）<input
+              type="number"
+              min="5"
+              max="1440"
+              v-model.number="v.space_interval"
+          /></label>
+          <label class="field"
+            >自主互动<SearchSelect
+              v-model="v.space_reply_mode"
+              label="自主互动"
+              :options="{
+                off: '只读，不评论',
+                model: '由模型判断时机',
+                probability: '按概率触发回复',
+              }"
+          /></label>
+          <template v-if="v.space_reply_mode !== 'off'">
+            <p class="muted">
+              仅考虑开启后的新内容。模型会读取相关正文与评论，可能在对方空间公开留言，或回复收到的评论。
+            </p>
+            <label v-if="v.space_reply_mode === 'probability'" class="field"
+              ><span class="row between"
+                >互动概率<strong>{{ v.space_reply_probability }}%</strong></span
+              ><input
+                class="probability"
+                type="range"
+                min="0"
+                max="100"
+                v-model.number="v.space_reply_probability"
+            /></label>
+            <label class="field"
+              >每天最多评论与回复（次）<input
+                type="number"
+                min="1"
+                max="50"
+                v-model.number="v.space_reply_daily"
+            /></label>
+          </template>
+        </template>
+        <p
+          class="callout warn"
+          v-if="
+            !draft.form.enabled &&
+            (v.space_timed ||
+              v.auto_space ||
+              v.requested_space ||
+              (readEnabled && v.space_reply_mode !== 'off'))
+          "
+        >
+          空间发布总开关已关闭，动态与评论都不会发出。
+        </p>
+        <p class="danger-text" role="alert" v-if="spaceError">
+          {{ spaceError }}
+        </p>
       </template>
       <template v-if="!space && presets">
         <h3>绘图提示词预设</h3>
@@ -449,6 +655,39 @@ defineExpose({
           accountSelected ? "可用" : "待配置"
         }}</span>
       </div>
+      <small>仅支持 AiocqHttp（OneBot）平台，需要 SnowLuma 空间接口。</small>
+      <div
+        v-if="v.space_timed && data.service.space_status?.slot"
+        class="stack"
+      >
+        <b>定时动态 · {{ slotLabels[data.service.space_status.slot.state] }}</b>
+        <small
+          >{{ when(data.service.space_status.slot.due)
+          }}<template
+            v-if="
+              data.service.space_status.slot.attempts &&
+              data.service.space_status.slot.state === 'running'
+            "
+          >
+            · 下次重试
+            {{ when(data.service.space_status.slot.next_at) }}</template
+          ></small
+        >
+      </div>
+      <div
+        v-if="readEnabled && data.service.space_status?.scan?.checked"
+        class="stack"
+      >
+        <b>上次读取 · {{ when(data.service.space_status.scan.checked) }}</b>
+        <small
+          >{{ data.service.space_status.scan.posts }} 条动态 ·
+          {{ data.service.space_status.scan.comments }} 条评论</small
+        >
+        <small v-if="data.service.space_status.scan.status !== 'ok'"
+          >部分请求未完成，请核对账号和接口权限。</small
+        >
+      </div>
+      <button class="secondary" @click="go('drawing')">绘图与形象预设</button>
       <button class="secondary" @click="go('people')">用户与群聊权限</button>
       <button class="primary" @click="go('works', { tab: 'moments' })">
         查看空间动态
@@ -457,6 +696,56 @@ defineExpose({
   </div>
 </template>
 <style scoped>
+.week,
+.hours {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.hours {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.week label {
+  position: relative;
+}
+.week input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.week span {
+  display: block;
+  border-radius: 10px;
+  padding: 10px 0;
+  text-align: center;
+  border: 1px solid var(--line);
+  font-size: 13px;
+}
+.week input:checked + span {
+  background: var(--accent, #4655dc);
+  color: white;
+}
+.week input:focus-visible + span {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.probability {
+  padding: 0;
+  accent-color: var(--accent, #4655dc);
+  cursor: pointer;
+  height: 22px;
+}
+.section-title {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+@media (max-width: 520px) {
+  .week {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
 .creative-row {
   display: flex;
   align-items: center;

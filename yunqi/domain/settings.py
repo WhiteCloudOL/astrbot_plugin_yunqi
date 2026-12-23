@@ -524,6 +524,32 @@ class CreativePolicy(CreativeIntent):
     space_account: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     space_visibility: Literal["private", "friends", "public"] = "friends"
     space_image: bool = True
+    space_image_probability: Count = 100
+    space_timed: bool = False
+    space_days: list[Annotated[int, Field(ge=1, le=7)]] = Field(
+        default=[1, 2, 3, 4, 5, 6, 7], min_length=1, max_length=7
+    )
+    space_start: Hour = "18:00"
+    space_end: Hour = "21:00"
+    space_read_own: bool = False
+    space_read_friends: bool = False
+    space_watch: list[Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{4,11}$")]] = (
+        Field(default=[], max_length=10)
+    )
+    space_interval: int = Field(30, ge=5, le=1440)
+    space_reply_mode: Literal["off", "model", "probability"] = "off"
+    space_reply_probability: Count = 30
+    space_reply_daily: int = Field(5, ge=1, le=50)
+
+    @model_validator(mode="after")
+    def _space(self) -> Self:
+        if self.space_start == self.space_end:
+            raise ValueError("发布时间段的起止时间不能相同。")
+        if len(set(self.space_days)) != len(self.space_days) or len(
+            set(self.space_watch)
+        ) != len(self.space_watch):
+            raise ValueError("星期或 QQ 号重复。")
+        return self
 
 
 class ScenePreset(Form):

@@ -314,6 +314,7 @@ SCHEMAS = {
     "vision": Vision,
     "image_brief": Brief,
     "moment": Message,
+    "space_comment": Message,
     "diary": Diary,
     "voice": Voice,
     "memory_followup": Message,

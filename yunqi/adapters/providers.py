@@ -63,6 +63,7 @@ BACKGROUND = {
     "feeling",
     "diary",
     "moment",
+    "space_comment",
     "image_brief",
     "persona_profile",
     "persona_books",

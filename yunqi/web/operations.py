@@ -92,6 +92,12 @@ def configure(
                 )
         p.config.delivery_override = override
         p.config.proactive_delivery = delivery
+        if (
+            ("public_wall" in cfg.features) != ("public_wall" in p.config.features)
+            or cfg.creative.space_account != p.config.creative.space_account
+            or cfg.creative.space_reply_mode != p.config.creative.space_reply_mode
+        ):
+            c.execute("DELETE FROM space_scan WHERE world_id=?", (w,))
         presets.normalize(p.config, cfg)
         cfg = p.config
         if any(slot not in SLOTS for slot in cfg.models):

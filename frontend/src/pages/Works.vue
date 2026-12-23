@@ -51,6 +51,17 @@ const DrawingStudio = defineAsyncComponent(
 const WorkQueue = defineAsyncComponent(
   () => import("../components/WorkQueue.vue"),
 );
+const SpaceFeed = defineAsyncComponent(
+  () => import("../components/SpaceFeed.vue"),
+);
+const feed = ref("local");
+const browseAccount = ref("");
+const scopes = {
+  local: "本地动态",
+  own: "我的空间",
+  friends: "好友动态",
+  qq: "指定 QQ",
+};
 const tab = ref<string>(state.args.tab || "works");
 const incoming = ref<HTMLInputElement>(),
   favorite = ref(false),
@@ -104,6 +115,7 @@ function draw(r: Row) {
 }
 function switchTab(t: string) {
   if (tab.value === t) return;
+  feed.value = "local";
   tab.value = t;
   list.search = "";
   filter.value = "";
@@ -212,7 +224,27 @@ onBeforeUnmount(() => clearInterval(timer));
       {{ pending.error.value }}
       <button class="link" @click="pending.reload()">重试</button>
     </div>
-    <section class="card stack">
+    <div class="row wrap" v-if="wall">
+      <button
+        type="button"
+        v-for="(label, key) in scopes"
+        :key="key"
+        :class="feed === key ? 'primary' : 'secondary'"
+        :aria-pressed="feed === key"
+        @click="feed = key"
+      >
+        {{ label }}
+      </button>
+    </div>
+    <SpaceFeed
+      v-if="wall && feed !== 'local' && data"
+      :key="feed"
+      :scope="feed"
+      v-model:account="browseAccount"
+      :preferred="data.space_status?.account"
+      :accounts="data.publisher.accounts"
+    />
+    <section v-else-if="!wall || feed === 'local'" class="card stack">
       <div class="toolbar">
         <Filter
           v-model="list.search"

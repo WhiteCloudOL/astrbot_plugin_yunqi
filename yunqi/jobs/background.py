@@ -29,9 +29,10 @@ from ..domain.core import (
 from ..domain.decisions import REASONS
 from ..domain.policy import settings
 from ..domain.settings import Form, Short, Stamp
-from ..services import drawing_quota, initiative, life, media, outreach
+from ..services import drawing_quota, initiative, life, media, outreach, space
 from ..services.bindings import binding
 from ..services.planner import IncompletePlan, Planner
+from ..services.prompts import public_voice
 from ..storage.database import DB, audit, changed, need, one, rows, value
 
 TaskKind = Literal["plan", "reschedule", "diary", "project", "feeling", "moment", "images"]
@@ -50,7 +51,7 @@ class Task(Form):
     def _input(self):
         if (self.kind == "images") != (self.draw is not None):
             raise Problem("请补全绘图任务信息。")
-        if self.kind in ("reschedule", "project", "feeling", "moment") and not self.ref:
+        if self.kind in ("reschedule", "project", "feeling") and not self.ref:
             raise Problem("请先选择来源活动或项目。")
         if self.regenerate and self.kind != "plan":
             raise Problem("仅日程规划支持重新生成。")
@@ -66,17 +67,26 @@ def enqueue(
     *,
     auto: bool = False,
     request: Row | None = None,
+    slot: str = "",
+    cover: bool = False,
 ) -> str:
     """Allocate one durable job per active payload without implicitly retrying failed calls."""
     binding(c, w, epoch)
     body = task.model_dump(exclude_none=True, exclude_defaults=True, exclude={"kind"})
+    if slot:
+        body["slot"] = slot
     if task.draw:
+        if auto:
+            body["cover"] = cover
         origin = "requested" if request else "automatic" if auto else "manual"
-        stamp = digest(media.scene(c, w, task.draw, now, origin=origin))
+        stamp = digest(media.scene(c, w, task.draw, now, origin=origin, timed=bool(slot)))
         if task.draw.preview_stamp and task.draw.preview_stamp != stamp:
             raise Conflict("绘图内容或参考图已更新，请重新预览。")
         body["drawing_sources"] = stamp
     if task.kind == "moment":
+        if not task.ref and not slot:
+            raise Problem("请先选择来源活动。")
+        body["ref"] = task.ref
         media.public_source(c, w, task.ref, task.asset, now)
     plan_day = plan_zone = ""
     if task.kind == "plan":
@@ -259,6 +269,7 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
     summary = TickSummary(len(finished), initiative.consider(c, now))
     if not models:
         return summary
+    space.tick(c, now)
     for scope in rows(
         c,
         """SELECT a.world_id FROM cycle a JOIN binding_head h USING(world_id)
@@ -323,13 +334,22 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
             continue
         detail = unpack(event["detail"])
         creative = cfg.creative
-        if event["ends_at"] >= now - 7200 and (
-            detail.get("image") or detail.get("importance", 0) >= 70
+        if (
+            event["ends_at"] >= now - 7200
+            and (detail.get("image") or detail.get("importance", 0) >= 70)
+            and not value(
+                c,
+                "SELECT 1 FROM space_slot WHERE world_id=? AND event_id=? AND state='running'",
+                (w, ident),
+            )
         ):
             epoch = binding(c, w)["epoch"]
             drawing = False
-            space_cover = media.space_cover_allowed(c, w, event) and creative_room(
-                c, w, "moment", now, creative.space_daily, cfg.timezone
+            space_cover = (
+                media.space_cover_allowed(c, w, event)
+                and int(digest(w, ident, "space")[:12], 16) % 100
+                < creative.space_image_probability
+                and creative_room(c, w, "moment", now, creative.space_daily, cfg.timezone)
             )
             if space_cover or (
                 creative.auto_draw
@@ -352,7 +372,11 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
                                 kind="images",
                                 draw=media.Drawing(
                                     title=event["milestone"][:120],
-                                    scene=(event["facts"] or event["milestone"])[:3000],
+                                    scene=space.cover_scene(
+                                        c, w, now, event["facts"] or event["milestone"]
+                                    )
+                                    if space_cover
+                                    else (event["facts"] or event["milestone"])[:3000],
                                     event=ident,
                                     mode="第一视角",
                                     brief=True,
@@ -361,12 +385,13 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
                             ),
                             now,
                             auto=True,
+                            cover=space_cover,
                         )
                         creative_reserve(c, w, ident, "images", now)
                         drawing = True
                 except Problem:
                     pass
-            if not (drawing and creative.space_image):
+            if not (drawing and space_cover):
                 offer_space(c, w, epoch, ident, now)
         for kind, ref in (("feeling", ident), ("project", event["project_id"])):
             if ref and kind in cfg.features:
@@ -395,6 +420,21 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
 
 def creative_room(c: DB, w: str, kind: str, now: int, limit: int, timezone: str) -> bool:
     start, end = day_bounds(now, timezone)
+    if kind == "moment":
+        limit -= value(
+            c,
+            "SELECT count(*) FROM space_slot WHERE world_id=? AND day=? AND state!='cancelled'",
+            (w, datetime.fromtimestamp(now, zone(timezone)).date().isoformat()),
+        )
+    if kind == "images":
+        return (
+            value(
+                c,
+                "SELECT count(*) FROM drawing_charge WHERE world_id=? AND mode='auto' AND created_at>=? AND created_at<?",
+                (w, start, end),
+            )
+            < limit
+        )
     return (
         value(
             c,
@@ -493,6 +533,14 @@ def next_wake(c: DB, now: int, models: bool) -> int:
             "SELECT next_at FROM cycle JOIN binding_head USING(world_id) WHERE state='active' ORDER BY next_at LIMIT 1"
         )
     times = [value(c, q) for q in queries]
+    if models:
+        times.append(
+            value(
+                c,
+                "SELECT min(next_at) FROM space_slot WHERE state IN ('waiting','running') AND next_at>?",
+                (now,),
+            )
+        )
     return min(now + 60, *(t if t is not None else now + 60 for t in times))
 
 
@@ -590,7 +638,15 @@ class Work:
                     raise Conflict("日程日期或角色时区已变化。")
             if data.get("auto"):
                 cfg = settings(c, w)[1]
-                if kind == "plan":
+                if (kind == "moment" or data.get("cover")) and not any(
+                    Target.from_row(row).key == cfg.creative.space_account
+                    for row in media.publication_routes(c, w, epoch)
+                ):
+                    raise Problem("请选择已关联当前角色的 AiocqHttp 空间账号。", 409)
+                if data.get("slot"):
+                    space.require_slot(c, w, data["slot"], clock())
+                    required = True
+                elif kind == "plan":
                     required = initiative.eligible_plan(c, w, clock())
                 elif kind == "images":
                     required = cfg.creative.auto_draw or media.space_cover_allowed(
@@ -633,12 +689,21 @@ class Work:
             if kind == "images":
                 drawing = media.Drawing.model_validate(data["draw"])
                 result = await self.rt.images.draw(j, drawing, umo)
-                if data.get("auto") and drawing.event:
+                if (
+                    data.get("auto")
+                    and drawing.event
+                    and not data.get("slot")
+                    and data.get("cover", True)
+                ):
 
                     def follow(c: DB):
                         cfg = settings(c, w)[1].creative
                         cover = (
-                            result["ids"][0] if cfg.space_image and result["ids"] else ""
+                            result["ids"][0]
+                            if cfg.space_image
+                            and cfg.space_image_probability
+                            and result["ids"]
+                            else ""
                         )
                         if (
                             cover
@@ -654,23 +719,27 @@ class Work:
                         c, w, data["ref"], data.get("asset", ""), clock()
                     )
                 )
+                at = clock()
+                ctx = await self.db.read(lambda c: space.context(c, w, at))
+                target = await self.db.read(lambda c: Target.from_row(binding(c, w, epoch)))
+                fields = {**source["fields"], "context": ctx}
+                fields["public_voice"] += "\n" + public_voice(
+                    target.persona_name, self.rt.identity.persona(target)
+                )
                 line = await self.rt.providers.run(
-                    w, kind, source["fields"], epoch=epoch, umo=umo, check=current
+                    w, kind, fields, epoch=epoch, umo=umo, check=current
                 )
                 if not line["text"]:
                     raise Problem("公开素材不足，没有生成动态。")
 
                 def save(c: DB):
                     current(c)
-                    if (
-                        media.public_source(
-                            c, w, data["ref"], data.get("asset", ""), clock()
-                        )
-                        != source
-                    ):
+                    if media.public_source(
+                        c, w, data["ref"], data.get("asset", ""), clock()
+                    ) != source or ctx != space.context(c, w, at):
                         raise Conflict()
                     creative = settings(c, w)[1].creative
-                    return media.draft(
+                    draft_id = media.draft(
                         c,
                         w,
                         media.Moment(
@@ -687,6 +756,15 @@ class Work:
                         ),
                         clock(),
                     )
+
+                    if data.get("slot"):
+                        changed(
+                            c.execute(
+                                "UPDATE space_slot SET draft_id=?,attempts=0 WHERE world_id=? AND day=? AND task=?",
+                                (draft_id, w, data["slot"], ident),
+                            )
+                        )
+                    return draft_id
 
                 result = {"id": await self.db.write(save)}
                 if data.get("auto"):
@@ -740,7 +818,14 @@ class Work:
               revision=revision+1 WHERE id=? AND state='running'""",
                     (status, reason[:220], pack(result), clock(), ident),
                 ).rowcount
-                if kind == "images" and committed and data.get("auto") and status != "done":
+                if (
+                    kind == "images"
+                    and committed
+                    and data.get("auto")
+                    and not data.get("slot")
+                    and data.get("cover", True)
+                    and status != "done"
+                ):
                     event = data.get("draw", {}).get("event")
                     if event:
                         offer_space(c, w, epoch, event, clock())

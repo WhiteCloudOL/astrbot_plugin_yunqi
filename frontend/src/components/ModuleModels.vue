@@ -47,6 +47,7 @@ const keys: Record<string, string[]> = {
     "contact_profile",
     "diary",
     "moment",
+    "space_comment",
     "image_brief",
     "expression",
     "jargon",

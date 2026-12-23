@@ -3,13 +3,11 @@ import type { Row } from "./state";
 export const postDestinations = {
   wall: "本地动态墙",
   qzone: "QQ 空间",
-  misskey: "Misskey",
 } as const satisfies Record<string, string>;
 
 export const postVisibility: Record<string, Record<string, string>> = {
   wall: { private: "仅自己", followers: "关注者", public: "公开" },
   qzone: { private: "仅自己", friends: "QQ 好友", public: "所有人" },
-  misskey: { followers: "关注者", public: "公开" },
 };
 
 export type PublisherOption = {

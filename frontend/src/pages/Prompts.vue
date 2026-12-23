@@ -102,6 +102,7 @@ const fields: Record<string, string> = {
   public_voice: "公开口吻",
   public_fact: "可公开事实",
   public_asset: "可公开作品",
+  context: "角色状态、日程与公开记忆",
   events: "允许回顾的活动",
   viewpoint: "日记视角",
   spoken_text: "已审核的文字",

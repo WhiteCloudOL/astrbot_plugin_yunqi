@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import sqlite3
 
@@ -16,7 +17,7 @@ from ..domain.regions import cities
 from ..domain.settings import WorldConfig
 from ..runtime import Runtime
 from ..services import bindings, clean_output, media, preferences, usage
-from ..storage.database import DB, need, rows, value
+from ..storage.database import DB, need, one, rows, value
 from . import delivery, discovery, operations, persona_import
 from . import forms as f
 
@@ -334,6 +335,7 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
             verified = rt.identity.same_record(Target.from_row(old), target)
     if op in (
         "models",
+        "space_read",
         "drawing",
         "drawing_check",
         "drawing_save",
@@ -344,8 +346,44 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         "enqueue",
     ):
         await rt.db.read(lambda c: bindings.binding(c, w, epoch))
+        if op == "space_read":
+            from ..adapters import qzone
+
+            try:
+                async with asyncio.timeout(25):
+                    target, client = await rt.publisher.connect(w, epoch, p.account)
+                    if p.tid:
+                        if not p.qq:
+                            raise Problem("缺少动态作者 QQ 号。")
+                        return await qzone.detail(
+                            client, target.bot_account, p.qq, p.tid, p.page
+                        )
+                    return await qzone.timeline(
+                        client, target.bot_account, p.scope, p.qq, p.page
+                    )
+            except Problem:
+                raise
+            except Exception as exc:
+                raise Problem(
+                    "空间读取失败，请检查账号访问权限和 SnowLuma 扩展接口。"
+                ) from exc
         if op == "models":
             return {
+                "space_status": await rt.db.read(
+                    lambda c: {
+                        "account": settings(c, w)[1].creative.space_account,
+                        "slot": one(
+                            c,
+                            "SELECT due,next_at,state,attempts FROM space_slot WHERE world_id=? ORDER BY day DESC LIMIT 1",
+                            (w,),
+                        ),
+                        "scan": one(
+                            c,
+                            "SELECT checked,posts,comments,status FROM space_scan WHERE world_id=?",
+                            (w,),
+                        ),
+                    }
+                ),
                 "defaults": rt.preferences.current.models,
                 "default_policy": {
                     key: item.model_dump(exclude_none=True)

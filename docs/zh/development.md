@@ -14,7 +14,7 @@
 | 用户与群聊、主要用户 | People、Closeness、Primary | `services/people.py`、`services/primary.py`、`services/relay.py` |
 | 表达与黑话 | Learning、LearningPreferences | `services/learning.py`、`services/lexicon.py` |
 | 消息、语音 | OutputPage、VoiceSettings | `services/delivery.py`、`services/output_settings.py`、`domain/bubbles.py`、`jobs/sender.py` |
-| 创作空间 | Works、Drawing、DrawingStudio | `services/media.py`、`adapters/`、`jobs/background.py` |
+| 创作空间 | Works、SpaceFeed、CreativeSettings、DrawingStudio | `services/media.py`、`services/space.py`、`adapters/qzone.py`、`jobs/space_comments.py`、`jobs/background.py` |
 | 模型、用量、提示词 | Models、Providers、Limits、Usage、Prompts、ModelRetry | `adapters/providers.py`、`services/retries.py`、`services/usage.py`、`services/prompts.py` |
 | 备份、迁移、诊断 | Settings、Data、Memory | `web/control.py`、`web/operations.py`、`storage/` |
 
@@ -50,7 +50,7 @@
 
 ## 版本、事务与扩展
 
-1. 数据目录由 AstrBot 提供。SQLite 读写分离，写入通过串行工作线程。迁移文件位于 `yunqi/storage/migrations/`。016 整理人设归属与会话端点，017 记录动态发布账号和多图，018 记录语音请求，019 保存学习证据和版本，020 加入主要用户与转述，021 记录生成的日程及规划任务日期，022 加入主要用户主动联系配置，023 记录角色生活事实同步状态与版本。034 将每个角色、群聊及任务的提示词收敛至最新一条，空文本表示继承。保存使用并发写入校验，批量恢复按角色或指定群聊清空并使缓存失效。追加迁移时保留旧迁移文件和迁移记录。
+1. 数据目录由 AstrBot 提供。SQLite 读写分离，写入通过串行工作线程。迁移文件位于 `yunqi/storage/migrations/`。016 整理人设归属与会话端点，017 记录动态发布账号和多图，018 记录语音请求，019 保存学习证据和版本，020 加入主要用户与转述，021 记录生成的日程及规划任务日期，022 加入主要用户主动联系配置，023 记录角色生活事实同步状态与版本。034 将每个角色、群聊及任务的提示词收敛至最新一条，空文本表示继承。保存使用并发写入校验，批量恢复按角色或指定群聊清空并使缓存失效。035 保存空间定时任务、读取状态和评论去重摘要。追加迁移时保留旧迁移文件和迁移记录。
 2. 后台任务先解析模型引用、用途与额度，再预留用量。每个模型的尝试数包含首次请求。计费请求按次结算。明确不可重试的错误优先切换到已设置的备选，禁止把发送或发布当作推理重试。新任务需在模型用途、输入示例、输出校验、配额、诊断和界面中保持同一标识。
 3. 扩展独立页面时，同步修改 `yunqi/web/forms.py`、对应的操作处理和前端调用。受保护写入须确认人设、会话范围与修订号。接入外部服务时，在管理页只显示配置状态与可恢复的错误，禁止返回密钥、原始上游响应和私人对话。
 4. 可选的旧关系资料读取仅访问本机数据文件。按登录账号、原私聊与人设限定来源，仅补空缺字段，导入前生成备份。整个过程不加载旧插件，不迁入消息、权限、定时任务或评分。

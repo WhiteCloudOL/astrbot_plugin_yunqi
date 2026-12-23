@@ -7,18 +7,19 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from aiocqhttp.exceptions import ActionFailed
 from astrbot.api import logger
 
 from ..domain.core import Problem, Row, Target, clock
 from ..domain.policy import settings
 from ..services import media
 from ..services.bindings import binding
-from ..storage.database import DB, Database, audit, changed, need, rows, value
+from ..storage.database import DB, Database, audit, changed, need, one, rows, value
 from . import qzone
 
 
 class Publisher:
-    """Publish approved material to a local wall, Misskey or SnowLuma QQ Zone."""
+    """Publish approved material to a local wall or SnowLuma QQ Zone."""
 
     def __init__(self, db: Database, identity: Any, guard: Callable[[], bool]):
         self.db = db
@@ -71,17 +72,6 @@ class Publisher:
                 if not info:
                     return None
                 version, nickname = info
-            elif target.platform == "misskey":
-                if getattr(obj, "bot_self_id", "") != target.bot_account or not all(
-                    callable(getattr(client, name, None))
-                    for name in ("create_note", "upload_file", "get_current_user")
-                ):
-                    return None
-                if fresh:
-                    user = await client.get_current_user()
-                    if str(user.get("id")) != target.bot_account:
-                        return None
-                version = nickname = ""
             else:
                 return None
             if not self._current(target, client):
@@ -130,15 +120,14 @@ class Publisher:
                 return None
             if not info:
                 return None
-            kind = "qzone" if target.platform == "aiocqhttp" else "misskey"
             return {
                 "key": target.key,
-                "target": kind,
+                "target": "qzone",
                 "title": f"{target.adapter} · {target.bot_account}",
                 "nickname": info[2],
                 "version": info[1],
                 "avatar_key": avatar_key(target.adapter, target.bot_account)
-                if kind == "qzone" and avatar_key
+                if avatar_key
                 else "",
             }
 
@@ -149,21 +138,26 @@ class Publisher:
             )
             if item
         ]
-        names = [
-            "QQ 空间" if k == "qzone" else "Misskey"
-            for k in ("qzone", "misskey")
-            if any(a["target"] == k for a in accounts)
-        ]
         return {
             "target": accounts[0]["target"] if len(accounts) == 1 else "wall",
             "available": bool(accounts),
             "permitted": permitted,
             "enabled": enabled,
             "accounts": accounts,
-            "message": "可发布到 " + "、".join(names)
-            if names
-            else "暂时只可保存到本地。请通过当前角色的 SnowLuma 2.4.2+ 或 Misskey 账号完成一次对话后刷新。",
+            "message": "可发布到 QQ 空间"
+            if accounts
+            else "暂时只可保存到本地。请通过当前角色的 AiocqHttp（SnowLuma 2.4.2+）账号完成一次对话后刷新。",
         }
+
+    async def connect(self, w: str, epoch: int, key: str) -> tuple[Target, Any]:
+        """Verify the configured OneBot login immediately before a Space operation."""
+        t, routes = await self.db.read(
+            lambda c: self._routes(c, w, epoch, {"target": "qzone", "publisher_key": key})
+        )
+        result = await self._verify(t, routes, fresh=True)
+        if not result:
+            raise Problem("QQ 空间账号不可用，请检查 AiocqHttp 与 SnowLuma 连接。")
+        return t, result[0]
 
     async def can_schedule(self, w: str, epoch: int, ident: str, revision: int) -> bool:
         """Recheck the chosen account independently of a browser's earlier capability list.
@@ -200,11 +194,12 @@ class Publisher:
     @staticmethod
     def _routes(c: DB, w: str, epoch: int, draft: Row) -> tuple[Target, list[Row]]:
         """Pin a draft to its approved account even if another login is available."""
-        platform = {"qzone": "aiocqhttp", "misskey": "misskey"}.get(draft["target"])
+        if draft["target"] != "qzone":
+            raise Problem("空间功能仅支持 AiocqHttp。")
         candidates = [
             row
             for row in media.publication_routes(c, w, epoch)
-            if row["platform"] == platform
+            if row["platform"] == "aiocqhttp"
             and Target.from_row(row).key == draft["publisher_key"]
         ]
         if not candidates:
@@ -233,7 +228,7 @@ class Publisher:
             return a
         s, cfg = settings(c, w)
         if (
-            a["target"] not in ("misskey", "qzone")
+            a["target"] != "qzone"
             or "public_wall" not in cfg.features
             or self.guard()
             or s["pause_until"] > now
@@ -265,6 +260,21 @@ class Publisher:
         """Seal an intent, recheck the login and source, then make one external call."""
 
         def claim(c: DB):
+            timed = one(
+                c,
+                "SELECT expires FROM space_slot WHERE world_id=? AND draft_id=? AND state='running' AND expires>?",
+                (w, ident, clock()),
+            )
+            if timed and (
+                self.guard()
+                or value(c, "SELECT paused_until FROM control") > clock()
+                or settings(c, w)[0]["pause_until"] > clock()
+            ):
+                c.execute(
+                    "UPDATE draft SET schedule_at=? WHERE world_id=? AND id=? AND state='scheduled'",
+                    (min(timed["expires"], clock() + 60), w, ident),
+                )
+                return None
             try:
                 r = self._check(c, w, ident, clock())
             except Problem:
@@ -298,56 +308,41 @@ class Publisher:
         status, receipt = "failed", None
         try:
             async with asyncio.timeout(65):
-                is_qq = r["target"] == "qzone"
                 images = (
                     await asyncio.to_thread(qzone.encode_images, self.db.root, r["hashes"])
-                    if is_qq and r["hashes"]
+                    if r["hashes"]
                     else []
                 )
-                files = []
-                for upload in [True, False] if not is_qq and r["hashes"] else [False]:
-                    verified = await self._verify(t, r["routes"], fresh=True)
-                    if not verified:
-                        return
-                    client = verified[0]
-                    current = await self.db.read(
-                        lambda c: self._check(c, w, ident, clock(), publishing=True)
+                verified = await self._verify(t, r["routes"], fresh=True)
+                if not verified:
+                    return
+                client = verified[0]
+                current = await self.db.read(
+                    lambda c: self._check(c, w, ident, clock(), publishing=True)
+                )
+                if (
+                    self.guard()
+                    or not self._current(t, client)
+                    or current["binding"] != t
+                    or current["hashes"] != r["hashes"]
+                    or current["revision"] != r["revision"]
+                    or not any(
+                        self.identity.selections.get(route["umo"]) == (t, route["group_id"])
+                        for route in current["routes"]
                     )
-                    if (
-                        self.guard()
-                        or not self._current(t, client)
-                        or current["binding"] != t
-                        or current["hashes"] != r["hashes"]
-                        or current["revision"] != r["revision"]
-                        or not any(
-                            self.identity.selections.get(route["umo"])
-                            == (t, route["group_id"])
-                            for route in current["routes"]
-                        )
-                    ):
-                        return
-                    if upload:
-                        image = media.image_path(self.db.root, r["hashes"][0])
-                        result = await client.upload_file(str(image), name="work.png")
-                        if not result.get("id"):
-                            return
-                        files = [str(result["id"])]
-                        continue
-                    # From this point onward a timeout, disconnect or malformed receipt is ambiguous.
-                    status = "unknown"
-                    if is_qq:
-                        rid = await qzone.publish(client, t.bot_account, current, images)
-                    else:
-                        result = await client.create_note(
-                            text=current["body"],
-                            visibility=current["visibility"],
-                            file_ids=files,
-                            no_extract_mentions=True,
-                        )
-                        rid = result.get("createdNote", {}).get("id")
-                    if rid:
-                        receipt = str(rid)[:128]
-                        status = "published"
+                ):
+                    return
+                # A timeout after submission can hide a successful post.
+                status = "unknown"
+                rid = await qzone.publish(client, t.bot_account, current, images)
+                if rid:
+                    receipt = rid
+                    status = "published"
+        except ActionFailed as exc:
+            status = "failed"
+            logger.warning(
+                "Yunqi QQ Space action failed code=%s", exc.result.get("retcode")
+            )
         except Exception as exc:
             logger.warning(
                 "Yunqi platform did not confirm a publication (%s)", type(exc).__name__
@@ -361,6 +356,11 @@ class Publisher:
                         (status, receipt, w, ident),
                     )
                 )
+                if status in ("published", "unknown"):
+                    c.execute(
+                        "UPDATE space_slot SET state=? WHERE world_id=? AND draft_id=?",
+                        (status, w, ident),
+                    )
                 audit(c, w, "system", "wall." + status, ident)
 
             await self.db.write(finish)

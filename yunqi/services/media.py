@@ -30,7 +30,6 @@ MAX_PIXELS = 18_000_000
 QZONE_LIMIT = 12 * 1024 * 1024
 VISIBILITY = {
     "wall": ("private", "followers", "public"),
-    "misskey": ("followers", "public"),
     "qzone": ("private", "friends", "public"),
 }
 
@@ -68,7 +67,7 @@ class Moment(Entry):
     asset: Short = ""
     extra_assets: list[Title] = Field(default_factory=list, max_length=8)
     visibility: Literal["private", "friends", "followers", "public"] = "private"
-    target: Literal["wall", "misskey", "qzone"] = "wall"
+    target: Literal["wall", "qzone"] = "wall"
     publisher_key: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
     schedule_at: Stamp | None = None
 
@@ -204,6 +203,7 @@ def space_cover_allowed(c: DB, w: str, event: Row | None) -> bool:
     return bool(
         policy.auto_space
         and policy.space_image
+        and policy.space_image_probability > 0
         and policy.space_account
         and "public_wall" in cfg.features
     )
@@ -472,7 +472,9 @@ def _mentions_role(c: DB, w: str, cfg: WorldConfig, d: Drawing, origin: str) -> 
     return False
 
 
-def scene(c: DB, w: str, d: Drawing, now: int, *, origin: str = "manual") -> Row:
+def scene(
+    c: DB, w: str, d: Drawing, now: int, *, origin: str = "manual", timed: bool = False
+) -> Row:
     """Build a reproducible image brief from explicitly approved sources."""
     from ..adapters.images import config as drawing_config
 
@@ -494,7 +496,7 @@ def scene(c: DB, w: str, d: Drawing, now: int, *, origin: str = "manual") -> Row
             (w, d.event),
         )
         event_detail = unpack(event["detail"])
-    public_art = bool(
+    public_art = timed or bool(
         origin == "automatic"
         and event
         and event["visibility"] == "public"
@@ -729,7 +731,7 @@ def publication_routes(c: DB, w: str, epoch: int) -> list[Row]:
         JOIN audience_endpoint e USING(world_id,audience_id)
         JOIN audience a ON a.world_id=b.world_id AND a.id=b.audience_id
         WHERE b.world_id=? AND b.epoch=? AND b.state='active'
-          AND b.platform IN ('aiocqhttp','misskey') AND r.umo=e.umo
+          AND b.platform='aiocqhttp' AND r.umo=e.umo
           AND (b.group_key='' OR b.group_key=a.group_id))
         SELECT * FROM choices WHERE priority<=8 ORDER BY adapter,bot_account,priority""",
         (w, epoch),
@@ -857,15 +859,12 @@ def draft(c: DB, w: str, m: Moment, now: int) -> str:
     publisher_key = ""
     if m.target != "wall":
         b = binding(c, w)
-        platform = "aiocqhttp" if m.target == "qzone" else "misskey"
         accounts = {
             Target.from_row(r).key
             for r in publication_routes(c, w, b["epoch"])
-            if r["platform"] == platform
+            if r["platform"] == "aiocqhttp"
         }
         publisher_key = m.publisher_key
-        if not publisher_key and m.target == "misskey" and len(accounts) == 1:
-            publisher_key = next(iter(accounts))
         if not publisher_key or publisher_key not in accounts:
             raise Problem("请选择当前角色的发布账号。")
     if m.extra_assets and (

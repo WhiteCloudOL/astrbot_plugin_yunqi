@@ -96,6 +96,14 @@ def permitted_space(c: DB, w: str, row: dict, now: int) -> None:
     cfg = media.allowed(c, w, "publish")
     policy = cfg.creative
     allowed = policy.auto_space if origin["automatic"] else policy.requested_space
+    slot = one(
+        c, "SELECT day FROM space_slot WHERE world_id=? AND draft_id=?", (w, row["id"])
+    )
+    if slot:
+        from .space import require_slot
+
+        require_slot(c, w, slot["day"], now)
+        allowed = bool(origin["automatic"])
     if (
         not allowed
         or row["publisher_key"] != policy.space_account
@@ -154,6 +162,12 @@ async def request(
                 ctx.require(required)
                 if s.group:
                     access(c, s.world, s.contact, now).require(required)
+        elif not one(
+            c,
+            "SELECT 1 FROM audience_endpoint WHERE world_id=? AND audience_id=? AND platform='aiocqhttp' AND umo=?",
+            (s.world, s.audience, s.umo),
+        ):
+            raise Problem("空间功能仅支持 AiocqHttp（OneBot）会话。")
         elif not ctx.allows("publish"):
             # The member's effective permissions include the group's explicit
             # restrictions. A group's default is not a second user permission.

@@ -94,6 +94,15 @@ def snapshot(c: DB, w: str, epoch: int, revision: int) -> Row:
             "plan_visibility",
         }
     )
+    # Do not carry a login, watch list or permission to interact to another host.
+    public_config["creative"].update(
+        space_account="",
+        space_watch=[],
+        space_timed=False,
+        space_read_own=False,
+        space_read_friends=False,
+        space_reply_mode="off",
+    )
     # Role contact defaults are also grants, even without a recipient record.
     public_config["rules"].update(
         contacts={k: False for k, v in cfg.rules.contacts.items() if not v},
@@ -343,6 +352,12 @@ def read(root: Path, token: str, *, retain_images: bool = False) -> Row:
         cfg.preset = "custom"
         cfg.custom = None
         cfg.features = []
+        cfg.creative.space_account = ""
+        cfg.creative.space_watch = []
+        cfg.creative.space_timed = False
+        cfg.creative.space_read_own = False
+        cfg.creative.space_read_friends = False
+        cfg.creative.space_reply_mode = "off"
         cfg.bots = []
         cfg.prices = {}
         cfg.plan_visibility = "character"

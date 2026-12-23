@@ -450,11 +450,19 @@
     "input": {
       "public_voice": "轻松，第一人称",
       "public_fact": "刚取回左耳有点歪的海盐蓝杯子",
-      "public_asset": "成品静物图"
+      "public_asset": "成品静物图",
+      "context": {"energy": 72, "today": [], "memories": []}
     },
     "output": {
       "text": "从窑里领回来一只海盐蓝的小猫，左耳歪着，像在偷听"
     }
+  },
+  "space_comment": {
+    "input": {
+      "public_voice": "轻松，喜欢猫",
+      "thread": {"mode":"自主判断","post":"小猫又占了我的键盘","target":"评论好友动态"}
+    },
+    "output": {"text":"它把键盘当成专属暖垫了呀"}
   },
   "diary": {
     "input": {

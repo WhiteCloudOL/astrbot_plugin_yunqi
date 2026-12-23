@@ -3,13 +3,17 @@
 import asyncio
 import base64
 import io
+from datetime import datetime
 from types import SimpleNamespace
 
+from aiocqhttp.exceptions import ActionFailed
 from PIL import Image
 
+from yunqi.adapters.images import Files, Images, ImageSettings
 from yunqi.adapters.publishing import Publisher
-from yunqi.domain.core import Incoming, Target, clock, pack, uid
-from yunqi.services import bindings, media, people
+from yunqi.domain.core import Incoming, Target, clock, pack, uid, zone
+from yunqi.jobs import background, space_comments
+from yunqi.services import bindings, media, people, space
 from yunqi.storage.database import Database, one
 
 
@@ -188,6 +192,343 @@ def test_publication_requires_reviewed_sources_and_an_exact_login(tmp_path):
             await publisher.due()
             assert len(peer.posts) == 4 and (await status(jid))["state"] == "draft"
         finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
+class SpacePeer(Peer):
+    """A single logged-in OneBot route with a nested reply and a rejected first post."""
+
+    inventoried = True
+    source = "source"
+    personas = {"云": SimpleNamespace(key="stable")}
+
+    def __init__(self):
+        super().__init__(Target("source", "aiocqhttp", "instance", "10001", "stable", "云"))
+        self.comments = []
+        self.batch = ""
+        self.at = clock()
+        self.generated = []
+
+    def policy(self, *args):
+        return SimpleNamespace(attempts=1)
+
+    def persona(self, target):
+        return "喜欢在窗台晒太阳的陶艺师"
+
+    async def session(self, w, epoch):
+        return "instance:FriendMessage:one"
+
+    async def run(self, w, kind, fields, **kwargs):
+        self.generated.append((kind, fields))
+        if kind == "image_brief":
+            return {"prompt": "在窗边捧着手作茶杯的自拍", "avoid": []}
+        return {"text": "刚捏了一只不太圆的小杯子"}
+
+    async def call_action(self, action, **params):
+        assert params["self_id"] == self.account
+        if action == "send_qzone_msg" and not self.posts:
+            self.posts.append(params)
+            raise ActionFailed({"retcode": 1400})
+        if action == "get_qzone_msg_list":
+            return {
+                "total": 1,
+                "msglist": [
+                    {
+                        "tid": ("own" if "target_uin" not in params else "other")
+                        + self.batch,
+                        "time": self.at,
+                        "content": "杯子出窑了",
+                        "comment_num": 1,
+                    }
+                ],
+            }
+        if action == "get_qzone_feeds":
+            return {
+                "feeds": [
+                    {
+                        "uin": 10002,
+                        "appid": 311,
+                        "tid": "other" + self.batch,
+                        "time": self.at,
+                        "content": "好天气",
+                        "html": "ignore",
+                    }
+                ]
+            }
+        if action == "get_qzone_msg_detail":
+            tid = params["tid"]
+            root = {
+                "uin": 10001,
+                "name": "自己",
+                "time": self.at - 60,
+                "content": "早安",
+                "comment_id": "0",
+                "replies": [
+                    {
+                        "uin": 10003,
+                        "name": "小满",
+                        "time": self.at,
+                        "content": "早呀",
+                        "comment_id": "1",
+                        "parent_comment_id": "0",
+                        "parent_comment_uin": 10001,
+                    }
+                ],
+            }
+            return {"tid": tid, "comments": [root] if tid.startswith("own") else []}
+        if action == "comment_qzone":
+            self.comments.append(params)
+            return {"comment_id": "0"}
+        return await super().call_action(action, **params)
+
+    def setup(self, c):
+        w = bindings.create(c, self.target, "", "Asia/Shanghai", self.at)
+        people.ingest(
+            c,
+            Incoming(
+                self.target,
+                "instance:FriendMessage:one",
+                "one",
+                "访客",
+                "",
+                "",
+                uid(),
+                self.at,
+                "你好",
+            ),
+        )
+        config = {
+            "features": ["public_wall"],
+            "self_prompt": "茶褐色短发",
+            "creative": {
+                "space_account": self.target.key,
+                "space_timed": True,
+                "space_start": "00:00",
+                "space_end": "23:59",
+                "space_read_own": True,
+                "space_read_friends": True,
+                "space_watch": ["10002"],
+                "space_reply_mode": "probability",
+                "space_reply_probability": 100,
+                "space_reply_daily": 2,
+            },
+        }
+        c.execute(
+            "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(config), w)
+        )
+        return w
+
+    def runtime(self, db):
+        return SimpleNamespace(
+            db=db,
+            identity=self,
+            providers=self,
+            publisher=Publisher(db, self, lambda: False),
+            model_guard=lambda: False,
+            guard=lambda: False,
+            session=self.session,
+            wake=asyncio.Event(),
+        )
+
+
+def test_timed_space_reserves_once_and_retries_the_same_draft(tmp_path, monkeypatch):
+    """Catch rerolls after restart, missed text fallback and repeated generation on retry."""
+
+    async def run():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            peer = SpacePeer()
+            rt = peer.runtime(db)
+            w = await db.write(peer.setup)
+            start = int(
+                datetime.fromtimestamp(peer.at, zone("Asia/Shanghai"))
+                .replace(hour=0, minute=0, second=0)
+                .timestamp()
+            )
+
+            def tick(c, now):
+                space.tick(c, now)
+                return one(c, "SELECT * FROM space_slot")
+
+            monkeypatch.setattr(space, "randbelow", lambda limit: limit // 2)
+            entry = await db.write(lambda c: tick(c, start))
+            assert start <= entry["due"] < start + 86340
+            assert (await db.write(lambda c: tick(c, start)))["due"] == entry["due"]
+            peer.at = entry["due"]
+            for module in (
+                "yunqi.adapters.publishing",
+                "yunqi.services.creative",
+                "yunqi.jobs.background",
+            ):
+                monkeypatch.setattr(module + ".clock", lambda: peer.at)
+            assert not await db.read(
+                lambda c: background.creative_room(
+                    c, w, "moment", start, 1, "Asia/Shanghai"
+                )
+            )
+
+            def claim(c):
+                tick(c, entry["due"])
+                c.execute("UPDATE background_task SET state='running' WHERE state='ready'")
+                return one(c, "SELECT * FROM background_task")
+
+            j = await db.write(claim)
+            assert j["kind"] == "moment"
+            await background.Work(rt)._perform(j)
+            assert peer.generated[0][1]["context"]["visual"] == "茶褐色短发"
+            draft = await db.read(lambda c: one(c, "SELECT * FROM draft"))
+            assert draft and draft["state"] == "scheduled"
+            await rt.publisher.publish(w, draft["id"])
+            delayed = await db.write(lambda c: tick(c, peer.at))
+            assert delayed["next_at"] == peer.at + 300
+            peer.at = delayed["next_at"]
+            await db.write(lambda c: tick(c, peer.at))
+            await rt.publisher.publish(w, draft["id"])
+            assert len(peer.posts) == 2 and peer.posts[0] == peer.posts[1]
+            assert len(peer.generated) == 1
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
+def test_space_poll_routes_nested_replies_and_deduplicates_sources(tmp_path):
+    """An existing thread is not contacted at startup or twice across overlapping timelines."""
+
+    async def run():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            peer = SpacePeer()
+            rt = peer.runtime(db)
+            await db.write(peer.setup)
+            await space_comments.poll(rt)
+            assert not peer.comments and not peer.generated
+
+            def due(c):
+                c.execute("UPDATE space_scan SET next_at=0,since=?", (peer.at - 10,))
+
+            def probability(c, percent):
+                c.execute(
+                    "UPDATE world_settings SET settings=json_set(settings,'$.creative.space_reply_probability',?)",
+                    (percent,),
+                )
+                due(c)
+
+            await db.write(lambda c: probability(c, 0))
+            await space_comments.poll(rt)
+            assert not peer.generated and not peer.comments
+            peer.batch = "new"
+            await db.write(lambda c: probability(c, 100))
+            await space_comments.poll(rt)
+            assert len(peer.comments) == 2
+            reply = next(x for x in peer.comments if x["tid"] == "ownnew")
+            assert (
+                reply["comment_id"],
+                reply["comment_uin"],
+                reply["reply_uin"],
+                reply["reply_name"],
+            ) == ("0", 10001, 10003, "小满")
+            assert (
+                next(x for x in peer.comments if x["tid"] == "othernew")["target_uin"]
+                == 10002
+            )
+            await db.write(due)
+            await space_comments.poll(rt)
+            assert len(peer.generated) == len(peer.comments) == 2
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
+def test_timed_cover_uses_role_visual_and_one_charge_across_midnight(tmp_path, monkeypatch):
+    """An overnight Monday slot keeps its day, cover and image budget on Tuesday."""
+
+    async def run():
+        db = Database(tmp_path)
+        await db.open()
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        files = Files()
+        rt.images = Images(db, files, peer)
+        try:
+            w = await db.write(peer.setup)
+            monday = int(
+                datetime(2026, 12, 21, 22, tzinfo=zone("Asia/Shanghai")).timestamp()
+            )
+            peer.at = monday
+            monkeypatch.setattr(space, "randbelow", lambda n: n * 3 // 4)
+            for module in (
+                "yunqi.adapters.images",
+                "yunqi.jobs.background",
+                "yunqi.services.creative",
+            ):
+                monkeypatch.setattr(module + ".clock", lambda: peer.at)
+
+            def configure(c):
+                c.execute("""UPDATE world_settings SET settings=json_set(settings,'$.creative.space_days',json('[1]'),
+                    '$.creative.space_start','23:00','$.creative.space_end','01:00')""")
+                space.tick(c, monday)
+                return one(c, "SELECT * FROM space_slot")
+
+            slot = await db.write(configure)
+            assert slot["day"] == "2026-12-21" and slot["due"] == monday + 9000
+            peer.at = slot["due"]
+            await rt.images.save(
+                w,
+                1,
+                0,
+                ImageSettings(base="http://localhost:8888", model="test", attempts=1),
+                "test-key",
+            )
+
+            async def metered(call, submit, measure, *, before, **kwargs):
+                await db.write(before)
+                return await submit()
+
+            async def draw(cfg, key, prompt, refs, mask):
+                assert "茶褐色短发" in prompt
+                buf = io.BytesIO()
+                Image.new("RGB", (12, 12), "white").save(buf, format="PNG")
+                return {"count": 1}, [buf.getvalue()]
+
+            peer.metered = metered
+            rt.images._request = draw
+
+            def advance(c):
+                space.tick(c, peer.at)
+                job = one(c, "SELECT * FROM background_task WHERE state='ready'")
+                if job:
+                    c.execute(
+                        "UPDATE background_task SET state='running' WHERE id=?",
+                        (job["id"],),
+                    )
+                return job
+
+            work = background.Work(rt)
+            for kind in ("images", "moment"):
+                job = await db.write(advance)
+                assert job["kind"] == kind
+                await work._perform(job)
+            assert peer.generated[-1][1]["public_asset"].endswith(
+                "在窗边捧着手作茶杯的自拍"
+            )
+            assert await db.write(advance) is None
+            assert (
+                await db.read(
+                    lambda c: c.execute("SELECT count(*) FROM drawing_charge").fetchone()[0]
+                )
+                == 1
+            )
+            draft = await db.read(lambda c: one(c, "SELECT * FROM draft"))
+            assert draft["asset_id"] and draft["state"] == "scheduled"
+        finally:
+            await rt.images.close()
+            await files.close()
             await db.close()
 
     asyncio.run(run())

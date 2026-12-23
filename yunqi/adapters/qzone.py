@@ -112,3 +112,149 @@ async def publish(client: Any, account: str, draft: Row, images: list[str]) -> s
     return (
         tid if isinstance(tid, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", tid) else ""
     )
+
+
+def _text(v: Any, n: int = 2000) -> str:
+    return v.strip()[:n] if isinstance(v, str) else ""
+
+
+def _number(v: Any) -> int:
+    return v if type(v) is int and 0 <= v < 10**13 else 0
+
+
+def _items(v: Any, limit: int) -> list[Row]:
+    return [a for a in v[:limit] if isinstance(a, dict)] if isinstance(v, list) else []
+
+
+async def timeline(
+    client: Any, account: str, scope: str, qq: str = "", page: int = 1
+) -> Row:
+    """Read one bounded page, discarding feed HTML and unsupported applications."""
+    friends = scope == "friends"
+    owner = qq if scope == "qq" else account
+    if not re.fullmatch(r"[1-9][0-9]{4,11}", owner):
+        raise Problem("请输入有效的 QQ 号。")
+    if friends:
+        raw = await client.call_action(
+            "get_qzone_feeds", self_id=account, page_num=page, count=10
+        )
+    else:
+        raw = await client.call_action(
+            "get_qzone_msg_list",
+            self_id=account,
+            pos=(page - 1) * 10,
+            num=10,
+            **({"target_uin": int(owner)} if scope == "qq" else {}),
+        )
+    key = "feeds" if friends else "msglist"
+    if not isinstance(raw, dict) or not isinstance(raw.get(key), list):
+        raise Problem("未能读取动态，请检查 SnowLuma 接口及访问权限。")
+    posts = []
+    for r in _items(raw[key], 10):
+        tid = _text(r.get("tid"))
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tid):
+            continue
+        if friends:
+            owner = str(_number(r.get("uin")))
+            if r.get("appid") != 311 or owner in ("0", account):
+                continue
+        images = (
+            [
+                u
+                for u in (r.get("images") or [])[:9]
+                if isinstance(u, str)
+                and len(u) < 2048
+                and re.fullmatch(
+                    r"https://[a-zA-Z0-9.-]+\.(?:qpic\.cn|qlogo\.cn|qq\.com|gtimg\.cn)/[^\s]+",
+                    u,
+                )
+            ]
+            if isinstance(r.get("images"), list)
+            else []
+        )
+        count = r.get("comment_count" if friends else "comment_num")
+        posts.append(
+            {
+                "owner": owner,
+                "tid": tid,
+                "name": _text(r.get("nickname"), 80)
+                or ("我" if owner == account else owner),
+                "time": _number(r.get("time")),
+                "text": _text(r.get("content")),
+                "comments": _number(count) if type(count) is int else None,
+                "private": bool(r.get("is_private")),
+                "images": images,
+            }
+        )
+    return {
+        "items": posts,
+        "more": bool(raw.get("has_more"))
+        if friends
+        else _number(raw.get("total")) > page * 10,
+    }
+
+
+def _comment(row: Row) -> Row:
+    return {
+        "id": _text(row.get("comment_id"), 128),
+        "author": str(_number(row.get("uin"))),
+        "name": _text(row.get("name"), 80),
+        "time": _number(row.get("time")),
+        "text": _text(row.get("content"), 800),
+    }
+
+
+async def detail(client: Any, account: str, owner: str, tid: str, page: int = 1) -> Row:
+    """Preserve parent identifiers for replies, including the valid identifier '0'."""
+    raw = await client.call_action(
+        "get_qzone_msg_detail",
+        self_id=account,
+        target_uin=int(owner),
+        tid=tid,
+        pos=(page - 1) * 20,
+        num=20,
+    )
+    if (
+        not isinstance(raw, dict)
+        or raw.get("tid") != tid
+        or not isinstance(raw.get("comments"), list)
+    ):
+        raise Problem("未能读取这条动态的评论。")
+    comments = []
+    for row in _items(raw["comments"], 20):
+        parent = _comment(row)
+        parent["replies"] = [
+            _comment(r)
+            for r in _items(row.get("replies"), 20)
+            if r.get("parent_comment_id") == parent["id"]
+            and str(r.get("parent_comment_uin")) == parent["author"]
+        ]
+        comments.append(parent)
+    return {
+        "text": _text(raw.get("content")),
+        "items": comments,
+        "more": len(comments) == 20 and _number(raw.get("comment_num")) > page * 20,
+    }
+
+
+async def comment(
+    client: Any,
+    account: str,
+    post: Row,
+    text: str,
+    parent: Row | None = None,
+    reply: Row | None = None,
+) -> bool:
+    """Submit plain text once to the exact thread selected by the reader."""
+    params = {
+        "self_id": account,
+        "tid": post["tid"],
+        "target_uin": int(post["owner"]),
+        "content": text,
+    }
+    if parent:
+        params.update(comment_id=parent["id"], comment_uin=int(parent["author"]))
+        if reply:
+            params.update(reply_uin=int(reply["author"]), reply_name=reply["name"])
+    res = await client.call_action("comment_qzone", **params)
+    return isinstance(res, dict) and bool(_text(res.get("comment_id")))

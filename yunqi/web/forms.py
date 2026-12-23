@@ -267,7 +267,16 @@ class Delete(RowEdit):
     confirm: bool
 
 
+class SpaceRead(Form):
+    account: str = Field(pattern=r"^[0-9a-f]{64}$")
+    scope: Literal["own", "friends", "qq"]
+    qq: str = Field("", pattern=r"^(?:[1-9][0-9]{4,11})?$")
+    tid: str = Field("", pattern=r"^[a-zA-Z0-9_-]{0,128}$")
+    page: int = Field(1, ge=1, le=50)
+
+
 SCHEMAS: dict[str, type[Form]] = {
+    "space_read": SpaceRead,
     "output": output_settings.Selection,
     "output_save": output_settings.Change,
     "output_audition": output_settings.Audition,
@@ -378,6 +387,7 @@ READ = {
     "calendar",
     "scene",
     "models",
+    "space_read",
     "prompts",
     "prompt",
     "quotas",

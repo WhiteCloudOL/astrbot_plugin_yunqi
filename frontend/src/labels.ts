@@ -87,6 +87,7 @@ export const modules: Record<string, string> = {
   vision: "图片理解",
   image_brief: "绘图描述",
   moment: "动态文案",
+  space_comment: "空间评论与回复",
   diary: "日记",
   persona_profile: "人设生成角色档案",
   persona_books: "人设生成世界书",

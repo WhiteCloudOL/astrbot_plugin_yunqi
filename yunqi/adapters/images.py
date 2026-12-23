@@ -456,7 +456,9 @@ class Images:
                 else "manual"
             )
             info = await self.db.read(
-                lambda c: media.scene(c, w, d, clock(), origin=origin)
+                lambda c: media.scene(
+                    c, w, d, clock(), origin=origin, timed=bool(request.get("slot"))
+                )
             )
             if (
                 request.get("drawing_sources")
@@ -473,7 +475,13 @@ class Images:
                     (w, task, epoch),
                 )
                 policy = settings(c, w)[1].creative
-                if (
+                if request.get("slot"):
+                    from ..services.space import require_slot
+
+                    require_slot(c, w, request["slot"], clock())
+                    if not policy.space_image or not policy.space_image_probability:
+                        raise Conflict("空间配图已关闭。")
+                elif (
                     request.get("auto")
                     and not policy.auto_draw
                     and not media.space_cover_allowed(
@@ -490,7 +498,7 @@ class Images:
                 ):
                     raise Conflict("绘图能力已关闭。")
                 if config(c, w)[0] != rev or info != media.scene(
-                    c, w, d, clock(), origin=origin
+                    c, w, d, clock(), origin=origin, timed=bool(request.get("slot"))
                 ):
                     raise Conflict("绘图来源或授权已经变化。")
 
@@ -640,8 +648,16 @@ class Images:
                         publishable = (
                             automatic
                             and not info["restricted"]
-                            and d.event
-                            and (proactive_art or media.space_cover_allowed(c, w, event))
+                            and (
+                                request.get("slot")
+                                or (
+                                    d.event
+                                    and (
+                                        proactive_art
+                                        or media.space_cover_allowed(c, w, event)
+                                    )
+                                )
+                            )
                         )
                         if publishable:
                             try:
@@ -651,6 +667,12 @@ class Images:
                         role_work = bool(automatic and d.event and not d.contact)
                         item = media.Asset(
                             title=d.title,
+                            description=proposal["prompt"][:500]
+                            if d.brief
+                            and request.get("cover")
+                            and publishable
+                            and not media.SENSITIVE.search(proposal["prompt"])
+                            else "",
                             event=d.event,
                             contact=d.contact,
                             visibility="public"

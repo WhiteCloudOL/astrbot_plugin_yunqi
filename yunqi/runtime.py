@@ -195,6 +195,7 @@ class Runtime:
             self._schedule,
             self._maintenance,
             self._publish_due,
+            self._space_scan,
             self.dispatch.worker,
             self.dispatch.worker,
             self._optional,
@@ -957,6 +958,17 @@ class Runtime:
                 await asyncio.wait_for(self.wake.wait(), delay)
             except TimeoutError:
                 pass
+
+    async def _space_scan(self) -> None:
+        from .jobs.space_comments import poll
+
+        while self.running:
+            await asyncio.sleep(30)
+            if self.enabled:
+                try:
+                    await poll(self)
+                except Exception as exc:
+                    self._warn(exc, "space_scan")
 
     async def _publish_due(self) -> None:
         while self.running:
