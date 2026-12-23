@@ -127,9 +127,9 @@ class Runtime:
         self.images = Images(self.db, self.files, self.providers)
         self.vision = Vision(self.providers, self.files)
         self.publisher = Publisher(self.db, self.identity, self.guard)
-        self.air = Air(self.db, self.providers)
         self.learning = Learning(self.db, self.providers)
         self.delivery = Delivery(self)
+        self.air = Air(self.db, self.providers, self.delivery.history)
         self.dispatch = Dispatch(
             self.db,
             self.identity,

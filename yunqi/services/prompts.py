@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 from .. import RESOURCES
 from ..domain.core import IDENTITY_GUIDANCE, Conflict, Problem, Row, pack
+from ..domain.group_turns import thread_message
 from ..domain.outputs import SCHEMAS, parse
 from ..storage.database import DB, audit, need, one, rows, value
 
@@ -318,27 +319,7 @@ class Prompts:
         instruction, version = active[slot]
         common = active["background.fixed_instruction"][0]
         if slot == "air":
-            body["thread"] = [
-                dict(
-                    zip(
-                        (
-                            "ref",
-                            "sender",
-                            "text",
-                            "reply_to",
-                            "seconds_from_window",
-                            "role",
-                            "window",
-                        ),
-                        row[:7],
-                        strict=True,
-                    )
-                )
-                for row in body["thread"]
-            ]
-            for message, row in zip(body["thread"], data["thread"], strict=True):
-                if len(row) > 7 and row[7]:
-                    message["mentioned_user_ids"] = row[7]
+            body["thread"] = [thread_message(row) for row in body["thread"]]
         elif slot == "contact_profile":
             body["turns"] = [
                 {"ref": ref, "sender": sender, "text": text}

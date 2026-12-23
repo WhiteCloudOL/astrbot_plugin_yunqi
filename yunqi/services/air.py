@@ -36,6 +36,7 @@ from ..domain.decisions import (
     frequency,
     intensity,
 )
+from ..domain.group_turns import PEER, mark_audience, thread_message
 from ..domain.persona import persona_context
 from ..domain.policy import Access, access, allowed_time
 from ..storage.database import DB, Database, one, rows, value
@@ -118,7 +119,7 @@ def _bounded_thread(thread: list[list], opening_ref: str) -> list[list]:
     """Spend the input budget on the latest human turn, its opener, then recent context."""
     if not thread:
         return []
-    costs = {item[0]: estimate(pack(item)) + 1 for item in thread}
+    costs = {item[0]: estimate(pack(thread_message(item))) + 1 for item in thread}
     required = {thread[-1][0], opening_ref}
     selected = {item[0]: item for item in thread if item[0] in required}
     remaining = THREAD_BUDGET - sum(costs[key] for key in selected)
@@ -137,17 +138,19 @@ def _bounded_thread(thread: list[list], opening_ref: str) -> list[list]:
         if cost > share:
             # Keep snippets of older messages in the active turn instead of
             # spending the whole budget on only the last long utterances.
-            overhead = estimate(pack([*item[:2], "", *item[3:]])) + 1
+            overhead = estimate(pack({**thread_message(item), "text": ""})) + 1
             if share <= overhead + 12:
                 continue
             item = [*item[:2], _clip(item[2], share - overhead), *item[3:]]
-            cost = estimate(pack(item)) + 1
+            cost = estimate(pack(thread_message(item))) + 1
         if cost <= available:
             selected[item[0]] = item
             remaining -= cost
             current -= cost
-    history = min(HISTORY_BUDGET, remaining)
-    for item in reversed(thread):
+    # Spend unused current-turn capacity on prior turns when the new message is short.
+    history = min(HISTORY_BUDGET + max(0, current) // 2, remaining)
+    quoted = {row[3] for row in thread if row[6] == "current" and row[3]}
+    for item in sorted(reversed(thread), key=lambda row: row[0] not in quoted):
         cost = costs[item[0]]
         if item[0] not in selected and item[6] == "history" and cost <= history:
             selected[item[0]] = item
@@ -553,7 +556,8 @@ def observe_log(c: DB, s: Scope, reason: str, at: int) -> None:
 class Air:
     """Coalesce group turns and keep at most one decision in flight per group."""
 
-    def __init__(self, db: Database, providers: Any):
+    def __init__(self, db: Database, providers: Any, host_history: Any = None):
+        self.host_history = host_history
         self.db = db
         self.providers = providers
         self._windows: OrderedDict[tuple, Window] = OrderedDict()
@@ -705,7 +709,7 @@ class Air:
         if not s.group or not inc.text or inc.command or SENSITIVE.search(inc.text):
             return
         key = (s.world, s.audience, s.umo)
-        history = self._history.pop(key, deque(maxlen=24))
+        history = self._history.pop(key, deque(maxlen=36))
         if history and (history[-1][0].epoch, history[-1][0].policy) != (s.epoch, s.policy):
             history.clear()
         while history and history[0][1].at < inc.at - HISTORY_RETENTION:
@@ -744,8 +748,130 @@ class Air:
             ),
         )
 
+    async def earlier_turns(
+        self, world: str, audience: str, umo: str, epoch: int, now: int, *, limit: int = 6
+    ) -> tuple[tuple[Scope, Incoming], ...]:
+        """Supplement a sparse live window with verified, read-only host context."""
+        if self.host_history is None:
+            return ()
+        history = self._history.get((world, audience, umo))
+        if not history:
+            return ()
+        fresh = [(s, i) for s, i in history if 0 <= now - i.at <= 900 and not i.bot]
+        if not fresh or len(fresh) >= min(6, limit):
+            return ()
+        scope, anchor = fresh[0]
+        target = anchor.target
+        if scope.epoch != epoch or umo != f"{target.adapter}:GroupMessage:{scope.group}":
+            return ()
+
+        def enabled(c: DB):
+            ctx = self._speaker(c, scope, (scope.subject,), now, model=True)
+            if not ctx or not ctx.rules.use_recent_dialogue:
+                return 0
+            return value(
+                c,
+                """SELECT b.changed_at FROM current_binding b
+                JOIN audience_endpoint e USING(world_id)
+                WHERE b.world_id=? AND b.epoch=? AND b.state='active' AND e.audience_id=?
+                AND e.umo=? AND e.adapter=? AND e.platform=? AND e.bot_account=?
+                AND NOT EXISTS(SELECT 1 FROM route r WHERE r.umo=e.umo
+                    AND (r.world_id!=b.world_id OR r.epoch!=b.epoch))""",
+                (
+                    world,
+                    epoch,
+                    audience,
+                    umo,
+                    target.adapter,
+                    target.platform,
+                    target.bot_account,
+                ),
+            )
+
+        start = await self.db.read(enabled)
+        if not start:
+            return ()
+        extra = await self.host_history.group_recent(
+            target.adapter,
+            umo,
+            0,
+            anchor.user,
+            target.bot_account,
+            observed=(anchor.at, anchor.text),
+        )
+        if not extra or self._history.get((world, audience, umo)) is not history:
+            return ()
+
+        def approved(c: DB):
+            result = []
+            for item in extra:
+                at = item["at"]
+                user = item["sender"]["user_id"]
+                if (
+                    item["role"] != "user"
+                    or not max(start, now - 900) <= at <= anchor.at
+                    or SENSITIVE.search(item["text"])
+                    or any(
+                        msg.at >= at - 5 and msg.user == user and msg.text == item["text"]
+                        for _, msg in history
+                    )
+                ):
+                    continue
+                member = one(
+                    c,
+                    """SELECT t.id,t.person_id FROM contact t
+                    JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
+                    WHERE t.world_id=? AND t.audience_id=? AND t.hidden=0
+                    AND p.adapter=? AND p.bot_account=? AND p.platform=? AND p.account_id=?""",
+                    (
+                        world,
+                        audience,
+                        target.adapter,
+                        target.bot_account,
+                        target.platform,
+                        user,
+                    ),
+                )
+                if not member:
+                    continue
+                previous = replace(
+                    scope, member=member["id"], person=member["person_id"], at=at
+                )
+                # The same per-member policy check used for live messages runs
+                # again in _thread / recent_dialogue before the model sees this.
+                result.append(
+                    (
+                        previous,
+                        Incoming(
+                            target,
+                            umo,
+                            user,
+                            item["sender"].get("nickname", ""),
+                            scope.group,
+                            "",
+                            digest("host-history", umo, item["record_id"]),
+                            at,
+                            item["text"] or "（提及群友）",
+                            wake=False,
+                            mentions=tuple(item.get("mentioned_user_ids", ())),
+                            quoted=bool(item.get("reply_to")),
+                            reply_to=item.get("reply_to_user_id", ""),
+                        ),
+                    )
+                )
+            return tuple(result)
+
+        return await self.db.read(approved)
+
     def recent_dialogue(
-        self, c: DB, ctx: Access, umo: str, epoch: int, now: int
+        self,
+        c: DB,
+        ctx: Access,
+        umo: str,
+        epoch: int,
+        now: int,
+        *,
+        older: tuple[tuple[Scope, Incoming], ...] = (),
     ) -> list[Row]:
         """Merge observed speech with the role's actual replies, within one group budget."""
         history = self._history.get((ctx.world, ctx.contact["audience_id"], umo), ())
@@ -773,7 +899,7 @@ class Air:
                     )
                 )
         verified: dict[str, bool] = {}
-        for scope, message in history:
+        for scope, message in (*older, *history):
             if (
                 scope.epoch != epoch
                 or scope.policy != ctx.version
@@ -796,15 +922,27 @@ class Air:
                 entry["mentioned_user_ids"] = list(message.mentions[:8])
             if message.reply_to:
                 entry["reply_to_user_id"] = message.reply_to
+            elif message.quoted:
+                entry["reply_to"] = "片段外"
             turns.append((message.at, entry))
         turns.sort(key=lambda pair: pair[0])
+        for at, entry in turns:
+            entry["seconds_from_window"] = at - now
+        mark_audience([entry for _, entry in turns], target.bot_account)
         result = []
         remaining = HISTORY_BUDGET
         for at, entry in reversed(turns):
+            del entry["seconds_from_window"]
             entry["minutes_ago"] = (now - at) // 60
             cost = estimate(pack(entry)) + 1
             if cost > remaining:
-                break
+                available = remaining - estimate(pack({**entry, "text": ""})) - 2
+                if available < 16:
+                    break
+                entry["text"] = _clip(entry["text"], available)
+                cost = estimate(pack(entry)) + 1
+                if cost > remaining:
+                    break
             result.append(entry)
             remaining -= cost
             if len(result) >= ctx.rules.recent_dialogue_limit:
@@ -825,6 +963,11 @@ class Air:
     ) -> tuple[list[list], tuple[str, ...]]:
         """Include recent approved group history and mark the role's own turns explicitly."""
         current = {m.fingerprint for m in msgs}
+        sparse = (
+            len(msgs) < 4
+            and sum(0 <= now - msg.at <= 900 and not msg.bot for _, msg in recent) < 8
+        )
+        horizon = HISTORY_RETENTION if sparse else 900
         history = []
         member_refs = {}
         verified: dict[str, bool] = {}
@@ -832,7 +975,7 @@ class Air:
             if (
                 scope.epoch != s.epoch
                 or scope.policy != s.policy
-                or item.at < now - 900
+                or item.at < now - horizon
                 or item.at > (msgs[-1].at if item.bot else msgs[0].at)
                 or item.fingerprint in current
                 or forbidden(c, ctx, item.text)
@@ -857,6 +1000,7 @@ class Air:
                     item.quoted,
                     scope.subject,
                     item.mentions,
+                    item.reply_to,
                 )
             )
         # Proactive submissions survive a plugin reload. Only actual, successful
@@ -864,7 +1008,7 @@ class Air:
         for item in submissions:
             if (
                 item["text"]
-                and now - 900 <= item["changed_at"] <= msgs[-1].at
+                and now - horizon <= item["changed_at"] <= msgs[-1].at
                 and not SENSITIVE.search(item["text"])
                 and not forbidden(c, ctx, item["text"])
                 and not forbidden(c, speaker, item["text"])
@@ -881,33 +1025,46 @@ class Air:
                         False,
                         "",
                         (),
+                        "",
                     )
                 )
         history.sort(key=lambda item: item[0])
-        chosen = history[-12:]
-        if (
-            opening
-            and len(history) > 12
-            and all(item[1] != opening["key"] for item in chosen)
-        ):
-            own = next((item for item in history if item[1] == opening["key"]), None)
-            if own:
-                chosen = [own, *chosen[1:]]
-        history = chosen
+        anchors = {item.reply_key for item in msgs if item.reply_key}
+        if opening:
+            anchors.add(opening["key"])
+        limit = 18 if sparse else 12
+        history = [
+            item
+            for index, item in enumerate(history)
+            if index >= len(history) - limit or item[1] in anchors
+        ]
         refs = {item[1]: f"h{i}" for i, item in enumerate(history)}
         refs.update({item.fingerprint: f"m{i}" for i, item in enumerate(msgs)})
         thread = []
-        for at, key, user, name, body, bot, reply_key, quoted, member, mentions in history:
+        for (
+            at,
+            key,
+            user,
+            name,
+            body,
+            bot,
+            reply_key,
+            quoted,
+            member,
+            mentions,
+            reply_to,
+        ) in history:
             thread.append(
                 [
                     refs[key],
                     speaker_identity(user, name),
-                    _clip(body, 240),
+                    _clip(body, 120 if at < now - 900 else 240),
                     refs.get(reply_key, "片段外" if quoted else ""),
                     at - msgs[0].at,
                     "assistant" if bot else "user",
                     "current" if bot and at > msgs[0].at else "history",
                     list(mentions[:8]),
+                    reply_to,
                 ]
             )
             if member:
@@ -923,11 +1080,16 @@ class Air:
                     "user",
                     "current",
                     list(item.mentions[:8]),
+                    item.reply_to,
                 ]
             )
         # Stable ordering ensures a same-second assistant entry comes before
         # the human anchor. The last entry is always the human turn being judged.
         thread.sort(key=lambda item: item[4])
+        entries = [thread_message(row) for row in thread]
+        mark_audience(entries, msgs[-1].target.bot_account)
+        for row, entry in zip(thread, entries, strict=True):
+            row.append(entry.get("address", ""))
         opening_ref = refs.get(opening["key"], "") if opening else ""
         thread = _bounded_thread(thread, opening_ref)
         if opening:
@@ -1159,6 +1321,8 @@ class Air:
             for item in thread
         ):
             return "topic_changed", "neutral", False, {}
+        if reply and any(item[0] == target and item[9] in PEER for item in thread):
+            return "pair_chat", "neutral", False, {}
         return (
             reason,
             result["tone"],
@@ -1217,7 +1381,12 @@ class Air:
         discussion = len(_terms(text)) >= 2 and (
             bool(DISCUSS.search(text)) or len(msgs) > 1
         )
-        recent = tuple(self._history.get((s.world, s.audience, s.umo), ()))
+        older = (
+            await self.earlier_turns(s.world, s.audience, s.umo, s.epoch, now)
+            if allow_model
+            else ()
+        )
+        recent = (*older, *self._history.get((s.world, s.audience, s.umo), ()))
         thread: list[list] = []
         prior_members: tuple[str, ...] = ()
         resume_at = 0
@@ -1273,7 +1442,7 @@ class Air:
             # Read once per merged window. Both follow-up detection and the
             # model context use the same verified submission snapshot.
             submissions = (
-                self._submissions(c, ctx, s.umo, s.epoch, now - 1200, last.at)
+                self._submissions(c, ctx, s.umo, s.epoch, now - HISTORY_RETENTION, last.at)
                 if allow_text
                 else []
             )
@@ -1372,7 +1541,11 @@ class Air:
                 thread, prior_members = self._thread(
                     c, s, msgs, ctx, speaker, now, recent, submissions, opening
                 )
-                if opening and not opening["ref"]:
+                if called and thread[-1][9] in ("peer_followup", "peer_answer"):
+                    thread[-1][9] = "self"
+                if thread[-1][9] in PEER:
+                    return ctx, None, False, False, "pair_chat", None
+                if opening and (not opening["ref"] or thread[-1][9] == "public"):
                     opening = None
                 # Recent turns are conversational evidence even when the reply
                 # uses different words (e.g. a short answer or a related joke).
@@ -1769,21 +1942,7 @@ class Air:
             if target is None and allow_text and thread:
                 target = thread[-1]
             if allow_text:
-                summary = "\n".join(
-                    pack(
-                        {
-                            "ref": item[0],
-                            "role": item[5],
-                            "sender": item[1],
-                            "text": item[2],
-                            "reply_to": item[3],
-                            "seconds_from_window": item[4],
-                            "window": item[6],
-                            "mentioned_user_ids": item[7] if len(item) > 7 else [],
-                        }
-                    )
-                    for item in thread
-                )
+                summary = "\n".join(pack(thread_message(item)) for item in thread)
             elif source["called"]:
                 summary = "有人在群内呼唤角色。简短回应自己在场；未知对方具体问题，不猜测对方需求。"
             elif source["id"]:

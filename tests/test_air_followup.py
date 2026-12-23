@@ -191,6 +191,7 @@ def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
 
     async def generate(world, slot, data, **kwargs):
         assert slot == "group_line"
+        assert kwargs["deadline"] == air.REPLY_HORIZON - 4
         active = await db.read(lambda c: prompts.active(c, world))
         compiled = prompts.compile(slot, data, active)
         assert "雪花纹" in compiled.dynamic and "角色当地" not in compiled.dynamic
@@ -872,6 +873,239 @@ def test_group_opening_prefers_recent_public_conversation_and_contextual_weather
                 assert "topic" not in captured[-1]
             assert "天气" not in captured[0]["角色当地"]
             assert captured[1]["角色当地"]["天气"] == "晴 2℃"
+            # An already scheduled group post must give way to a private exchange
+            # even when the optional timing model is switched off.
+            directed = replace(
+                inc,
+                fingerprint=uid(),
+                at=now - 32,
+                text="要链接吗？",
+                mentions=("two",),
+                wake=False,
+            )
+            service.remember(scope, directed)
+            service.remember(
+                scope,
+                replace(
+                    directed, fingerprint=uid(), at=now - 20, text="回头发给你", mentions=()
+                ),
+            )
+            outcome = await dispatch._text(job, lambda _: None, SimpleNamespace(prompt=""))
+            assert outcome.code == "pair_chat" and outcome.next_at > now
+            assert len(captured) == 2
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, monkeypatch):
+    """A third party keeps the floor across windows, until a new public invitation."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    calls = []
+
+    async def judge(world, slot, data, **kwargs):
+        calls.append(data)
+        return {
+            "action": "reply",
+            "reason": "open_invitation",
+            "ref": data["thread"][-1][0],
+            "tone": "light",
+        }
+
+    async def exercise():
+        await db.open()
+        service = air.Air(db, SimpleNamespace(run=judge))
+        try:
+            world = await db.write(
+                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+            )
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (pack({"rules": {"air": "active"}}), world),
+                )
+            )
+            for group, first, follow in (
+                ("age", "？", "18么"),
+                ("phone", "手机坏了", "只能等修好发给你了"),
+            ):
+                anchor = Incoming(
+                    target,
+                    f"bot:GroupMessage:{group}",
+                    "alice",
+                    "同名",
+                    group,
+                    "",
+                    uid(),
+                    now - 32,
+                    first,
+                    wake=True,
+                    quoted=True,
+                    reply_to="bob",
+                    mentions=("bob",) if group == "age" else (),
+                )
+                scope = await db.write(lambda c, anchor=anchor: people.ingest(c, anchor))
+                service.remember(scope, replace(anchor, wake=False))
+                if group == "phone":
+                    service.remember(
+                        scope,
+                        replace(
+                            anchor,
+                            user="login",
+                            name="小云",
+                            bot=True,
+                            wake=False,
+                            quoted=False,
+                            reply_to="",
+                            fingerprint=uid(),
+                            at=now - 11,
+                            text="手机怎么坏的，还能开机吗？",
+                        ),
+                    )
+                for text, offset in (
+                    [("你多少岁来着", 8), (follow, 4)] if group == "age" else [(follow, 4)]
+                ):
+                    message = replace(
+                        anchor,
+                        fingerprint=uid(),
+                        at=now - offset,
+                        text=text,
+                        wake=False,
+                        quoted=False,
+                        reply_to="",
+                        mentions=(),
+                    )
+                    scope = await db.write(
+                        lambda c, message=message: people.ingest(c, message, observing=True)
+                    )
+                    service.feed(scope, message, 3)
+                await service.evaluate(service.take(now)[0], allow_model=True)
+                assert not calls
+                assert (
+                    await db.read(
+                        lambda c, scope=scope: value(
+                            c,
+                            "SELECT reason FROM observation WHERE contact_id=?",
+                            (scope.contact,),
+                        )
+                    )
+                    == "pair_chat"
+                )
+            assert not await db.read(lambda c: value(c, "SELECT count(*) FROM candidate"))
+            public = replace(
+                message, fingerprint=uid(), at=now - 3, text="大家有推荐的备用机吗？"
+            )
+            scope = await db.write(lambda c: people.ingest(c, public, observing=True))
+            service.feed(scope, public, 3)
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert len(calls) == 1
+            job = await db.read(lambda c: value(c, "SELECT job_id FROM candidate"))
+            evidence = service.line(job, scope.generation)
+            assert evidence["cue"] == public.text
+            assert '"reply_to_user_id":"bob"' in evidence["public_thread"]
+            assert '"address":"peer_followup"' in evidence["public_thread"]
+            assert not evidence["opening_ref"]
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+def test_sparse_group_window_recovers_verified_peer_without_leaking_other_history(
+    tmp_path, monkeypatch
+):
+    """Both decisions get the same scoped context when a cache has just restarted."""
+    from datetime import UTC
+
+    from yunqi.adapters.host_history import HostHistory
+    from yunqi.domain.policy import access
+
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    umo = "bot:GroupMessage:room"
+    current = Incoming(
+        target, umo, "alice", "同名", "room", "", uid(), now - 4, "你多少岁来着", wake=False
+    )
+
+    def row(i, user, text, **kwargs):
+        return SimpleNamespace(
+            id=i,
+            created_at=datetime.fromtimestamp(now - 24 + i * 4, UTC),
+            sender_id=user,
+            sender_name="同名",
+            platform_id="bot",
+            user_id=kwargs.get("umo", umo),
+            content={
+                "type": "user",
+                "message": [*kwargs.get("parts", []), {"type": "plain", "text": text}],
+            },
+        )
+
+    async def get(**kwargs):
+        return [
+            row(1, "stranger", "未知成员的发言"),
+            row(2, "alice", "隔壁群", umo="bot:GroupMessage:other"),
+            row(3, "alice", "电话 123456789"),
+            row(4, "alice", "？", parts=[{"type": "at", "user_id": "bob"}]),
+            row(5, "alice", current.text),
+            row(6, "alice", "之后的发言"),
+        ]
+
+    async def exercise():
+        await db.open()
+        host = SimpleNamespace(
+            get_config=lambda _: {
+                "provider_ltm_settings": {"group_message_history_enable": True}
+            },
+            message_history_manager=SimpleNamespace(get=get),
+        )
+        service = air.Air(db, None, HostHistory(host))
+        try:
+            world = await db.write(
+                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+            )
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (pack({"rules": {"air": "natural"}}), world),
+                )
+            )
+            prior = replace(current, at=now - 60, text="你好", wake=True, fingerprint=uid())
+            await db.write(lambda c: people.ingest(c, prior))
+            scope = await db.write(lambda c: people.ingest(c, current, observing=True))
+            service.feed(scope, current, 3)
+            older = await service.earlier_turns(
+                world, scope.audience, umo, scope.epoch, now
+            )
+            assert [item.text for _, item in older] == ["？"]
+            recent = await db.read(
+                lambda c: service.recent_dialogue(
+                    c,
+                    access(c, world, scope.contact, now),
+                    umo,
+                    scope.epoch,
+                    now,
+                    older=older,
+                )
+            )
+            assert [item["address"] for item in recent] == ["peer", "peer_followup"]
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert (
+                await db.read(lambda c: value(c, "SELECT reason FROM observation"))
+                == "pair_chat"
+            )
+            host.get_config = lambda _: {}
+            assert not await service.earlier_turns(
+                world, scope.audience, umo, scope.epoch, now
+            )
         finally:
             service.clear()
             await db.close()

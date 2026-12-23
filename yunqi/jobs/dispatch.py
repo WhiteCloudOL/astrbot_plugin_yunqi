@@ -41,6 +41,7 @@ from ..domain.decisions import (
 )
 from ..domain.delivery import classify
 from ..domain.expression import parse_speech
+from ..domain.group_turns import PEER
 from ..domain.limits import blocked
 from ..domain.persona import persona_context
 from ..domain.policy import access
@@ -154,7 +155,12 @@ class Dispatch:
         )
 
     async def _text(
-        self, j: Row, check: Callable[[DB], None], plan: MessagePlan
+        self,
+        j: Row,
+        check: Callable[[DB], None],
+        plan: MessagePlan,
+        *,
+        budget_until: float | None = None,
     ) -> str | Decision:
         w, jid = j["world_id"], j["id"]
         ctx = j["ctx"]
@@ -186,6 +192,7 @@ class Dispatch:
                 trace=jid,
                 policy=j["policy_version"],
                 deadline=deadline,
+                budget_until=budget_until,
                 output_hint=plan.prompt if slot in ("outreach", "group_line") else "",
                 check=check,
             )
@@ -310,14 +317,41 @@ class Dispatch:
                 )
 
             if j["group"]:
+                older = (
+                    await self.air.earlier_turns(
+                        w,
+                        j["audience_id"],
+                        j["umo"],
+                        j["epoch"],
+                        now,
+                        limit=ctx.rules.recent_dialogue_limit,
+                    )
+                    if await self.db.read(history_allowed)
+                    else ()
+                )
                 ambient = await self.db.read(
                     lambda c: (
-                        self.air.recent_dialogue(c, ctx, j["umo"], j["epoch"], now)
+                        self.air.recent_dialogue(
+                            c, ctx, j["umo"], j["epoch"], now, older=older
+                        )
                         if history_allowed(c)
                         else []
                     )
                 )
                 if any(item["role"] == "user" for item in ambient):
+                    last_human = next(
+                        item for item in reversed(ambient) if item["role"] == "user"
+                    )
+                    if last_human.get("address") in PEER:
+                        if last_human["minutes_ago"] < 5 and j["origin"] == "life":
+                            logger.debug(
+                                "Yunqi group opening deferred job=%s reason=pair_chat",
+                                jid[:8],
+                            )
+                            return Decision("pair_chat", self.now() + 300)
+                        fact["latest_exchange"] = (
+                            "群友之间的定向对话已经过去，不接替其中任何一方。"
+                        )
                     fact["recent_dialogue"] = ambient
             if not fact.get("recent_dialogue") and await self.db.read(history_allowed):
                 unassigned = j["epoch"] == 1 and not await self.db.read(
@@ -422,7 +456,11 @@ class Dispatch:
         human_context = [
             item.get("text", "") if isinstance(item, dict) else item[1]
             for item in fact.get("recent_dialogue", [])
-            if (item.get("role") == "user" if isinstance(item, dict) else item[0] == "对方")
+            if (
+                item.get("role") == "user" and item.get("address") not in PEER
+                if isinstance(item, dict)
+                else item[0] == "对方"
+            )
         ]
         focus = " ".join(human_context[-4:])
         contextual = bool(
@@ -492,6 +530,11 @@ class Dispatch:
                     for key, val in local.items()
                     if key != "天气" or weather_related
                 }
+            # Share the original reply expiry across queueing, attempts and fallbacks.
+            # A fixed per-attempt cutoff can discard a useful answer mid-generation.
+            remaining = j["expires_at"] - self.now()
+            if remaining <= 1:
+                return Decision("topic_changed", action="stop")
             return (
                 await generate(
                     "group_line",
@@ -501,7 +544,7 @@ class Dispatch:
                         "contribution": contribution,
                         "tone": [t for t in tone if t],
                     },
-                    16,
+                    remaining,
                     cue=cue,
                 )
             )["text"]
@@ -821,8 +864,8 @@ class Dispatch:
                     outcome = Decision("topic_changed", action="stop")
                     return
                 try:
-                    async with asyncio.timeout(remaining):
-                        text = await self._text(j, check, plan)
+                    async with asyncio.timeout(remaining) as budget:
+                        text = await self._text(j, check, plan, budget_until=budget.when())
                 except TimeoutError:
                     outcome = Decision("air_timeout", action="stop")
                     return

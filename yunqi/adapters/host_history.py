@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, timedelta
+from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 from astrbot.api import logger
@@ -154,66 +154,97 @@ class HostHistory:
         return False
 
     async def group_recent(
-        self, platform: str, umo: str, before: int, sender: str, self_id: str = ""
+        self,
+        platform: str,
+        umo: str,
+        before: int,
+        sender: str,
+        self_id: str = "",
+        *,
+        observed: tuple[int, str] | None = None,
     ) -> list[Row]:
-        """Read a small group window anchored to the current host history record."""
-        if not isinstance(before, int) or before <= 0:
+        """Read older messages only when the host anchor belongs to this conversation.
+
+        Passive intake runs before AstrBot assigns its history ID. In that case
+        require a unique match on sender, time and body, never a nickname match.
+        """
+        if not observed and (not isinstance(before, int) or before <= 0):
             return []
         try:
+            if observed and not self.context.get_config(umo).get(
+                "provider_ltm_settings", {}
+            ).get("group_message_history_enable", False):
+                return []
             async with asyncio.timeout(0.4):
                 records = await self.context.message_history_manager.get(
-                    platform_id=platform, user_id=umo, page_size=16
+                    platform_id=platform, user_id=umo, page_size=24
                 )
         except Exception:
             return []
-        anchor = next(
-            (
-                item
-                for item in records
-                if item.id == before
-                and str(item.sender_id or "") == sender
-                and item.platform_id == platform
-                and item.user_id == umo
-            ),
-            None,
-        )
-        if not anchor:
-            return []
-        cutoff = anchor.created_at.replace(tzinfo=UTC) - timedelta(minutes=15)
         result = []
+        anchors = []
         for record in records:
             if (
-                record.id is None
-                or record.id >= before
-                or record.created_at.replace(tzinfo=UTC) < cutoff
+                not isinstance(record.id, int)
                 or record.platform_id != platform
                 or record.user_id != umo
                 or not isinstance(record.content, dict)
                 or record.content.get("type") != "user"
+                or not record.created_at
             ):
                 continue
+            stamp = record.created_at
+            at = int((stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)).timestamp())
             parts = record.content.get("message")
             if not isinstance(parts, list):
                 continue
+            parts = [part for part in parts if isinstance(part, dict)]
             text = " ".join(
                 part["text"]
                 for part in parts
-                if isinstance(part, dict)
-                and part.get("type") == "plain"
-                and isinstance(part.get("text"), str)
+                if part.get("type") == "plain" and isinstance(part.get("text"), str)
             ).strip()
-            if not text or text.startswith("/"):
-                continue
             identity = speaker_identity(record.sender_id, record.sender_name)
-            if "user_id" in identity:
-                result.append(
-                    {
-                        "role": "assistant" if identity["user_id"] == self_id else "user",
-                        "sender": identity,
-                        "text": text[:180],
-                    }
+            user = identity.get("user_id")
+            if user == sender and (
+                (not observed and record.id == before)
+                or (
+                    observed and abs(observed[0] - at) <= 5 and text and text == observed[1]
                 )
-        return result[-8:]
+            ):
+                anchors.append((record.id, at))
+            if not user or text.startswith(("/", "云栖 ", "云笺 ")):
+                continue
+            mentions = [
+                str(part["user_id"])
+                for part in parts
+                if part.get("type") == "at" and part.get("user_id")
+            ][:8]
+            quote = next((part for part in parts if part.get("type") == "reply"), None)
+            if not text and not mentions:
+                continue
+            entry = {
+                "role": "assistant" if user == self_id else "user",
+                "sender": identity,
+                "text": text[:400] if observed else text[:180],
+            }
+            if mentions:
+                entry["mentioned_user_ids"] = mentions
+            if quote:
+                entry["reply_to"] = "片段外"
+                if quote.get("sender_id"):
+                    entry["reply_to_user_id"] = str(quote["sender_id"])
+            if observed:
+                entry.update(at=at, record_id=record.id)
+            result.append((record.id, at, entry))
+        if len(anchors) != 1:
+            return []
+        anchor_id, end = anchors[0]
+        return [
+            entry
+            for ident, at, entry in sorted(result, key=lambda row: row[0])
+            if ident < anchor_id and end - 900 <= at <= end
+        ][-12:]
 
     async def recent(
         self, umo: str, persona: str, *, limit: int = 8, allow_unassigned: bool = False

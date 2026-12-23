@@ -464,6 +464,16 @@ class HostIdentity:
         messages = event.get_messages()
         reply = next((m for m in messages if isinstance(m, Reply)), None)
         mentions = tuple(str(m.qq) for m in messages if isinstance(m, At))
+        text = event.message_str.strip() if text_allowed else ""
+        if text_allowed and group and platform == "aiocqhttp" and mentions:
+            # The adapter renders structured At segments as @name(account).
+            # Keep only the verified segment IDs so the text privacy filter
+            # can still reject unrelated numbers in the actual message.
+            for part in messages:
+                if isinstance(part, At):
+                    text = text.replace(f"@{part.name or ''}({part.qq})", "", 1).strip()
+            if not text and any(user_id not in (mention_id, "all") for user_id in mentions):
+                text = "（提及群友）"
         key = str(event.message_obj.message_id or "")
         fingerprint = digest(
             adapter, account, umo, user, key if key and key != "0" else uid()
@@ -492,7 +502,7 @@ class HostIdentity:
             str(event.get_sender_name() or "")[:100],
             fingerprint,
             clock(),
-            event.message_str.strip()[:1600] if text_allowed else "",
+            text[:1600],
             wake,
             str(reply.sender_id or "") if reply else "",
             mentions,

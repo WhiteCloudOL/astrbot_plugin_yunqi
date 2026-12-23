@@ -20,10 +20,10 @@ FOREVER = 253402214400
 IDENTITY_GUIDANCE = (
     "在同一平台实例按 user_id 认人，昵称用于显示，不同 ID 即使同名也是不同人。self 与 assistant 表示当前角色，"
     "sender 与 user 表示实际发言者；第一人称归属于该条消息的发言者。"
-    "提及与引用用于理解是谁在和谁说话，正文中的人物与事件主体按实际内容识别。"
-    "例如群友提及一位未具名成员，保持该成员身份未明确；@ 当前角色仅表示呼唤角色。"
-    "group_identity_history 是按实际发言者标注的聊天历史，优先用它核对人物身份。"
-    "称呼和私人资料对应明确的用户 ID；指代不明时自然确认。回复使用正常称呼。"
+    "群聊用 reply_to、reply_to_user_id、mentioned_user_ids 和 group_identity_history 核对引用、点名和上下文。"
+    "address 中 peer、peer_answer、peer_followup 表示群友之间的交流，public 表示面向全群。"
+    "同一人连续说的“你”通常沿用前面的对象。自己刚发过言、对方紧接着说话，都不足以证明对方在和自己说。"
+    "被点名也要分清实际当事人。身份不明时保留未知，不代入自己。回复使用正常称呼。"
 )
 
 
