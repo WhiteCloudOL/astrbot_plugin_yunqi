@@ -9,6 +9,7 @@ import io
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,7 +24,7 @@ from ..storage.database import DB, value
 
 _NUMBER = re.compile(r"[1-9][0-9]{0,19}")
 _MAX_BYTES = 256 * 1024
-_TTL = {"login": 2, "name": 1200, "group": 1200, "avatar": 3600}
+_TTL = {"login": 2, "name": 1200, "group": 1200, "avatar": 3600, "owner": 300}
 
 
 def profile_name(raw: Any, account: str) -> str:
@@ -134,6 +135,7 @@ class Directory:
         self.rt = runtime
         self._cache: OrderedDict[tuple, tuple[float, Row]] = OrderedDict()
         self._pending: dict[tuple, asyncio.Task[Row]] = {}
+        self._owner_lookups: set[tuple] = set()
         self._gate = asyncio.Semaphore(3)
         self._pace = asyncio.Lock()
         self._last = 0.0
@@ -202,6 +204,103 @@ class Directory:
         self._cache.move_to_end(key)
         if len(self._cache) > 768:
             self._cache.popitem(last=False)
+
+    def group_owner(self, adapter: str, bot: str, group: str) -> Row:
+        """Read the recent OneBot owner of this exact adapter, bot and group."""
+        key = ("", 0, adapter, bot, "owner", group)
+        cached = self._cache.get(key)
+        return dict(cached[1]) if cached and cached[0] > time.monotonic() else {}
+
+    def observe_group_owner(self, event: Any) -> str:
+        """Use the authenticated OneBot sender role from the current message."""
+        if self._closed or event.get_platform_name() != "aiocqhttp":
+            return ""
+        message = getattr(event, "message_obj", None)
+        raw = getattr(message, "raw_message", None)
+        adapter, bot, group, user = map(
+            str,
+            (
+                event.get_platform_id(),
+                event.get_self_id(),
+                event.get_group_id(),
+                event.get_sender_id(),
+            ),
+        )
+        if not all(_NUMBER.fullmatch(n) for n in (bot, group, user)):
+            return ""
+        if isinstance(raw, Mapping):
+            raw_bot, raw_group, sender = (
+                raw.get("self_id"),
+                raw.get("group_id"),
+                raw.get("sender"),
+            )
+        else:
+            raw_bot, raw_group, sender = (
+                getattr(raw, key, None) for key in ("self_id", "group_id", "sender")
+            )
+        if (
+            str(raw_bot) != bot
+            or str(raw_group) != group
+            or not isinstance(sender, Mapping)
+            or str(sender.get("user_id")) != user
+        ):
+            return ""
+        role = sender.get("role")
+        key = ("", 0, adapter, bot, "owner", group)
+        if role == "owner":
+            self._remember(
+                key,
+                {"user_id": user, "nickname": profile_name(event.get_sender_name(), user)},
+            )
+        elif (
+            role in ("admin", "member")
+            and self.group_owner(adapter, bot, group).get("user_id") == user
+        ):
+            self._cache.pop(key, None)
+        return role if role in ("owner", "admin", "member") else ""
+
+    async def lookup_group_owner(self, event: Any) -> Row:
+        """Resolve a cold owner lookup within the live group request budget."""
+        if self._closed or not self.rt.enabled or event.get_platform_name() != "aiocqhttp":
+            return {}
+        adapter, bot, group = map(
+            str, (event.get_platform_id(), event.get_self_id(), event.get_group_id())
+        )
+        if not _NUMBER.fullmatch(bot) or not _NUMBER.fullmatch(group):
+            return {}
+        key = ("", 0, adapter, bot, "owner", group)
+        cached = self._cache.get(key)
+        if cached and cached[0] > time.monotonic():
+            return dict(cached[1])
+        if key in self._owner_lookups or len(self._owner_lookups) >= 3:
+            return {}
+        self._owner_lookups.add(key)
+        found = {}
+        try:
+            async with asyncio.timeout(0.65), self._gate:
+                data = await event.get_group()
+            owner = str(getattr(data, "group_owner", ""))
+            if str(getattr(data, "group_id", "")) == group and _NUMBER.fullmatch(owner):
+                name = next(
+                    (
+                        member.nickname
+                        for member in (getattr(data, "members", None) or ())
+                        if str(member.user_id) == owner
+                    ),
+                    "",
+                )
+                found = {"user_id": owner, "nickname": profile_name(name, owner)}
+        except Exception as exc:
+            logger.debug("Yunqi OneBot owner unavailable (%s)", type(exc).__name__)
+        finally:
+            self._owner_lookups.discard(key)
+        if self._closed or not self.rt.enabled:
+            return {}
+        # A current sender's owner role may have arrived during the lookup.
+        if self._cache.get(key) is not cached:
+            return self.group_owner(adapter, bot, group)
+        self._remember(key, found)
+        return dict(found)
 
     def observe(self, s: Scope, inc: Incoming, ctx: Access) -> None:
         """Refresh event-provided names without starting any I/O on the chat path.

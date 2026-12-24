@@ -129,7 +129,12 @@ class Runtime:
         self.publisher = Publisher(self.db, self.identity, self.guard)
         self.learning = Learning(self.db, self.providers)
         self.delivery = Delivery(self)
-        self.air = Air(self.db, self.providers, self.delivery.history)
+        self.air = Air(
+            self.db,
+            self.providers,
+            self.delivery.history,
+            group_owner=self.directory.group_owner,
+        )
         self.dispatch = Dispatch(
             self.db,
             self.identity,
@@ -548,6 +553,8 @@ class Runtime:
             if a is None and wake and key[0] and len(self.discovery) < 128:
                 self._miss(key[0], "identity")
             return False
+        if a.platform == "aiocqhttp" and a.group:
+            self.directory.observe_group_owner(event)
         # A consumed slash may have been only the host's conversation prefix.
         if (
             wake

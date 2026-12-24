@@ -556,10 +556,13 @@ def observe_log(c: DB, s: Scope, reason: str, at: int) -> None:
 class Air:
     """Coalesce group turns and keep at most one decision in flight per group."""
 
-    def __init__(self, db: Database, providers: Any, host_history: Any = None):
+    def __init__(
+        self, db: Database, providers: Any, host_history: Any = None, *, group_owner=None
+    ):
         self.host_history = host_history
         self.db = db
         self.providers = providers
+        self.group_owner = group_owner
         self._windows: OrderedDict[tuple, Window] = OrderedDict()
         self._history: OrderedDict[tuple, deque[tuple[Scope, Incoming]]] = OrderedDict()
         self._lines: OrderedDict[tuple[str, int], ReplyEvidence] = OrderedDict()
@@ -1949,6 +1952,18 @@ class Air:
                 summary = "群内正在讨论相关话题。只说一条与角色自身公开经历有关的新补充。"
             else:
                 summary = "群聊正在讨论已设定的兴趣方向：" + "、".join(source["tags"])
+            identity_scope = {
+                "platform": last.target.platform,
+                "platform_instance": last.target.adapter,
+                "group_id": last.group,
+                "self": speaker_identity(last.target.bot_account, last.target.persona_name),
+            }
+            if last.target.platform == "aiocqhttp" and self.group_owner:
+                owner = self.group_owner(
+                    last.target.adapter, last.target.bot_account, last.group
+                )
+                if owner:
+                    identity_scope["group_owner"] = owner
             self._lines[jid, s.generation] = ReplyEvidence(
                 last.at + REPLY_HORIZON,
                 {
@@ -1958,14 +1973,7 @@ class Air:
                     "opening_ref": opening["ref"] if opening else "",
                     "intent": judgment.get("intent", "") if allow_text else "",
                     "opening_job": opening["job_id"] if opening else "",
-                    "identity_scope": {
-                        "platform": last.target.platform,
-                        "platform_instance": last.target.adapter,
-                        "group_id": last.group,
-                        "self": speaker_identity(
-                            last.target.bot_account, last.target.persona_name
-                        ),
-                    },
+                    "identity_scope": identity_scope,
                     "contribution": relevant if source["id"] else "",
                     "tone": tone,
                     "role_state": source.get("role_state", {}),

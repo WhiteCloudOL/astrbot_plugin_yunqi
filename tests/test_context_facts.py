@@ -6,8 +6,9 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
-from astrbot.api.message_components import At, Plain
+from astrbot.api.message_components import At, Plain, Reply
 
+from yunqi.adapters.directory import Directory
 from yunqi.domain.core import Incoming, Target, pack, uid, zone
 from yunqi.domain.persona import persona_context
 from yunqi.domain.settings import Anchor, Relation, Rules, WorldConfig
@@ -408,7 +409,8 @@ def test_user_identity_follows_account_across_nickname_changes(chat):
     assert "不同 ID 即使同名" in injected
 
 
-def test_native_group_reply_identifies_current_sender_without_recording_intake():
+@pytest.mark.asyncio
+async def test_native_group_reply_identifies_current_sender_without_recording_intake():
     extras = {}
     event = SimpleNamespace(
         unified_msg_origin="local:GroupMessage:group",
@@ -427,8 +429,8 @@ def test_native_group_reply_identifies_current_sender_without_recording_intake()
         enabled=True, context=SimpleNamespace(get_config=lambda _: {"plugin_set": ["*"]})
     )
     request = SimpleNamespace(extra_user_content_parts=[])
-    attach_group_identity(runtime, event, request)
-    attach_group_identity(runtime, event, request)
+    await attach_group_identity(runtime, event, request)
+    await attach_group_identity(runtime, event, request)
     assert len(request.extra_user_content_parts) == 1
     part = request.extra_user_content_parts[0]
     context = json.loads(part.text.splitlines()[-1])
@@ -436,3 +438,67 @@ def test_native_group_reply_identifies_current_sender_without_recording_intake()
     assert context["sender"]["user_id"] == "group-notifier"
     assert context["mentioned_users"] == [{"user_id": "bot"}]
     assert part._no_save
+
+
+@pytest.mark.asyncio
+async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_other_bots():
+    extras = {}
+    runtime = SimpleNamespace(
+        enabled=True, context=SimpleNamespace(get_config=lambda _: {"plugin_set": ["*"]})
+    )
+    runtime.directory = Directory(runtime)
+    lookups = []
+
+    async def group():
+        lookups.append(True)
+        return SimpleNamespace(
+            group_id="200",
+            group_owner="101",
+            members=[SimpleNamespace(user_id="101", nickname="同名")],
+        )
+
+    event = SimpleNamespace(
+        unified_msg_origin="local:GroupMessage:200",
+        get_group_id=lambda: "200",
+        get_group=group,
+        is_stopped=lambda: False,
+        get_extra=extras.get,
+        set_extra=extras.__setitem__,
+        get_messages=lambda: [
+            Reply(id="42", sender_id="300", chain=[Plain("这只是上一轮的设定")]),
+            Plain("群主是谁？"),
+        ],
+        get_platform_name=lambda: "aiocqhttp",
+        get_platform_id=lambda: "local",
+        get_self_id=lambda: "300",
+        get_sender_id=lambda: "102",
+        get_sender_name=lambda: "同名",
+        message_obj=SimpleNamespace(
+            raw_message={
+                "self_id": 300,
+                "group_id": 200,
+                "sender": {"user_id": 102, "role": "member"},
+            }
+        ),
+    )
+    req = SimpleNamespace(
+        extra_user_content_parts=[SimpleNamespace(text="云栖本轮参考资料")]
+    )
+    await attach_group_identity(runtime, event, req)
+    part = req.extra_user_content_parts[-1]
+    result = json.loads(part.text.splitlines()[-1])
+    assert result["group_owner"] == {"user_id": "101", "nickname": "同名"}
+    assert result["sender_is_group_owner"] is False
+    assert result["sender"]["group_role"] == "member"
+    assert result["quoted_message"]["role"] == "assistant"
+    assert result["quoted_message"]["text"] == "这只是上一轮的设定"
+    assert part._no_save
+    assert await runtime.directory.lookup_group_owner(event) == result["group_owner"]
+    assert len(lookups) == 1
+    assert not runtime.directory.group_owner("local", "301", "200")
+    assert not runtime.directory.group_owner("local", "300", "201")
+
+    event.get_sender_id = lambda: "101"
+    event.message_obj.raw_message["sender"] = {"user_id": 101, "role": "owner"}
+    assert runtime.directory.observe_group_owner(event) == "owner"
+    assert runtime.directory.group_owner("local", "300", "200")["user_id"] == "101"

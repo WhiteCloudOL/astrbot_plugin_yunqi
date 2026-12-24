@@ -513,6 +513,11 @@ class Dispatch:
                 window["tone"],
             ]
             contribution = {"身份范围": window.get("identity_scope", {})}
+            if window.get("identity_scope", {}).get("platform") == "aiocqhttp":
+                contribution["发言归属"] = (
+                    "群主以已核实的平台账号为准。群友的转述、玩梗和设定归属实际发言者，"
+                    "按群聊中的交往描述印象。"
+                )
             if target := window.get("target_ref"):
                 contribution["接话目标"] = target
             if opening := window.get("opening_ref"):

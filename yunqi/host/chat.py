@@ -37,13 +37,23 @@ from . import plugin_allowed, presentation
 FRAGMENTS = "yunqi.fragments.v1"
 CLAIM = "yunqi.chat.claim.v1"
 GROUP_IDENTITY = "yunqi.chat.group_identity.v1"
+GROUP_ROLE = re.compile(r"群主|群管理员")
+GROUP_CORRECTION = re.compile(
+    r"(?:你)?(?:是不是|是否|可能)?(?:记错|说错)(?:了|吗|吧)?|"
+    r"(?:这|那|完全|一点都|全都|都)?不对(?:啊|吧|呀|呢|哦)?|答非所问"
+)
+ONEBOT_GUIDANCE = (
+    "群主和当前发言者以 OneBot 账号与角色为准。直接引用优先于旧记忆，"
+    "发言、转述和玩梗只代表当事人说过的话。按实际来往描述印象，头像和创作设定不代表真人长相。"
+    "遇到质疑先核对被引用的消息及上文，发现未经确认的说法就更正。"
+)
 IMMEDIATE = re.compile(
     r"[?？\n/]|请|帮|如何|怎么|啥|什么|这样吗|谁|哪|为什么|吗|呢|求|急|马上|救|不要|别再|停止|不同意|确认|取消|记得|约定|提醒"
 )
 
 
-def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
-    """Supply current-message identities when native chat has no Yunqi context block."""
+async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
+    """Attach native group identities and verified OneBot reply context once."""
     if (
         not rt.enabled
         or event.is_stopped()
@@ -58,15 +68,20 @@ def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
     ):
         return
     existing = req.extra_user_content_parts or []
-    if any(
+    already = any(
         str(
             part.get("text", "") if isinstance(part, dict) else getattr(part, "text", "")
         ).startswith("云栖本轮参考资料")
         for part in existing
-    ):
+    )
+    onebot = event.get_platform_name() == "aiocqhttp"
+    if already and not onebot:
         event.set_extra(GROUP_IDENTITY, True)
         return
     parts = event.get_messages() or []
+    quoted = next((part for part in parts if isinstance(part, Reply)), None)
+    text = "".join(part.text for part in parts if isinstance(part, Plain))
+    compact = re.sub(r"[\W_]+", "", text)
     identity = {
         "platform": event.get_platform_name(),
         "platform_instance": event.get_platform_id(),
@@ -76,12 +91,68 @@ def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
             speaker_identity(part.qq, None) for part in parts if isinstance(part, At)
         ][:8],
     }
-    if quoted := next((part for part in parts if isinstance(part, Reply)), None):
+    if quoted:
         identity["quoted_sender"] = speaker_identity(quoted.sender_id, None)
+    guidance = IDENTITY_GUIDANCE
+    if onebot:
+        role = rt.directory.observe_group_owner(event)
+        about_role = bool(GROUP_ROLE.search(text))
+        if already and not (quoted or about_role or role == "owner"):
+            event.set_extra(GROUP_IDENTITY, True)
+            return
+        identity["group_id"] = str(event.get_group_id())
+        if role:
+            identity["sender"]["group_role"] = role
+        owner = rt.directory.group_owner(
+            str(event.get_platform_id()), str(event.get_self_id()), identity["group_id"]
+        )
+        if not owner and about_role:
+            owner = await rt.directory.lookup_group_owner(event)
+        if owner:
+            identity["group_owner"] = owner
+            identity["sender_is_group_owner"] = owner["user_id"] == str(
+                event.get_sender_id()
+            )
+        guidance += ONEBOT_GUIDANCE
+        if quoted and identity["quoted_sender"].get("user_id"):
+            body = "".join(
+                part.text for part in (quoted.chain or ()) if isinstance(part, Plain)
+            ).strip()
+            if body and not SENSITIVE.search(body):
+                own = str(quoted.sender_id) == str(event.get_self_id())
+                identity["quoted_message"] = {
+                    "sender": speaker_identity(quoted.sender_id, quoted.sender_nickname),
+                    "role": "assistant" if own else "user",
+                    "text": body[:480],
+                }
+                turn = event.get_extra(TURN)
+                if (
+                    own
+                    and (not compact or GROUP_CORRECTION.fullmatch(compact))
+                    and isinstance(turn, Turn)
+                ):
+                    try:
+                        async with asyncio.timeout(0.25):
+                            recent = await rt.delivery.history.recent(
+                                turn.scope.umo,
+                                event.get_extra("_trace_persona_id") or "",
+                                limit=8,
+                            )
+                    except TimeoutError:
+                        recent = []
+                    matches = [n for n, item in enumerate(recent) if item == ("角色", body)]
+                    if len(matches) == 1:
+                        prior = [
+                            value for who, value in recent[: matches[0]] if who == "角色"
+                        ]
+                        if prior:
+                            identity["earlier_assistant_replies"] = prior[-2:]
+    if not rt.enabled or event.is_stopped():
+        return
     req.extra_user_content_parts = [
-        *existing,
+        *(req.extra_user_content_parts or ()),
         TextPart(
-            text="云栖本轮身份定位\n" + IDENTITY_GUIDANCE + "\n" + pack(identity)
+            text="云栖本轮身份定位\n" + guidance + "\n" + pack(identity)
         ).mark_as_temp(),
     ]
     event.set_extra(GROUP_IDENTITY, True)
@@ -267,6 +338,15 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
         and ctx.allows("memory")
         and turn.stage not in ("closing", "repair")
         and not SENSITIVE.search(i.text)
+        and not (
+            s.group
+            and i.target.platform == "aiocqhttp"
+            and (
+                GROUP_CORRECTION.fullmatch(re.sub(r"[\W_]+", "", i.text))
+                or GROUP_ROLE.search(i.text)
+                and re.search(r"印象|形象|长相|长什么样|是谁|哪个|哪位", i.text)
+            )
+        )
     ):
         # The provider's normal recall already handles general semantic search.
         # Supplement a missed recall using a short literal conversation cue.
