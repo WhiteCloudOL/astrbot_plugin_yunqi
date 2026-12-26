@@ -416,24 +416,21 @@ class Providers:
             since = time.monotonic()
             result = None
             error = ""
+            until = loop.time() + deadline
+            if budget_until is not None:
+                until = min(until, budget_until)
+            attempt = asyncio.timeout_at(until)
             try:
-                timeout = (
-                    min(deadline, max(0, budget_until - loop.time()))
-                    if budget_until is not None
-                    else deadline
-                )
-                async with asyncio.timeout(timeout):
+                async with attempt:
                     response = await operation()
                 result = measure(response)
                 if validate:
                     validate(response)
                 return response
             except asyncio.CancelledError:
-                error = (
-                    "timeout"
-                    if budget_until is not None and loop.time() >= budget_until
-                    else "cancelled"
-                )
+                # Shared deadlines can cancel both nested scopes one clock
+                # tick early. The outer scope then owns the TimeoutError.
+                error = "timeout" if attempt.expired() else "cancelled"
                 raise
             except Problem as exc:
                 error = clean_output.diagnose(exc)
