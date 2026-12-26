@@ -117,7 +117,7 @@ def profile_context(
         not group
         and not member
         and profile.get("birthday")
-        and "生日" in focus
+        and re.search(r"我(?:自己|本人|今年|明年)?的?生日|\bmy birthday\b", focus, re.I)
         and remaining > 0
     ):
         result["本人填写的生日"] = str(profile["birthday"])[: min(remaining, 120)]

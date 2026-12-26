@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from yunqi.domain.core import Incoming, Problem, Target, uid, zone
+from yunqi.domain.core import Incoming, Problem, Target, pack, uid, zone
 from yunqi.domain.decisions import assess, job_row
 from yunqi.domain.outputs import Outcome
 from yunqi.domain.policy import access, address
-from yunqi.domain.settings import Address, Permission, Relation
+from yunqi.domain.settings import Address, Permission, Profile, Relation, WorldConfig
 from yunqi.jobs import leases
 from yunqi.services import (
     bindings,
@@ -113,6 +113,92 @@ def test_scoped_preferences_and_member_refusal(world):
     turn = conversation.prepare(c, s, a, Prompts())
     assert turn.payload["address"] == "甲组同学"
     assert "私下的昵称" not in str(turn.payload)
+    switched = replace(a, target=replace(a.target, persona_key="other", persona_name="月"))
+    assert conversation.prepare(c, s, switched, Prompts()) is None
+
+
+def test_group_keeps_role_facts_and_voice_without_private_examples(world):
+    """Preserve group-safe examples and omit the private section on every chat path."""
+    c, w = world
+    cfg = WorldConfig(
+        birthday="2000-12-18",
+        examples="听风吧！\n私聊专属称呼：\n1. 小熊，睡前再讲一页吧",
+        voice="说话轻快",
+        persona_hint=True,
+    )
+    c.execute(
+        "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(cfg.model_dump()), w)
+    )
+    prompts = Prompts()
+    for text in ("你的生日是今天几号？", "帮我调试代码"):
+        scope, inc = receive(c, text, group="甲")
+        turn = conversation.prepare(c, scope, inc, prompts)
+        body = conversation.inject(c, turn, "host", "model", NOON)
+        assert cfg.voice in body and "听风吧" in body and "小熊" not in body
+        if turn.stage == "task":
+            assert cfg.birthday not in body and "角色生日" not in body
+        else:
+            assert cfg.birthday in body and "角色生日" in body
+
+
+def test_questions_about_other_people_do_not_load_role_answers(world):
+    """Distinguish the account, the role and a third person referenced in a group."""
+    c, w = world
+    cfg = WorldConfig(birthday="2000-12-18", age="二十一岁", voice="自然口语")
+    c.execute(
+        "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(cfg.model_dump()), w)
+    )
+    scope, _ = receive(c)
+    friend = Profile(birthday="2002-03-04", language="闽南话")
+    people.edit(c, w, people.Edit(contact=scope.subject, revision=1, profile=friend), NOON)
+    prompts = Prompts()
+    role = conversation.prepare(c, *receive(c, "你生日是几月几号？"), prompts)
+    assert cfg.birthday in str(role.payload) and friend.birthday not in str(role.payload)
+    assert str(role.payload["style"]).count(friend.language) == 1
+    user = conversation.prepare(c, *receive(c, "我自己的生日是几月几号？"), prompts)
+    assert friend.birthday in str(user.payload) and "角色生日" not in str(user.payload)
+    life.event(
+        c,
+        w,
+        life.Event(
+            title="看公开展览",
+            start=NOON - 60,
+            end=NOON + 300,
+            status="ongoing",
+            visibility="public",
+        ),
+        NOON,
+    )
+    scope, inc = receive(c, "你多大了，现在在干嘛？", group="甲")
+    peer = conversation.prepare(c, scope, replace(inc, mentions=("two",)), prompts)
+    assert cfg.voice in str(peer.payload)
+    assert cfg.age not in str(peer.payload) and "看公开展览" not in str(peer.payload)
+    direct = conversation.prepare(c, scope, inc, prompts)
+    assert direct.payload["role_facts"]["age"] == cfg.age
+    assert direct.payload["life"]["activity"] == "看公开展览"
+    assert (
+        "role_facts"
+        not in conversation.prepare(c, *receive(c, "你知道她今年几岁吗？"), prompts).payload
+    )
+
+
+def test_new_question_after_a_farewell_uses_only_the_requested_day(world):
+    """A conversation can continue after a closing phrase without a topic change."""
+    c, w = world
+    prompts = Prompts()
+    life.event(
+        c,
+        w,
+        life.Event(title="练习口琴", start=NOON - 60, end=NOON + 300, status="ongoing"),
+        NOON,
+    )
+    life.event(c, w, life.Event(title="取画", start=NOON + 86400, end=NOON + 86500), NOON)
+    turn = conversation.prepare(c, *receive(c, "知道了，明天有什么安排？"), prompts)
+    assert "取画" in str(turn.payload) and "练习口琴" not in str(turn.payload)
+    for text in ("昨天有什么安排？", "后天你在做什么？"):
+        body = str(conversation.prepare(c, *receive(c, text), prompts).payload)
+        assert "取画" not in body and "练习口琴" not in body
+    assert conversation.stage_for("我先睡啦，晚安！") == "closing"
 
 
 def test_rescheduled_activity_waits_for_material_and_hands_off(world):

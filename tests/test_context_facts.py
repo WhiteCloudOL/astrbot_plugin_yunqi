@@ -370,6 +370,22 @@ def test_followup_requires_confirmed_history_and_tracks_a_new_step(chat):
     assert "life" not in ask("后来呢？").payload
 
 
+def test_completed_activity_deduplicates_only_the_same_timeline_entry():
+    """A repeated title on another day must not suppress a local outcome."""
+    life = dict(
+        stage="finished",
+        activity="磨杯子",
+        fact="蓝色釉面",
+        when="2026-12-20 10:00 至 11:00",
+    )
+    payload = {"life": life}
+    block = "【角色自身生活事实（source_kind=partner_role_life）】\n- 2026-12-19T11:00+08:00 event：磨杯子 蓝色釉面"
+    prune_duplicates(payload, (block,))
+    assert life["fact"] == "蓝色釉面"
+    prune_duplicates(payload, (block.replace("12-19", "12-20"),))
+    assert "fact" not in life and "activity" not in life and life["when"].endswith("11:00")
+
+
 def test_user_identity_follows_account_across_nickname_changes(chat):
     """Different accounts with the same name must not inherit each other's profile."""
     c, _, _ = chat
@@ -441,7 +457,10 @@ async def test_native_group_reply_identifies_current_sender_without_recording_in
 
 
 @pytest.mark.asyncio
-async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_other_bots():
+@pytest.mark.parametrize("ambiguous_quote", [False, True])
+async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_other_bots(
+    ambiguous_quote,
+):
     extras = {}
     runtime = SimpleNamespace(
         enabled=True, context=SimpleNamespace(get_config=lambda _: {"plugin_set": ["*"]})
@@ -482,8 +501,32 @@ async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_oth
         ),
     )
     req = SimpleNamespace(
-        extra_user_content_parts=[SimpleNamespace(text="云栖本轮参考资料")]
+        extra_user_content_parts=[SimpleNamespace(text="云栖本轮参考资料")],
+        contexts=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "她参加了群里的故事接龙吗 [MSG_ID:-104532879]",
+                    },
+                    {"type": "text", "text": "不相关的旧记忆", "_no_save": True},
+                ],
+            },
+            {"role": "assistant", "content": "大家在讨论原创角色"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "think", "think": "internal"},
+                    {"type": "text", "text": "这只是上一轮的设定"},
+                ],
+            },
+            {"role": "user", "content": "在引用之后的其他话题"},
+        ],
     )
+    if ambiguous_quote:
+        req.contexts.append({"role": "assistant", "content": "这只是上一轮的设定"})
+    original_history = json.dumps(req.contexts)
     await attach_group_identity(runtime, event, req)
     part = req.extra_user_content_parts[-1]
     result = json.loads(part.text.splitlines()[-1])
@@ -492,6 +535,14 @@ async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_oth
     assert result["sender"]["group_role"] == "member"
     assert result["quoted_message"]["role"] == "assistant"
     assert result["quoted_message"]["text"] == "这只是上一轮的设定"
+    if ambiguous_quote:
+        assert "dialogue_before_quote" not in result
+    else:
+        assert result["dialogue_before_quote"] == [
+            {"role": "user", "text": "她参加了群里的故事接龙吗"},
+            {"role": "assistant", "text": "大家在讨论原创角色"},
+        ]
+    assert json.dumps(req.contexts) == original_history
     assert part._no_save
     assert await runtime.directory.lookup_group_owner(event) == result["group_owner"]
     assert len(lookups) == 1

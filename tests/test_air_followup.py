@@ -5,7 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
-from yunqi.domain.core import Incoming, Scope, Target, pack, uid, zone
+from yunqi.domain.core import Incoming, Scope, Target, digest, pack, uid, zone
 from yunqi.jobs import leases
 from yunqi.jobs.dispatch import Dispatch
 from yunqi.services import (
@@ -83,6 +83,41 @@ def test_continuous_group_traffic_waits_for_a_pause():
     assert [m.text for m in list(follow.parts)[-2:]] == [inc.text, "哈哈"]
     assert window.parts[-1] == inc
     service.release(follow)
+
+
+def test_onebot_recall_does_not_reappear_in_a_queued_group_turn():
+    """A withdrawal can arrive before the original leaves the intake queue."""
+    tick = 1
+    service = air.Air(None, None, generation=lambda *_: tick)
+    target = Target("demo", "aiocqhttp", "bot", "login", "stable", "云")
+    scope = Scope(
+        "w", 1, "room", "group", "member", "person", "g", "bot:GroupMessage:g", 1, 0, 100
+    )
+    msg = Incoming(
+        target,
+        scope.umo,
+        "alice",
+        "",
+        "g",
+        "",
+        digest("bot", "login", scope.umo, "alice", "-42"),
+        100,
+        "大家有什么推荐吗？",
+        wake=False,
+    )
+    service.feed(scope, msg, 3, tick=tick)
+    (pending,) = service.take(103)
+    tick = 2
+    service.retract("bot", "login", "g", "alice", "-42", tick)
+    service.feed(scope, msg, 3, tick=1)
+    tick = 3
+    new = replace(msg, fingerprint=uid(), at=105, text="换个话题")
+    service.feed(replace(scope, generation=2, at=105), new, 3, tick=tick)
+    service.release(pending)
+    (window,) = service.take(108)
+    assert list(window.parts) == [new]
+    assert [item for _, item in service._history["w", "room", scope.umo]] == [new]
+    service.release(window)
 
 
 def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
@@ -317,12 +352,13 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
 
     async def run():
         await db.open()
-        service = air.Air(db, SimpleNamespace(run=generate))
+        tick = 1
+        service = air.Air(db, SimpleNamespace(run=generate), generation=lambda *_: tick)
 
         async def receive(user, text, at):
             inc = incoming(user, text, at)
             scope = await db.write(lambda c: people.ingest(c, inc, observing=True))
-            service.feed(scope, inc, 3)
+            service.feed(scope, inc, 3, tick=tick)
 
         async def evaluate():
             await service.evaluate(
@@ -355,6 +391,9 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
             job = await db.write(lambda c: leases.claim(c, w, due[0][1], now))
             assert not job["event_id"] and job["topic"] == "拍照"
             assert await db.read(lambda c: service.valid(c, job, now))
+            # A new arrival may still be waiting to enter the database.
+            tick += 1
+            assert not await db.read(lambda c: service.valid(c, job, now))
         finally:
             service.clear()
             await db.close()
@@ -440,6 +479,10 @@ def test_local_group_triggers_work_with_air_off_without_disclosing_messages(
                 ("profile-interest", "最近发现摄影构图很有意思", "摄影"),
                 ("profile-like", "我最近开始听古典音乐", "古典音乐"),
                 ("passing", "云仔正在整理东西", ""),
+                ("reported", "他刚说：云仔，在吗？", ""),
+                ("visit", "小云来过这里吗？", ""),
+                ("indirect", "我去问问云仔", ""),
+                ("call", "呼叫小云", "呼唤角色"),
             ):
                 s = await db.write(lambda c, group=group: seed(c, group))
                 assert {"adapter": target.adapter, "group_id": group} in await db.read(
@@ -900,6 +943,79 @@ def test_group_opening_prefers_recent_public_conversation_and_contextual_weather
     asyncio.run(exercise())
 
 
+def test_group_target_keeps_personal_limits_after_an_interjection(tmp_path, monkeypatch):
+    """A reaction from a different member cannot lift the questioner's daily cap."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    question = Incoming(
+        target,
+        "bot:GroupMessage:g",
+        "one",
+        "",
+        "g",
+        "",
+        uid(),
+        now - 8,
+        "大家知道哪里可以买到好用的帐篷吗？",
+        wake=False,
+    )
+
+    async def judge(world, slot, data, **kwargs):
+        return {
+            "action": "reply",
+            "reason": "open_invitation",
+            "ref": "m0",
+            "tone": "light",
+        }
+
+    async def exercise():
+        await db.open()
+        service = air.Air(db, SimpleNamespace(run=judge))
+        try:
+            world = await db.write(
+                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+            )
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (pack({"rules": {"air": "natural"}}), world),
+                )
+            )
+            previous = replace(question, fingerprint=uid(), wake=True, at=now - 60)
+            first = await db.write(lambda c: people.ingest(c, previous))
+            await db.write(
+                lambda c: people.edit(
+                    c,
+                    world,
+                    people.Edit.model_validate(
+                        {"contact": first.member, "revision": 1, "rules": {"air_daily": 0}}
+                    ),
+                    now - 50,
+                )
+            )
+            for msg in (
+                question,
+                replace(question, user="two", text="哈哈", at=now - 4, fingerprint=uid()),
+            ):
+                scope = await db.write(
+                    lambda c, msg=msg: people.ingest(c, msg, observing=True)
+                )
+                service.feed(scope, msg, 3)
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert not await db.read(lambda c: value(c, "SELECT count(*) FROM candidate"))
+            assert (
+                await db.read(lambda c: value(c, "SELECT reason FROM observation"))
+                == "daily_cap"
+            )
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())
+
+
 def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, monkeypatch):
     """A third party keeps the floor across windows, until a new public invitation."""
     now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
@@ -932,6 +1048,8 @@ def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, mon
             )
             for group, first, follow in (
                 ("age", "？", "18么"),
+                ("mentioned", "消息", "大家说的那件事你知道吗？"),
+                ("quoted", "消息", "谁知道你原本说了什么？"),
                 ("phone", "手机坏了", "只能等修好发给你了"),
             ):
                 anchor = Incoming(
@@ -976,9 +1094,9 @@ def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, mon
                         at=now - offset,
                         text=text,
                         wake=False,
-                        quoted=False,
-                        reply_to="",
-                        mentions=(),
+                        quoted=group == "quoted",
+                        reply_to="bob" if group == "quoted" else "",
+                        mentions=("bob",) if group == "mentioned" else (),
                     )
                     scope = await db.write(
                         lambda c, message=message: people.ingest(c, message, observing=True)
@@ -1102,7 +1220,13 @@ def test_sparse_group_window_recovers_verified_peer_without_leaking_other_histor
                 await db.read(lambda c: value(c, "SELECT reason FROM observation"))
                 == "pair_chat"
             )
+            enabled = host.get_config
             host.get_config = lambda _: {}
+            assert not await service.earlier_turns(
+                world, scope.audience, umo, scope.epoch, now
+            )
+            host.get_config = enabled
+            service.retract("bot", "login", "room", "alice", "-32", 1)
             assert not await service.earlier_turns(
                 world, scope.audience, umo, scope.epoch, now
             )

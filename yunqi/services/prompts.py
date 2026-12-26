@@ -88,7 +88,8 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
         Role material without personal address sections or contact identifiers.
     """
     private = re.compile(
-        r"主人|亲密关系|用户关系|人物关系|特殊称呼|专属称呼|私聊|联系人|真实姓名|群号|账号|密码|密钥|家庭住址|手机号|用户ID|owner|private",
+        r"主人|亲密关系|用户关系|人物关系|特殊称呼|专属称呼|私聊|联系人|真实姓名|群号|账号|密码|密钥|"
+        r"家庭住址|常住地|手机号|用户ID|表达示例|对话示例|owner|private|home address",
         re.I,
     )
     sections = re.compile(r"^\s*(?:#{1,6}\s+|【|\[|[一二三四五六七八九十\d]+[.、．])")
@@ -103,23 +104,33 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
         line = raw.strip()
         if not line:
             continue
-        if sections.match(line):
-            hidden = bool(
-                private.search(line)
-                or re.search(r"关系|示例|样例|对话记录|输出格式|举例", line)
-            )
+        sensitive = private.search(line)
+        trait = traits.search(line)
+        heading = sensitive or re.search(r"关系|示例|样例|对话记录|输出格式|举例", line)
+        # Numbered examples and delivery annotations inside a private section
+        # are still private. Resume only at an actual section or trait label.
+        label = re.fullmatch(r"[^:：]{1,36}[:：]", line)
+        if heading and (sections.match(line) or label):
+            hidden = True
+        elif (
+            (label and trait)
+            or (traits.match(line) and re.match(r"^[^:：]{1,12}[:：]", line))
+            or re.match(r"^(?:#{1,6}\s+|【[^】]+】$|\[[^\]]+\]$)", line)
+        ):
+            hidden = False
         if (
             hidden
-            or private.search(line)
+            or sensitive
+            or line.endswith((":", "："))
             or re.search(r"\d{5,}|@|https?://|<[^>]+>|(?:sk|key)-\w+", line, re.I)
         ):
             continue
-        if len(line) < 5 or any(
-            line.startswith(p) for p in ("用户：", "用户:", "user:", "assistant:")
+        if not any(ch.isalpha() for ch in line) or re.match(
+            r"^(?:用户|助手|user|assistant)\s*[:：]", line, re.I
         ):
             continue
         lines.append(line)
-        if traits.search(line):
+        if trait:
             preferred.append(line)
     stable = (preferred or lines) if brief else lines
     return "\n".join((name, *dict.fromkeys(stable))).strip()[: (760 if brief else 1800)]
@@ -148,6 +159,26 @@ def prune_duplicates(payload: Row, existing: tuple[str, ...]) -> None:
         return bool(text) and any(
             text == block or (len(text) >= 8 and text in block) for block in existing
         )
+
+    # Keep the local time span and any outfit or progress details. Suppress
+    # only a completed event already supplied by the role's own timeline.
+    life = payload.get("life")
+    if isinstance(life, dict) and life.get("stage") == "finished" and life.get("activity"):
+        title = life["activity"]
+        fact = life.get("fact") or f"我完成了活动「{title}」。"
+        start, _, end = life.get("when", "").partition(" 至 ")
+        if len(end) == 5:
+            end = start[:10] + " " + end
+        stamp = end.replace(" ", "T")
+        if stamp and any(
+            line.startswith(f"- {stamp}") and f" event：{title} {fact}" in line
+            for block in existing
+            if "source_kind=partner_role_life" in block
+            for line in block.splitlines()
+        ):
+            life.pop("activity")
+            life.pop("fact", None)
+            life["progress"] = "对应角色生活事实中该时段结束的活动"
 
     for key in ("style", "tone", "book", "expression", "shared_topics", "memory"):
         items = payload.get(key)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -18,6 +19,7 @@ from ..domain.core import (
     Problem,
     Row,
     Scope,
+    Target,
     clock,
     digest,
     normalize,
@@ -325,12 +327,13 @@ def _called(text: str, names: list[str]) -> bool:
         if not name:
             continue
         word = re.escape(name)
+        # Require a new clause. A colon often introduces reported speech,
+        # and an embedded "问问小云" can describe a plan to ask someone later.
         if re.search(
-            rf"(?:^|[\s，,。！!？?：:]){word}(?:$|[\s，,。！!？?：:]|你|在吗|在不在|来|帮|觉得|看看|说说|知道|会不会|能不能|怎么|呢|呀|啊)",
+            rf"(?:^|[,。!?]\s*)(?:(?:呼叫|问问|快来|你好|嗨|嘿|喂|hi\b|hello\b)\s*)?{word}"
+            r"(?:$|[\s,。!?~]|你|在吗|在不在|来(?:一下|帮|看看|说说)|帮(?:我|忙|个)|"
+            r"觉得|看看|说说|知道.{0,30}(?:吗|么|\?)|会不会|能不能|怎么|呢|呀|啊)",
             body,
-        ) or (
-            len(name) > 1
-            and re.search(rf"(?:呼叫|喊|问问|快来){word}(?:$|[^a-z0-9])", body)
         ):
             return True
     return False
@@ -530,8 +533,14 @@ class Window:
     start: int
     due: int
     scope: Scope
+    tick: int = 0
     parts: deque[Incoming] = field(default_factory=lambda: deque(maxlen=12))
-    members: deque[str] = field(default_factory=lambda: deque(maxlen=12))
+    scopes: deque[Scope] = field(default_factory=lambda: deque(maxlen=12))
+
+    @property
+    def members(self) -> tuple[str, ...]:
+        """Pair each profile-learning sample with its verified membership."""
+        return tuple(scope.subject for scope in self.scopes)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -543,6 +552,7 @@ class ReplyEvidence:
     includes_text: bool
     event_id: str
     revision: int
+    tick: int
 
 
 def observe_log(c: DB, s: Scope, reason: str, at: int) -> None:
@@ -557,17 +567,77 @@ class Air:
     """Coalesce group turns and keep at most one decision in flight per group."""
 
     def __init__(
-        self, db: Database, providers: Any, host_history: Any = None, *, group_owner=None
+        self,
+        db: Database,
+        providers: Any,
+        host_history: Any = None,
+        *,
+        group_owner=None,
+        generation: Callable[[str, str], int] | None = None,
     ):
         self.host_history = host_history
         self.db = db
         self.providers = providers
         self.group_owner = group_owner
+        self.generation = generation
         self._windows: OrderedDict[tuple, Window] = OrderedDict()
         self._history: OrderedDict[tuple, deque[tuple[Scope, Incoming]]] = OrderedDict()
         self._lines: OrderedDict[tuple[str, int], ReplyEvidence] = OrderedDict()
         self._reviews: dict[tuple[str, str], asyncio.Task] = {}
         self._claimed: dict[tuple[str, str], Window] = {}
+        self._recalls: OrderedDict[tuple[str, str, str], tuple[int, int]] = OrderedDict()
+
+    def _current(self, item: Window | ReplyEvidence) -> bool:
+        # A command, withdrawal or queued group arrival can supersede the
+        # turn before a database generation has been written.
+        scope = item.scope
+        return (
+            self.generation is None or self.generation(scope.umo, scope.group) == item.tick
+        )
+
+    def last_recall(self, target: Target, group: str) -> tuple[int, int]:
+        """Return the local withdrawal timestamp and arrival sequence for this login."""
+        return self._recalls.get((target.adapter, target.bot_account, group), (0, -1))
+
+    def retract(
+        self,
+        adapter: str,
+        account: str,
+        group: str,
+        sender: str,
+        message_id: str,
+        tick: int,
+    ) -> None:
+        """Remove a withdrawn OneBot message and fence off older queued turns.
+
+        Args:
+            adapter: Verified platform instance.
+            account: Current bot login.
+            group: Original group, shared across isolated session origins.
+            sender: Author reported by the platform.
+            message_id: Withdrawn message ID, including negative IDs.
+            tick: Arrival sequence of the notice.
+        """
+        if not sender or not message_id:
+            return
+        route = (adapter, account, group)
+        self._recalls[route] = (clock(), tick)
+        self._recalls.move_to_end(route)
+        if len(self._recalls) > 256:
+            self._recalls.popitem(last=False)
+        for key, history in list(self._history.items()):
+            last = history[-1][1]
+            if (last.target.adapter, last.target.bot_account, last.group) != route:
+                continue
+            withdrawn = digest(adapter, account, last.umo, sender, message_id)
+            kept = deque(
+                ((s, m) for s, m in history if m.fingerprint != withdrawn),
+                maxlen=history.maxlen,
+            )
+            if kept:
+                self._history[key] = kept
+            else:
+                self._history.pop(key)
 
     def clear(self, world: str = "") -> None:
         """Drop transient evidence on opt-out or binding changes."""
@@ -594,7 +664,11 @@ class Air:
     def line(self, jid: str, generation: int) -> Row | None:
         """Only return a still-fresh thread for the originally scheduled reply."""
         entry = self._lines.get((jid, generation))
-        return entry.data if entry and entry.expires > clock() else None
+        return (
+            entry.data
+            if entry and entry.expires > clock() and self._current(entry)
+            else None
+        )
 
     @staticmethod
     def _speaker(
@@ -669,6 +743,7 @@ class Air:
         return bool(
             entry
             and entry.expires > now
+            and self._current(entry)
             and entry.scope.world == j["world_id"]
             and entry.scope.audience == j["audience_id"]
             and entry.scope.epoch == j["epoch"]
@@ -697,9 +772,13 @@ class Air:
                     c, entry.scope, entry.members, now, model=entry.includes_text
                 )
             )
+            and (fresh := access(c, j["world_id"], j["contact_id"], now)).contact[
+                "generation"
+            ]
+            == entry.scope.generation
             and not self._gate(
                 c,
-                access(c, j["world_id"], j["contact_id"], now),
+                fresh,
                 speaker,
                 now,
                 j["id"],
@@ -807,11 +886,15 @@ class Air:
 
         def approved(c: DB):
             result = []
+            # Native platform history does not preserve the original message
+            # ID. Never restore pre-withdrawal text from that fallback.
+            cutoff, _ = self.last_recall(target, scope.group)
             for item in extra:
                 at = item["at"]
                 user = item["sender"]["user_id"]
                 if (
                     item["role"] != "user"
+                    or at <= cutoff
                     or not max(start, now - 900) <= at <= anchor.at
                     or SENSITIVE.search(item["text"])
                     or any(
@@ -1101,9 +1184,14 @@ class Air:
             dict.fromkeys(member_refs[item[0]] for item in thread if item[0] in member_refs)
         )
 
-    def feed(self, s: Scope, inc: Incoming, delay: int, *, remember: bool = True) -> None:
+    def feed(
+        self, s: Scope, inc: Incoming, delay: int, *, remember: bool = True, tick: int = 0
+    ) -> None:
         """Receive only gated group snapshots. Explicit wakeups always belong to the host."""
         if not s.group or inc.bot:
+            return
+        _, withdrawn = self.last_recall(inc.target, inc.group)
+        if tick <= withdrawn:
             return
         if remember:
             self.remember(s, inc)
@@ -1117,11 +1205,10 @@ class Air:
         # The running judgment will be stale. Keep its unanswered messages
         # eligible as targets when a short interjection arrives mid-inference.
         if old is None and (pending := self._claimed.get(key[:2])):
-            old = replace(
-                pending, parts=pending.parts.copy(), members=pending.members.copy()
-            )
+            old = replace(pending, parts=pending.parts.copy(), scopes=pending.scopes.copy())
         if (
             old is None
+            or old.tick <= withdrawn
             or old.scope.epoch != s.epoch
             or old.scope.policy != s.policy
             or old.scope.umo != s.umo
@@ -1129,12 +1216,13 @@ class Air:
         ):
             old = Window(inc.at, inc.at + delay, s)
         old.parts.append(inc)
-        old.members.append(s.subject)
+        old.scopes.append(s)
         while old.parts and inc.at - old.parts[0].at > WINDOW_SPAN:
             old.parts.popleft()
-            old.members.popleft()
+            old.scopes.popleft()
         old.start = old.parts[0].at
         old.scope = s
+        old.tick = tick
         # Wait for a real pause, even when the group is continuously active.
         # The bounded history still supplies context outside the current window.
         old.due = inc.at + delay
@@ -1158,6 +1246,9 @@ class Air:
         pending = []
         for key, window in list(self._windows.items()):
             if window.due <= now and key[:2] not in self._claimed:
+                if not self._current(window):
+                    self._windows.pop(key)
+                    continue
                 self._claimed[key[:2]] = window
                 pending.append(self._windows.pop(key))
                 if len(pending) >= 8:
@@ -1248,6 +1339,7 @@ class Air:
             current = access(c, s.world, s.contact, at)
             if (
                 at >= deadline
+                or not self._current(window)
                 or current.contact["generation"] != s.generation
                 or not current.settings["delivery"]
                 or not current.allows("group_reply")
@@ -1347,7 +1439,8 @@ class Air:
         if self._claimed.get(key) is not window:
             return
         try:
-            await self._evaluate(window, allow_model=allow_model, persona=persona)
+            if self._current(window):
+                await self._evaluate(window, allow_model=allow_model, persona=persona)
         finally:
             self.release(window)
 
@@ -1357,11 +1450,16 @@ class Air:
         """Reject direct address, closed threads, interruptions and stale model results."""
         now = clock()
         s = window.scope
-        msgs = [m for m in window.parts if now - m.at <= 90]
-        if not msgs:
+        turns = [
+            (scope, msg)
+            for scope, msg in zip(window.scopes, window.parts, strict=True)
+            if now - msg.at <= 90
+        ]
+        if not turns:
             return
+        msgs = [msg for _, msg in turns]
         last = msgs[-1]
-        members = tuple(dict.fromkeys(window.members))
+        members = tuple(dict.fromkeys(scope.subject for scope, _ in turns))
         text = " ".join(x.text for x in msgs)[-900:]
         follow = bool(FOLLOW.search(last.text))
         invite = bool(OPEN_ASK.search(last.text))
@@ -1690,7 +1788,11 @@ class Air:
             return ctx, source, interested, allow_text, "", pacing
 
         data = await self.db.read(context)
-        if not data or self._claimed.get((s.world, s.audience)) is not window:
+        if (
+            not data
+            or not self._current(window)
+            or self._claimed.get((s.world, s.audience)) is not window
+        ):
             return
         if resume_at:
             key = (s.world, s.audience, s.umo)
@@ -1817,17 +1919,36 @@ class Air:
                 )
                 relevant = ""
 
-        if self._claimed.get((s.world, s.audience)) is not window:
+        if (
+            not self._current(window)
+            or self._claimed.get((s.world, s.audience)) is not window
+        ):
             return
+
+        # A model may choose an earlier question despite an intervening reaction.
+        # Keep the latest generation but enforce the actual addressee's limits
+        # both here and in valid() immediately before delivery.
+        reply_scope, answered = s, last
+        if ref := judgment.get("ref"):
+            recipient, answered = turns[int(ref[1:])]
+            reply_scope = replace(s, member=recipient.member, person=recipient.person)
+        # An earlier role message is merely context until the judge confirms
+        # a continuation. Only a genuine response can shorten the cooldown.
+        if reason != "follow_up":
+            opening = None
+        elif opening and answered.at < opening["at"]:
+            reason, reply = "topic_changed", False
 
         def save(c: DB):
             at = clock()
             fresh = access(c, s.world, s.contact, at)
-            speaker = self._speaker(c, s, members, at, model=allow_text)
+            speaker = self._speaker(c, reply_scope, members, at, model=allow_text)
             if fresh.version != s.policy or not speaker:
                 return None, "permission"
-            if fresh.contact["generation"] != s.generation or (
-                reply and at >= last.at + REVIEW_HORIZON
+            if (
+                not self._current(window)
+                or fresh.contact["generation"] != s.generation
+                or (reply and at >= answered.at + REVIEW_HORIZON)
             ):
                 observe_log(c, s, "topic_changed", at)
                 return None, "topic_changed"
@@ -1848,6 +1969,15 @@ class Air:
                 return None, reason
             if not fresh.settings["delivery"] or fresh.rules.air == "watch":
                 return None, "delivery_off"
+            if reply_scope.member != s.member:
+                words = answered.text + " " + (opening["text"] if opening else relevant)
+                if forbidden(c, speaker, words) or any(
+                    rule.topics
+                    and not any(normalize(tag) in normalize(words) for tag in rule.topics)
+                    for rule in speaker.windows
+                ):
+                    observe_log(c, s, "topic", at)
+                    return None, "topic"
             if source["id"] and not value(
                 c,
                 "SELECT 1 FROM life_event WHERE world_id=? AND id=? AND revision=? AND visibility='public' AND status='finished'",
@@ -1864,23 +1994,16 @@ class Air:
                 observe_log(c, s, "already_planned", at)
                 return None, "already_planned"
             observe_log(c, s, reason, at)
-            if opening and opening["job_id"] and reason == "follow_up":
+            if opening and opening["job_id"]:
                 c.execute(
                     "UPDATE submission SET responded_at=? WHERE world_id=? AND job_id=? AND responded_at IS NULL",
-                    (last.at, s.world, opening["job_id"]),
+                    (answered.at, s.world, opening["job_id"]),
                 )
-            if opening and reason == "follow_up":
-                # The chosen answer can precede an interjection from another member.
-                ref = judgment.get("ref")
-                respondent = (
-                    window.members[len(window.members) - len(msgs) + int(ref[1:])]
-                    if ref
-                    else s.subject
-                )
+            if opening:
                 people.evidence(
                     c,
                     s.world,
-                    respondent,
+                    reply_scope.subject,
                     digest("conversation", at // 1800),
                     "conversation",
                     at,
@@ -1891,7 +2014,7 @@ class Air:
                 event=source["id"],
                 topic=source["milestone"],
                 start=at,
-                end=last.at + REPLY_HORIZON,
+                end=answered.at + REPLY_HORIZON,
             )
             jid = create_job(
                 c,
@@ -1904,7 +2027,7 @@ class Air:
                 reason=reason,
                 priority=max(-4, min(4, round((weight - 100) / 15))),
             )
-            if opening and opening["job_id"] and reason == "follow_up":
+            if opening and opening["job_id"]:
                 c.execute(
                     "UPDATE candidate SET details=json_set(details,'$.opening_job',?) WHERE world_id=? AND job_id=?",
                     (opening["job_id"], s.world, jid),
@@ -1965,7 +2088,7 @@ class Air:
                 if owner:
                     identity_scope["group_owner"] = owner
             self._lines[jid, s.generation] = ReplyEvidence(
-                last.at + REPLY_HORIZON,
+                answered.at + REPLY_HORIZON,
                 {
                     "public_thread": summary,
                     "cue": _clip(target[2] if target else focus, 300) if allow_text else "",
@@ -1978,11 +2101,12 @@ class Air:
                     "tone": tone,
                     "role_state": source.get("role_state", {}),
                 },
-                s,
+                reply_scope,
                 members,
                 allow_text,
                 source["id"],
                 source["revision"],
+                window.tick,
             )
             if len(self._lines) > 128:
                 self._lines.popitem(last=False)

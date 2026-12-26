@@ -37,19 +37,77 @@ from . import plugin_allowed, presentation
 FRAGMENTS = "yunqi.fragments.v1"
 CLAIM = "yunqi.chat.claim.v1"
 GROUP_IDENTITY = "yunqi.chat.group_identity.v1"
+MEMORY_OPTOUT = re.compile(
+    r"(?:别|不要|不用|无需|不必|禁止|不许|停止)(?:再|去|给我|帮我|主动|自动)*"
+    r"(?:查|搜|翻|读取|调用|使用|用|提取|调取|回忆|记住|记录|记下).{0,12}(?:记忆|记录|历史|往事|以前|过去)"
+)
 GROUP_ROLE = re.compile(r"群主|群管理员")
 GROUP_CORRECTION = re.compile(
     r"(?:你)?(?:是不是|是否|可能)?(?:记错|说错)(?:了|吗|吧)?|"
     r"(?:这|那|完全|一点都|全都|都)?不对(?:啊|吧|呀|呢|哦)?|答非所问"
 )
 ONEBOT_GUIDANCE = (
-    "群主和当前发言者以 OneBot 账号与角色为准。直接引用优先于旧记忆，"
-    "发言、转述和玩梗只代表当事人说过的话。按实际来往描述印象，头像和创作设定不代表真人长相。"
-    "遇到质疑先核对被引用的消息及上文，发现未经确认的说法就更正。"
+    "先沿当前发言及引用接续正在讨论的事。上文已经说明对象、事件或质疑的内容，就直接回应；"
+    "群友明确要求查记忆时，先从对话确定要查的人或事，再查长期记忆。"
+    "群主与发言者按 OneBot 账号和角色区分，转述、玩笑和创作各按原语境理解。"
+    "描述对群友的印象时，依据实际来往，明确区分印象、头像与真人外貌。"
 )
 IMMEDIATE = re.compile(
     r"[?？\n/]|请|帮|如何|怎么|啥|什么|这样吗|谁|哪|为什么|吗|呢|求|急|马上|救|不要|别再|停止|不同意|确认|取消|记得|约定|提醒"
 )
+
+
+def _preceding_dialogue(req: Any, quote: str) -> list[dict[str, str]]:
+    # Use the history already bound by AstrBot to this execution. A OneBot
+    # reply ID isn't stored in legacy contexts, so require a unique text match.
+    dialogue: list[tuple[str, str]] = []
+    anchors = []
+    folded = "".join(quote.split())
+    if len(folded) < 4:
+        return []
+    for message in (getattr(req, "contexts", None) or [])[-96:]:
+        if (
+            not isinstance(message, dict)
+            or message.get("_no_save")
+            or message.get("tool_calls")
+        ):
+            continue
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            # The first user part carries the direct utterance. Later parts
+            # can be context from other plugins referring to other people.
+            texts = [
+                part["text"]
+                for part in (content[:1] if role == "user" else content)
+                if isinstance(part, dict)
+                and part.get("type") == "text"
+                and not part.get("_no_save")
+                and isinstance(part.get("text"), str)
+                and not part["text"].lstrip().startswith("<")
+            ]
+            content = "".join(texts)
+        body = content.strip() if isinstance(content, str) else ""
+        if role == "user":
+            body = re.sub(r"\s+\[MSG_ID:-?\d+\]$", "", body)
+        if not body or body.startswith(("/", "<", "[CQ:")) or SENSITIVE.search(body):
+            # A redacted utterance breaks adjacency. Never join unrelated turns.
+            dialogue.append((role, ""))
+            continue
+        if role == "assistant" and "".join(body.split()) == folded:
+            anchors.append(len(dialogue))
+        dialogue.append((role, body))
+    if len(anchors) != 1:
+        return []
+    anchor = anchors[0]
+    start = max(0, anchor - 4)
+    for index in range(anchor - 1, start - 1, -1):
+        if not dialogue[index][1]:
+            start = index + 1
+            break
+    return [{"role": role, "text": body[:220]} for role, body in dialogue[start:anchor]]
 
 
 async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
@@ -57,6 +115,8 @@ async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
     if (
         not rt.enabled
         or event.is_stopped()
+        or event.get_extra("agent_stop_requested")
+        or getattr(req, "_plugin_id", None)
         or not event.get_group_id()
         or event.get_extra(GROUP_IDENTITY)
     ):
@@ -81,11 +141,11 @@ async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
     parts = event.get_messages() or []
     quoted = next((part for part in parts if isinstance(part, Reply)), None)
     text = "".join(part.text for part in parts if isinstance(part, Plain))
-    compact = re.sub(r"[\W_]+", "", text)
+    bot = str(event.get_self_id())
     identity = {
         "platform": event.get_platform_name(),
         "platform_instance": event.get_platform_id(),
-        "self": speaker_identity(event.get_self_id(), None),
+        "self": speaker_identity(bot, None),
         "sender": speaker_identity(event.get_sender_id(), event.get_sender_name()),
         "mentioned_users": [
             speaker_identity(part.qq, None) for part in parts if isinstance(part, At)
@@ -97,14 +157,18 @@ async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
     if onebot:
         role = rt.directory.observe_group_owner(event)
         about_role = bool(GROUP_ROLE.search(text))
-        if already and not (quoted or about_role or role == "owner"):
+        names_member = any(
+            user.get("user_id") not in (None, bot, "all")
+            for user in identity["mentioned_users"]
+        )
+        if already and not (quoted or names_member or about_role or role == "owner"):
             event.set_extra(GROUP_IDENTITY, True)
             return
         identity["group_id"] = str(event.get_group_id())
         if role:
             identity["sender"]["group_role"] = role
         owner = rt.directory.group_owner(
-            str(event.get_platform_id()), str(event.get_self_id()), identity["group_id"]
+            str(event.get_platform_id()), bot, identity["group_id"]
         )
         if not owner and about_role:
             owner = await rt.directory.lookup_group_owner(event)
@@ -119,35 +183,18 @@ async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
                 part.text for part in (quoted.chain or ()) if isinstance(part, Plain)
             ).strip()
             if body and not SENSITIVE.search(body):
-                own = str(quoted.sender_id) == str(event.get_self_id())
+                own = str(quoted.sender_id) == bot
                 identity["quoted_message"] = {
                     "sender": speaker_identity(quoted.sender_id, quoted.sender_nickname),
                     "role": "assistant" if own else "user",
                     "text": body[:480],
                 }
-                turn = event.get_extra(TURN)
-                if (
-                    own
-                    and (not compact or GROUP_CORRECTION.fullmatch(compact))
-                    and isinstance(turn, Turn)
-                ):
-                    try:
-                        async with asyncio.timeout(0.25):
-                            recent = await rt.delivery.history.recent(
-                                turn.scope.umo,
-                                event.get_extra("_trace_persona_id") or "",
-                                limit=8,
-                            )
-                    except TimeoutError:
-                        recent = []
-                    matches = [n for n, item in enumerate(recent) if item == ("角色", body)]
-                    if len(matches) == 1:
-                        prior = [
-                            value for who, value in recent[: matches[0]] if who == "角色"
-                        ]
-                        if prior:
-                            identity["earlier_assistant_replies"] = prior[-2:]
-    if not rt.enabled or event.is_stopped():
+                if own and (dialogue := _preceding_dialogue(req, body)):
+                    identity["dialogue_before_quote"] = dialogue
+                    guidance += (
+                        "引用前的相邻对话已按原顺序标出，历史用户发言可能来自不同群成员。"
+                    )
+    if not rt.enabled or event.is_stopped() or event.get_extra("agent_stop_requested"):
         return
     req.extra_user_content_parts = [
         *(req.extra_user_content_parts or ()),
@@ -283,7 +330,10 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
             logger.debug("Yunqi chat injection skipped reason=already_attached")
             return
         existing.append(text)
-    native_memory = any("<relevant_memory>" in block for block in existing)
+    native_memory = any(
+        "<relevant_memory>" in block or "source_kind=partner_role_life" in block
+        for block in existing
+    )
     earlier = event.get_extra(FRAGMENTS)
     if earlier:
         i = replace(i, text="\n".join((*earlier, i.text)))
@@ -327,22 +377,30 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
                 }
         except Exception as exc:
             rt._warn(exc, stage="chat")
-    if not rt.enabled or not rt.identity.current(i.target):
+    if (
+        not rt.enabled
+        or not rt.identity.current(i.target)
+        or event.is_stopped()
+        or event.get_extra("agent_stop_requested")
+    ):
         event.set_extra(TURN, None)
         logger.debug("Yunqi chat injection skipped reason=selection_changed")
         return
     if (
         not native_memory
+        and not event.get_extra("yunjian.skip_fallback.v1")
         and rt.preferences.current.yunjian_enabled
         and "memory" in ctx.config.features
         and ctx.allows("memory")
-        and turn.stage not in ("closing", "repair")
+        and turn.stage not in ("closing", "repair", "task")
         and not SENSITIVE.search(i.text)
+        and not MEMORY_OPTOUT.search(i.text)
         and not (
             s.group
-            and i.target.platform == "aiocqhttp"
             and (
-                GROUP_CORRECTION.fullmatch(re.sub(r"[\W_]+", "", i.text))
+                (i.quoted and i.reply_to != str(event.get_self_id()))
+                or any(user != str(event.get_self_id()) for user in i.mentions)
+                or GROUP_CORRECTION.fullmatch(re.sub(r"[\W_]+", "", i.text))
                 or GROUP_ROLE.search(i.text)
                 and re.search(r"印象|形象|长相|长什么样|是谁|哪个|哪位", i.text)
             )
@@ -356,16 +414,28 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
             i.text,
         )
         words = re.findall(r"[\u3400-\u9fff]{2,16}|[A-Za-z][\w+-]{2,24}", cue)
-        if words:
+        if words and (
+            not s.group
+            or re.search(
+                r"记得|记忆|上次|上回|之前|以前|说过|聊过|提过|约定|待办|后来|当时|还记不记得",
+                i.text,
+            )
+        ):
             query = max(words, key=len)
             memories = await rt.memory.recall(event, s, query, automatic=True)
             if memories and rt.enabled and rt.identity.current(i.target):
                 turn.payload["memory"] = memories
-    if s.group and ctx.allows("record") and ctx.allows("reference"):
+    withdrawal = rt.air.last_recall(i.target, s.group) if s.group else None
+    if withdrawal and ctx.allows("record") and ctx.allows("reference"):
         history_id = event.get_extra("_current_platform_message_history_id")
         if isinstance(history_id, int):
             recent = await rt.delivery.history.group_recent(
-                i.target.adapter, s.umo, history_id, i.user, i.target.bot_account
+                i.target.adapter,
+                s.umo,
+                history_id,
+                i.user,
+                i.target.bot_account,
+                after=withdrawal[0],
             )
             if recent:
                 turn.payload["group_identity_history"] = recent
@@ -376,6 +446,16 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
         pass
     except Exception as exc:
         rt._warn(exc, stage="chat")
+    if (
+        not rt.enabled
+        or not rt.identity.current(i.target)
+        or event.is_stopped()
+        or event.get_extra("agent_stop_requested")
+    ):
+        event.set_extra(TURN, None)
+        return
+    if withdrawal and withdrawal != rt.air.last_recall(i.target, s.group):
+        turn.payload.pop("group_identity_history", None)
     prune_duplicates(turn.payload, tuple(existing))
     block = ""
     if turn.payload or hint or turn.language_hints:

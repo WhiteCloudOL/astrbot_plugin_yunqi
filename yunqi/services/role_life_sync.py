@@ -165,6 +165,17 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
         return None
     key = (item["world_id"], item["kind"], item["local_id"])
     w = key[0]
+    # Time passing does not fire the SQLite triggers for edits. Wake up when
+    # a future diary becomes eligible or an already shared one expires.
+    recheck = now + 86400
+    if item["kind"] == "diary":
+        note = one(
+            c, "SELECT at, expires_at FROM life_note WHERE world_id=? AND id=?", (w, key[2])
+        )
+        if note:
+            for stamp in (note["at"], note["expires_at"]):
+                if stamp and now < stamp < recheck:
+                    recheck = stamp
     old_role = unpack(item["role"])
     b = one(
         c,
@@ -241,7 +252,7 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
         c.execute(
             """UPDATE role_life_sync SET state='local',next_at=?
                WHERE world_id=? AND kind=? AND local_id=?""",
-            (now + 86400, *key),
+            (recheck, *key),
         )
         return {"skip": True}
 
@@ -249,7 +260,7 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
     if unchanged and item["state"] in ("synced", "revoked", "blocked"):
         c.execute(
             "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
-            (now + 86400, *key),
+            (recheck, *key),
         )
         return {"skip": True}
     revision = item["revision"] if unchanged else item["revision"] + 1
@@ -265,6 +276,7 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
         "revision": revision,
         "role": role,
         "action": action,
+        "recheck": recheck,
         "attempts": attempts,
         "fact": {**payload, "revision": revision} if payload else None,
     }
@@ -315,18 +327,22 @@ def settle(c: DB, item: Row, result: Row, now: int) -> None:
     )
     if valid:
         state = "synced" if item["action"] == "write" else "revoked"
-        attempts, due = 0, now + 86400
+        attempts, due = 0, item["recheck"]
     elif (
         status in ("conflict", "stale")
         or status == "unavailable"
         and result.get("reason") in ("withdrawn", "unknown_source")
     ):
-        state, attempts, due = "blocked", item["attempts"], now + 86400
+        state, attempts, due = "blocked", item["attempts"], item["recheck"]
     else:
         attempts = item["attempts"] + 1
-        state, due = "pending", now + min(21600, 300 * 2 ** min(attempts - 1, 7))
+        state, due = (
+            "pending",
+            min(item["recheck"], now + min(21600, 300 * 2 ** min(attempts - 1, 7))),
+        )
     c.execute(
         """UPDATE role_life_sync SET state=?,receipt=?,attempts=?,next_at=?
-           WHERE world_id=? AND kind=? AND local_id=? AND revision=? AND generation=?""",
+           WHERE world_id=? AND kind=? AND local_id=? AND revision=? AND generation=?
+           AND state='pending' AND suppressed=0""",
         (state, receipt if valid else item["receipt"], attempts, due, *key),
     )

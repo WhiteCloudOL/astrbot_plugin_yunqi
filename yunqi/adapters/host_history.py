@@ -162,6 +162,7 @@ class HostHistory:
         self_id: str = "",
         *,
         observed: tuple[int, str] | None = None,
+        after: int = 0,
     ) -> list[Row]:
         """Read older messages only when the host anchor belongs to this conversation.
 
@@ -243,7 +244,7 @@ class HostHistory:
         return [
             entry
             for ident, at, entry in sorted(result, key=lambda row: row[0])
-            if ident < anchor_id and end - 900 <= at <= end
+            if ident < anchor_id and end - 900 <= at <= end and at > after
         ][-12:]
 
     async def recent(

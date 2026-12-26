@@ -58,14 +58,19 @@ def mark_audience(turns: list[Row], self_id: str) -> None:
         if self_id in recipients:
             pairs.pop(user, None)
             item["address"] = "self"
-        elif open_floor:
-            pairs.pop(user, None)
-            item["address"] = "public"
-        elif recipients or item.get("reply_to") == "片段外" or re.match(r"^[@＠]\S+", text):
-            # A quoted peer can be outside the retained message window.
+        elif (
+            recipients
+            or (item.get("reply_to") == "片段外" and not quote)
+            or ("all" not in mentioned and re.match(r"^[@＠]\S+", text))
+        ):
+            # Structured recipients outrank words like "大家" in a question
+            # about the group. A later unaddressed invitation can reopen it.
             peer = next(iter(recipients)) if len(recipients) == 1 else ""
             pairs[user] = (at, peer)
             item["address"] = "peer"
+        elif open_floor:
+            pairs.pop(user, None)
+            item["address"] = "public"
         elif RESET.search(text):
             pairs.pop(user, None)
         else:

@@ -100,6 +100,8 @@ def test_group_history_preserves_sender_id_and_current_cutoff():
         assert [item["sender"]["nickname"] for item in history] == ["同名", "同名", "改名"]
         assert await service.group_recent(platform, origin, 4, "200") == []
         assert await service.group_recent(platform, origin, 999, "100") == []
+        withdrawn = int(record(2, "200", "同名").created_at.timestamp())
+        assert await service.group_recent(platform, origin, 4, "100", after=withdrawn) == []
 
     asyncio.run(scenario())
 

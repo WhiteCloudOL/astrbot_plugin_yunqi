@@ -3,7 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
-from yunqi.adapters.yunjian import Yunjian
+from yunqi.adapters.yunjian import Ticket, Yunjian
 from yunqi.domain.core import Incoming, Target, clock, digest, pack, uid
 from yunqi.services import bindings, outreach, people, preferences
 from yunqi.storage.database import Database, value
@@ -36,19 +36,46 @@ def test_legacy_opt_in_is_migrated_once_and_withdrawal_retires_jobs(tmp_path):
             end=now + 1200,
         )
         outreach.create_job(c, w, plan, now, origin="yunjian", source=uid())
+        expiring = outreach.create_job(c, w, plan, now, origin="yunjian", source=uid())
+        return person, expiring
 
     async def run():
         db = Database(tmp_path)
         await db.open()
         try:
-            await db.write(legacy)
+            person, expiring = await db.write(legacy)
             store = preferences.Store(db, None)
             await store.open()
             assert store.current.yunjian_enabled and store.revision == 2
+            owner = SimpleNamespace(
+                context=SimpleNamespace(get_registered_star=lambda name: None)
+            )
+            adapter = Yunjian(owner, db, lambda: store.current.yunjian_enabled)
+            adapter._tickets[expiring] = Ticket(
+                person.world, person.contact, person.epoch, "expired", now - 1, person.umo
+            )
+            await adapter.maintain()
+            assert (
+                await db.read(
+                    lambda c: value(c, "SELECT id FROM job WHERE state='reconfirm'")
+                )
+                == expiring
+            )
+            assert (
+                await db.read(
+                    lambda c: value(c, "SELECT count(*) FROM job WHERE state='reconfirm'")
+                )
+                == 1
+            )
             await store.save(
                 preferences.Change(revision=store.revision, yunjian_enabled=False)
             )
-            assert await db.read(lambda c: value(c, "SELECT state FROM job")) == "reconfirm"
+            assert (
+                await db.read(
+                    lambda c: value(c, "SELECT count(*) FROM job WHERE state='reconfirm'")
+                )
+                == 2
+            )
             again = preferences.Store(db, None)
             await again.open()
             assert not again.current.yunjian_enabled and again.revision == 3
@@ -142,6 +169,8 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
             "ref": {"id": ident, "revision": 1, "binding": "page"},
             "text": "已讨论摄影",
             "subject": "self",
+            "event_at": now - 90.5,
+            "target_time": {"at": now + 600.0, "precision": "minute"},
             "plan_status": "",
         }
 
@@ -256,6 +285,8 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
 
             assert len(await adapter.recall(event(group), group, "摄影")) == 1
             assert calls[-1] == {"group_id": "group", "source_session_id": group.umo}
+            assert not await adapter.recall(event(group), group, "摄影", automatic=True)
+            assert calls[-1]["user_id"] == "one"
             assert len(await adapter.recall(event(private), private, "摄影")) == 1
             assert calls[-1] == {"user_id": "one"}
             assert "same_user_sessions" not in options[-1]
@@ -267,6 +298,10 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
             assert len(await adapter.recall(event(group), group, "摄影")) == 1
             assert options[-1]["same_user_sessions"] is True
             assert calls[-1] == {"user_id": "one"}
+            [match] = await adapter.recall(event(group), group, "摄影", automatic=True)
+            assert match["subject"] == "当前发言者本人"
+            assert match["event_at"] == now - 91
+            assert match["target_time"] == {"at": now + 600, "precision": "minute"}
             partner.revoke_disclosure = True
             assert not await adapter.recall(event(group), group, "摄影")
             partner.revoke_disclosure = False

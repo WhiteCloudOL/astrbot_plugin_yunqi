@@ -248,9 +248,14 @@ class Yunqi(Star):
         try:
             self.runtime.ensure_conversation(event)
             await chat.request(self.runtime, event, req)
-            await chat.attach_group_identity(self.runtime, event, req)
         except Exception as exc:
             self.runtime._warn(exc, "request")
+            if event.get_platform_name() != "aiocqhttp":
+                return
+        try:
+            await chat.attach_group_identity(self.runtime, event, req)
+        except Exception as exc:
+            self.runtime._warn(exc, "group_identity")
 
     @filter.on_llm_response(priority=1200000)
     async def filter_model_output(self, event: AstrMessageEvent, resp: LLMResponse) -> None:

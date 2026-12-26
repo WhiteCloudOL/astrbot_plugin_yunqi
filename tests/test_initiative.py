@@ -953,8 +953,11 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("mode", ["natural", "off"])
-def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    ("mode", "next_reason"),
+    [("natural", "follow_up"), ("off", "follow_up"), ("natural", "new_progress")],
+)
+def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, next_reason):
     """An adjacent short answer to the role's own question can start a follow-up."""
     clock_at = [NOW]
     monkeypatch.setattr(air, "clock", lambda: clock_at[0])
@@ -965,7 +968,8 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
         async def run(self, world, slot, data, **kwargs):
             await db.read(kwargs["check"])
             calls.append(data)
-            return {"action": "reply", "ref": "m0", "reason": "follow_up", "tone": "light"}
+            reason = "follow_up" if len(calls) == 1 else next_reason
+            return {"action": "reply", "ref": "m0", "reason": reason, "tone": "light"}
 
     def setup(c):
         w, _ = _world(c)
@@ -1129,6 +1133,15 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode):
                     (jid,),
                 )
             )
+            if next_reason == "new_progress":
+                # An unrelated contribution cannot borrow the shorter follow-up delay.
+                assert not second
+                assert await db.read(
+                    lambda c: value(
+                        c, "SELECT count(*) FROM observation WHERE reason='cooldown'"
+                    )
+                )
+                return
             assert second
             assert (
                 "游戏里的猫和狗你更喜欢哪个"

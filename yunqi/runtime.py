@@ -134,6 +134,7 @@ class Runtime:
             self.providers,
             self.delivery.history,
             group_owner=self.directory.group_owner,
+            generation=self.generation,
         )
         self.dispatch = Dispatch(
             self.db,
@@ -239,7 +240,7 @@ class Runtime:
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
         while not self._intake.empty():
-            _, future = self._intake.get_nowait()
+            _, future, _ = self._intake.get_nowait()
             if future and not future.done():
                 future.set_result(None)
             self._intake.task_done()
@@ -253,12 +254,18 @@ class Runtime:
         except Exception:
             logger.warning("Yunqi transient grants have expired locally")
         await self.directory.close()
+        # Startup may have failed between any two component constructors.
+        # Do not mask that error or skip closing earlier resources.
         if hasattr(self, "images"):
             await self.images.close()
+        if hasattr(self, "providers"):
             self.providers.clear()
+        if hasattr(self, "air"):
             self.air.clear()
+        if hasattr(self, "learning"):
             self.learning.clear()
-            self.profile_samples.clear()
+        self.profile_samples.clear()
+        if hasattr(self, "vision"):
             self.vision.clear()
         if hasattr(self, "delivery"):
             await self.delivery.close()
@@ -521,12 +528,33 @@ class Runtime:
         group = str(event.get_group_id() or "")
         key = (str(event.get_platform_id() or ""), group or str(event.unified_msg_origin))
         wake = directed(event, cfg)
-        if key in self._ticks or wake or not group or key in self._watch:
+        raw = getattr(event.message_obj, "raw_message", None)
+        withdrawal = (
+            group
+            and isinstance(raw, dict)
+            and raw.get("post_type") == "notice"
+            and raw.get("notice_type") == "group_recall"
+            and event.get_platform_name() == "aiocqhttp"
+            and str(raw.get("group_id")) == group
+            and str(raw.get("self_id")) == str(event.get_self_id())
+        )
+        if key in self._ticks or wake or not group or key in self._watch or withdrawal:
             self._counter += 1
             self._ticks[key] = self._counter
             self._ticks.move_to_end(key)
             if len(self._ticks) > 8192:
                 self._ticks.popitem(last=False)
+        # Even a group with passive replies off can supply host history on @.
+        if withdrawal:
+            self.air.retract(
+                key[0],
+                str(event.get_self_id()),
+                group,
+                str(raw.get("user_id") or ""),
+                str(raw.get("message_id") or ""),
+                self._ticks[key],
+            )
+            return False
         if not wake and (not group or key not in self._watch):
             return False
         text = event.message_str.strip()
@@ -581,7 +609,7 @@ class Runtime:
         )
         if future is not None:
             event.set_extra(INTAKE, future)
-        self._intake.put_nowait((a, future))
+        self._intake.put_nowait((a, future, self._ticks[key]))
         return False
 
     def _record(self, c: DB, i: Incoming):
@@ -662,13 +690,15 @@ class Runtime:
 
     async def _listen(self) -> None:
         while self.running:
-            a, future = await self._intake.get()
+            a, future, tick = await self._intake.get()
             result = None
             try:
                 inc = await self.identity.resolve(a)
                 if not self.enabled or not inc:
                     if a.wake and not a.command and self.enabled:
                         self._miss(a.adapter, "persona")
+                    continue
+                if inc.group and tick <= self.air.last_recall(inc.target, inc.group)[1]:
                     continue
                 if self.identity.changed:
                     await self.refresh_routes()
@@ -682,6 +712,8 @@ class Runtime:
                 if inc.wake and not inc.command:
                     self.discovery.pop(a.adapter, None)
                 s, ctx, delay = record
+                if inc.group and tick <= self.air.last_recall(inc.target, inc.group)[1]:
+                    continue
                 result = s, inc, ctx
                 self.directory.observe(s, inc, ctx)
                 if (
@@ -705,7 +737,9 @@ class Runtime:
                             self.stats["joined"],
                         )
                 if delay:
-                    self.air.feed(s, inc, delay, remember=ctx.allows("reference"))
+                    self.air.feed(
+                        s, inc, delay, remember=ctx.allows("reference"), tick=tick
+                    )
                     self.wake.set()
                 elif inc.group and ctx.allows("observe") and ctx.allows("reference"):
                     self.air.remember(s, inc)
@@ -800,6 +834,7 @@ class Runtime:
                     self.wake.set()
                     if (
                         not self.model_guard()
+                        and payload.tick == self.generation(s.umo, s.group)
                         and len(set(payload.members)) > 1
                         and len(payload.parts) >= 3
                     ):
@@ -994,11 +1029,14 @@ class Runtime:
             self.learning.expire(clock())
             if not self.enabled:
                 continue
-            try:
-                if self.preferences.current.yunjian_enabled:
+            if self.preferences.current.yunjian_enabled:
+                try:
                     await self.memory.maintain()
                     if self.preferences.current.role_life_memory:
                         await self.memory.sync_role_life(self.identity)
+                except Exception as exc:
+                    self._warn(exc, "memory_maintenance")
+            try:
                 await self.files.retire(self.db)
                 if await self.identity.refresh():
                     if self.identity.changed:

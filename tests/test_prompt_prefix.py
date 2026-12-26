@@ -9,7 +9,7 @@ import pytest
 
 from yunqi.domain.core import Conflict, Incoming, Target, pack
 from yunqi.services import air, bindings, people
-from yunqi.services.prompts import Prompts, estimate, prune_duplicates
+from yunqi.services.prompts import Prompts, estimate, prune_duplicates, public_voice
 from yunqi.services.usage import normalize_usage
 from yunqi.storage.database import MIGRATIONS, Database, migrate, value
 
@@ -51,6 +51,23 @@ def test_temporary_material_suppresses_only_covered_facts():
         "book": ["A second cup"],
         "promise": {"condition": "The kiln is still running."},
     }
+
+
+def test_public_voice_preserves_short_traits_and_skips_private_sections():
+    """Unmarked multiline private examples must not reach the group writer or judge."""
+    persona = (
+        "生日：三月初二\n私聊专属称呼：\n只叫对方小熊\n"
+        "【表达示例】\n今晚也读一页吧\n语气：\n性格：静\n喜欢听海浪声"
+    )
+    for brief in (False, True):
+        assert "语气：轻松" in public_voice(
+            "云", "私聊：\n1. 很想你\n语气：轻松", brief=brief
+        )
+        result = public_voice("云", persona, brief=brief)
+        assert "性格：静" in result and "喜欢听海浪声" in result
+        assert not any(item in result for item in ("小熊", "读一页"))
+        if not brief:
+            assert "三月初二" in result
 
 
 def test_group_input_budget_preserves_latest_turn_and_own_question():

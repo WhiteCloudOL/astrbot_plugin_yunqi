@@ -55,6 +55,58 @@ def test_character_work_with_role_reference_can_sync(tmp_path):
         assert fact and fact["title"] == "角色插画" and fact["visibility"] == "character"
 
 
+def test_diary_expiry_wakes_sync_and_invalidates_late_ack(tmp_path):
+    """A diary expiring between daily checks must be withdrawn promptly."""
+    now = clock()
+    target = bindings.profile_target("host", "stable:role", "角色")
+    identity = SimpleNamespace(
+        inventoried=True,
+        source=target.host_key,
+        personas={
+            target.persona_name: SimpleNamespace(key=target.persona_key, reliable=True)
+        },
+    )
+    with closing(migrate(tmp_path / "diary.sqlite")) as c:
+        preferences.initialize(c, {}, "", now)
+        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        c.execute("UPDATE world_settings SET settings=?", (pack({"features": ["memory"]}),))
+        event = life.event(
+            c,
+            w,
+            life.Event(
+                title="整理画册",
+                start=now - 900,
+                end=now - 120,
+                status="finished",
+            ),
+            now,
+        )
+        note = life.note(
+            c,
+            w,
+            life.Note(
+                title="日记",
+                kind="diary",
+                at=now - 30,
+                expires_at=now + 120,
+            ),
+        )
+        c.execute(
+            "INSERT INTO diary_fact SELECT world_id,?,id,revision FROM life_event WHERE id=?",
+            (note, event),
+        )
+        c.execute("UPDATE role_life_sync SET next_at=? WHERE kind='event'", (now + 3600,))
+        item = role_life_sync.prepare(c, identity, now)
+        assert item["kind"] == "diary"
+        ack = dict(status="ok", revision=1, receipt="confirmed", disposition="created")
+        role_life_sync.settle(c, item, ack, now)
+        role_life_sync.settle(c, item, {}, now + 1)
+        assert not role_life_sync.prepare(c, identity, now + 119)
+        revoke = role_life_sync.prepare(c, identity, now + 120)
+        assert revoke and revoke["action"] == "revoke" and revoke["revision"] == 2
+        assert revoke["source_id"] == item["source_id"]
+
+
 def test_role_life_sync_retries_and_revokes_without_user_attribution(tmp_path):
     """A lost acknowledgement is idempotent, and narrowed sources revoke every derived fact."""
     now = clock()

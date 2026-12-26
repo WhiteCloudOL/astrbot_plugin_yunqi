@@ -35,9 +35,9 @@ from ..domain.policy import Access, access, address
 from ..storage.database import DB, one, rows, value
 from . import air, book, lexicon, life, local_context, people
 from .air import CLOSED, SENSITIVE, SERIOUS
-from .bindings import binding
+from .bindings import audience_target, binding
 from .outreach import interrupt_replies, log, transition
-from .prompts import Prompts, estimate
+from .prompts import Prompts, estimate, public_voice
 from .usage import BudgetExceeded, Call, reserve, settle
 
 TASK = re.compile(
@@ -45,7 +45,10 @@ TASK = re.compile(
     re.I,
 )
 REPAIR = re.compile(r"记错|不是我|弄反|纠正|搞错|认错|说反|说错|别记错")
-CLOSING = re.compile(r"先忙|下次再聊|先走了|先去开会|拜拜|回头聊|就这样|先睡")
+CLOSING = re.compile(
+    rf"(?:{CLOSED.pattern}|先忙|下次再聊|先走了|先去开会|拜拜|回头聊|就这样|先睡|不聊了|睡觉去)"
+    r"[了啦啊呀哦哈吧~～。！!.，,…\s]*+(?:(?:谢谢你?|好梦)[。！!~～\s]*)?$"
+)
 FOLLOW = re.compile(
     r"后来|然后呢|接着呢|后续|怎么样了|上次|那件|之前|还记得|那只|弄好了|做完了|有进展|说到哪|答应|进度如何|进展如何"
 )
@@ -90,7 +93,11 @@ WEATHER = re.compile(
 TODAY = re.compile(
     r"今天|今日|今[早晚晨夜]|现在|这会|此刻|眼下|当下|目前|刚才|today|tonight", re.I
 )
-TOMORROW = re.compile(r"明天|明[日早晚晨夜儿]|次日|tomorrow", re.I)
+TOMORROW = re.compile(r"明天|明[日早晚晨夜儿]|次日|(?<!day after )tomorrow", re.I)
+OTHER_DAY = re.compile(
+    r"昨[天日早晚晨夜儿]|前天|(?<!然)后天|[上下](?:周|星期|礼拜)|\byesterday\b|\bday after tomorrow\b",
+    re.I,
+)
 AGENDA = re.compile(
     r"日程|行程|日历|安排|打算|计划|约了|空闲|有空|空吗|有时间|忙不忙|忙吗|忙什么|"
     r"做[啥哪]|干[嘛啥]|做什么|干什么|做了什么|去哪|什么时候(?:来|去|下班|出门|忙完)|怎么过|有什么事|接下来|schedule|plans?\b",
@@ -108,8 +115,9 @@ RELATION = re.compile(
     r"什么关系|我们(?:俩|算|是|熟)|咱俩|我俩|对我.{0,6}(?:感觉|印象|看法)|你觉得我|我们认识|怎么看我|是朋友吗|关系怎么样"
 )
 OTHER = re.compile(
-    r"(?:我|他|她)(?:的|今天|明天|刚才|现在|正|最近|这会儿?){0,3}"
-    r"(?:日程|计划|安排|行程|在[做忙干哪]|心情|状态|精神|有空|忙什么|干嘛|做什么|生日)|"
+    r"(?:我|他|她|群主|群友|管理员)(?:的|自己|本人|今天|明天|今年|明年|刚才|现在|正|最近|这会儿?){0,3}"
+    r"(?:日程|计划|安排|行程|在[做忙干哪]|心情|状态|精神|有空|忙什么|干嘛|做什么|生日|"
+    r"年龄|年纪|多大|几岁|多少岁|性别|名字|昵称|住哪|住在|家乡|外貌|长什么样|爱好|兴趣)|"
     r"(?:替|帮|给)我.{0,6}(?:安排|制定|规划|写|做份|整理)|我(?:这边|这里|家乡)的?天气|"
     r"\b(?:my|his|her|their)\s+(?:birthday|age|gender|name|schedule|plans|hobbies)\b",
     re.I,
@@ -179,9 +187,7 @@ def stage_for(text: str, group: bool = False) -> str:
         return "repair"
     if SERIOUS.search(text) or re.search("不开心|很累|难过|好累|委屈|好烦|心烦", text):
         return "support"
-    if (CLOSED.search(text) or CLOSING.search(text)) and not re.search(
-        r"睡了[没吗么几]", text
-    ):
+    if CLOSING.search(text):
         return "closing"
     if REUNION.search(text) and not group:
         return "return"
@@ -625,13 +631,19 @@ def _calendar(
 
 
 def _local_facts(
-    c: DB, ctx: Access, turn: Turn, events: list[Row], bounds: tuple[int, int, int]
+    c: DB,
+    ctx: Access,
+    turn: Turn,
+    events: list[Row],
+    bounds: tuple[int, int, int],
+    *,
+    other: bool,
+    outside_window: bool,
 ) -> None:
     """Append only the role-side details that can affect this particular answer."""
     text, now, data = turn.text, turn.prepared_at, turn.payload
     cfg = ctx.config
     group = bool(turn.scope.group)
-    other = bool(OTHER.search(text))
     next_day = bool(TOMORROW.search(text) or "今明" in text)
     today = bool(TODAY.search(text) or "今明" in text)
     present = bool(PRESENT.search(text))
@@ -643,11 +655,12 @@ def _local_facts(
         cfg.chat_life_context
         and not other
         and not (agenda or next_day or period)
-        and not re.search(r"昨天|昨日|后天|上周|下周|大后天|下星期", text)
+        and not outside_window
         and turn.stage in ("opening", "group", "return")
     )
     feeling = (
         not group
+        and not outside_window
         and (not period or period[0] <= now < period[1])
         and not other
         and not (next_day and not today)
@@ -662,11 +675,12 @@ def _local_facts(
     weather = (
         weather_request
         and (not next_day or EXPLICIT_TODAY.search(text) or "今明" in text)
-        and not re.search(r"后天|昨天|昨日|上周|下周|大后天|下星期", text)
+        and not outside_window
     )
     anniversary = (
         not group
         and not other
+        and not outside_window
         and bool(
             re.search(
                 "纪念日|周年|生日|什么日子|特殊日子|特别的日子|重要的日子|什么节|过节", text
@@ -684,7 +698,9 @@ def _local_facts(
     ):
         return
     data["clock"] = _clock(now, cfg.timezone, next_day)
-    if agenda or ambient:
+    if agenda and outside_window:
+        data["calendar"] = ["本轮没有所问日期的安排，不能用当前日程推断。"]
+    elif agenda or ambient:
         lines = _calendar(c, ctx, turn, events, *bounds, ambient=ambient)
         if lines:
             data["calendar"] = lines
@@ -707,7 +723,10 @@ def _local_facts(
         if condition:
             data["state"] = "。".join(condition) + "。"
     locale = {}
-    if (dates or weather or ambient) and (not next_day or today):
+    calendar_fields = {"节日", "日历"}
+    if dates and not other:
+        calendar_fields.add("角色生日")
+    if not outside_window and (dates or weather or ambient) and (not next_day or today):
         details = (
             local_context.snapshot(now, cfg)
             if weather
@@ -722,17 +741,11 @@ def _local_facts(
                 locale["角色地区天气"] = (
                     f"{detail}。仅作当地参考，不推断对方所在地或亲身经历。"
                 )
-            elif (dates or ambient) and (
-                name in ("节日", "日历") or (dates and name == "角色生日")
-            ):
+            elif (dates or ambient) and name in calendar_fields:
                 locale["今天" + name] = detail
-    if dates and next_day:
+    if dates and next_day and not outside_window:
         for name, detail in local_context.calendar_info(bounds[1], cfg).items():
-            if (
-                detail
-                and name in ("节日", "日历", "角色生日")
-                and not forbidden(c, ctx, str(detail))
-            ):
+            if detail and name in calendar_fields and not forbidden(c, ctx, str(detail)):
                 locale["明天" + name] = detail
     if weather and "角色地区天气" not in locale:
         locale["角色地区天气"] = "暂无可核实的当前观测，不推测当地的气温和降水。"
@@ -805,7 +818,8 @@ def prepare(
         A temporary turn or None when the scope has changed or is ineligible.
     """
     now = inc.at if now is None else now
-    binding(c, s.world, s.epoch)
+    if audience_target(c, s.world, s.audience, s.epoch) != inc.target:
+        return None
     ctx = access(c, s.world, s.subject, now)
     if (
         not ctx.allows("reply")
@@ -826,6 +840,8 @@ def prepare(
         stage = "return"
     turn = Turn(s, inc.fingerprint, stage, text, prepared_at=now)
     cfg = ctx.config
+    if s.group and cfg.examples:
+        cfg = cfg.model_copy(update={"examples": public_voice("", cfg.examples)})
     active = prompts.active(c, s.world, s.audience if s.group else "")
     payload = turn.payload
     identity = {
@@ -887,7 +903,7 @@ def prepare(
         extension = profile_values(
             cfg,
             limit=1200,
-            include={"personality", "voice", "examples", "boundaries"},
+            include={"personality", "voice", "social_style", "examples", "boundaries"},
         )
         if extension:
             payload["extension"] = extension
@@ -986,7 +1002,8 @@ def prepare(
     )
     if extension:
         payload["extension"] = extension
-    if cfg.chat_preference_context:
+    other = ambiguous or bool(OTHER.search(text))
+    if cfg.chat_preference_context and not other:
         prefs = profile_values(
             cfg,
             limit=1000,
@@ -999,7 +1016,7 @@ def prepare(
         }
         if prefs:
             payload["role_preferences"] = prefs
-    if not OTHER.search(text):
+    if not other:
         introduction = bool(
             re.search(r"你是谁|介绍.{0,4}自己|自我介绍|who are you", text, re.I)
         )
@@ -1051,17 +1068,21 @@ def prepare(
     midnight, tomorrow = day_bounds(now, cfg.timezone)
     _, after = day_bounds(tomorrow, cfg.timezone)
     events = life.dialogue_events(c, s.world, now, tomorrow, after, group=bool(s.group))
+    outside_window = bool(OTHER_DAY.search(text) and not EXPLICIT_TODAY.search(text))
     period = _daypart(text, now, cfg.timezone)
     tomorrow_only = bool(
         TOMORROW.search(text) and not EXPLICIT_TODAY.search(text) and "今明" not in text
     )
     today_only = bool(EXPLICIT_TODAY.search(text) and not TOMORROW.search(text))
     activity_question = bool(
-        not OTHER.search(text)
+        not other
+        and not outside_window
         and (PRESENT.search(text) or AGENDA.search(text) or FEELING.search(text))
     )
 
     def matches_date(r: Row) -> bool:
+        if outside_window:
+            return False
         window = period or (
             (tomorrow, after)
             if tomorrow_only
@@ -1113,14 +1134,14 @@ def prepare(
     if resume and history:
         if _allowed_event(c, ctx, history[0]):
             chosen = history[0]
-    elif not OTHER.search(text):
+    elif not other:
         chosen = next((r for r in [*history, *ordered] if relevant_event(r)), None)
     if (
         stage == "follow"
         and not s.group
         and relation_allowed
         and history
-        and not OTHER.search(text)
+        and not other
         and (
             resume
             or re.search("后来|接着|进展|然后|后续|进度|怎么样了|现在|完成了吗|做完", text)
@@ -1179,7 +1200,8 @@ def prepare(
     )
     for k in candidates:
         if (
-            not ctx.allows(k["kind"])
+            ambiguous
+            or not ctx.allows(k["kind"])
             or (not s.group and not ctx.allows("private"))
             or (s.group and not access(c, s.world, s.contact, now).allows(k["kind"]))
         ):
@@ -1340,8 +1362,16 @@ def prepare(
                     "mentioned": "已聊过",
                     "responded": "该会话明确回应过",
                 }.get(known, "此前曾提交，无法确认是否看到")
-    _local_facts(c, ctx, turn, events, (midnight, tomorrow, after))
-    if not s.group and LIFE.search(text):
+    _local_facts(
+        c,
+        ctx,
+        turn,
+        events,
+        (midnight, tomorrow, after),
+        other=other,
+        outside_window=outside_window,
+    )
+    if not s.group and not other and not outside_window and LIFE.search(text):
         notes = rows(
             c,
             """SELECT kind,title,substr(body,1,320) AS body FROM life_note n WHERE world_id=? AND kind IN ('item','habit','outfit')
@@ -1372,8 +1402,6 @@ def prepare(
         if current:
             turn.event_versions[current["id"]] = current["revision"]
     turn.language_hints = not ambiguous and (ctx.allows("jargon") or ctx.allows("imitate"))
-    if profile.get("language"):
-        styles.append("语言偏好 " + profile["language"])
     if cfg.persona_hint and (payload or any(styles)):
         styles.insert(0, active["host.fixed_instruction"][0])
     if any(styles):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import math
 import re
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -45,15 +44,6 @@ class Challenge:
 
 
 @dataclass(slots=True, repr=False)
-class Page:
-    purpose: str
-    refs: list[Row]
-    binding: str
-    expires: int
-    cursor: str | None = None
-
-
-@dataclass(slots=True, repr=False)
 class Ticket:
     world: str
     contact: str
@@ -83,7 +73,6 @@ class Yunjian:
         self._lost: set[tuple[str, str]] = set()
         self._caps: Row = {}
         self._challenges: dict[tuple[str, str, str], Challenge] = {}
-        self._pages: OrderedDict[tuple[str, str, str], Page] = OrderedDict()
         self._tickets: dict[str, Ticket] = {}
         self.status: Row = {
             "status": "disabled",
@@ -159,7 +148,6 @@ class Yunjian:
         new = api if status == "connected" else None
         if new is not self._instance:
             self._challenges.clear()
-            self._pages.clear()
             self._lost.update((t.world, jid) for jid, t in self._tickets.items())
             self._tickets.clear()
         self._instance = new
@@ -238,9 +226,11 @@ class Yunjian:
 
     def _prune(self) -> None:
         now = clock()
-        for collection in (self._challenges, self._pages, self._tickets):
+        for collection in (self._challenges, self._tickets):
             for key, item in list(collection.items()):
                 if item.expires <= now:
+                    if isinstance(item, Ticket):
+                        self._lost.add((item.world, key))
                     del collection[key]
 
     def accepts(self, event: Any) -> bool:
@@ -329,6 +319,10 @@ class Yunjian:
                     if not self.status["group"]:
                         return []
                     source = {"group_id": s.group, "source_session_id": s.umo}
+                    if automatic:
+                        # A keyword match in someone else's group message cannot
+                        # establish a fact about the current speaker.
+                        source["user_id"] = owner
                 elif wider:
                     source = {"user_id": owner}
                 else:
@@ -441,16 +435,31 @@ class Yunjian:
                             "subject": item.get("subject", ""),
                             "plan_status": item.get("plan_status", ""),
                         }
-                        if type(item.get("event_at")) is int:
-                            summary["event_at"] = item["event_at"]
+                        if automatic:
+                            # Yunqi's self denotes the bot, but a memory's self
+                            # is the account whose statement was recorded.
+                            summary["subject"] = {
+                                "self": "当前发言者本人",
+                                "assistant": "角色当时的发言",
+                                "reported": "转述，未经本人确认",
+                                "dialogue": "对话摘要",
+                                "interaction": "互动经过",
+                                "image": "图片说明",
+                                "context": "情境资料",
+                            }.get(summary["subject"], "历史资料")
+                        stamp = item.get("event_at")
+                        if type(stamp) in (int, float) and 0 <= stamp < 253402300800:
+                            summary["event_at"] = int(stamp)
                         target = item.get("target_time")
                         if (
                             isinstance(target, dict)
-                            and type(target.get("at")) is int
+                            and type(target.get("at")) in (int, float)
+                            and 0 <= target["at"] < 253402300800
                             and target.get("precision") in ("day", "minute")
                         ):
                             summary["target_time"] = {
-                                k: target[k] for k in ("at", "precision")
+                                "at": int(target["at"]),
+                                "precision": target["precision"],
                             }
                         if summary not in accepted:
                             accepted.append(summary)
@@ -458,7 +467,9 @@ class Yunjian:
 
                 result = await self.db.read(permitted)
                 if (
-                    self._instance is not api
+                    self.probe()["status"] != "connected"
+                    or self._instance is not api
+                    or (cross and not self.status["same_user_cross_session"])
                     or not self._enabled()
                     or (wider and self._recall_scope() != "persona")
                 ):
@@ -499,23 +510,19 @@ class Yunjian:
         api = self._api()
         limits = self._caps["limits"]
         self._prune()
-        follow = purpose == "followup"
-        if follow:
 
-            def authorized(c: DB):
-                ctx = access(c, s.world, s.contact, clock())
-                ctx.require("private")
-                ctx.require("care")
-                if not ctx.settings["delivery"]:
-                    raise Problem("请先为当前角色开启主动消息。")
-                if ctx.paused_until > clock() or "care" not in ctx.rules.types:
-                    raise Problem("此会话已暂停主动关心，可在联系策略中调整。")
+        def authorized(c: DB):
+            ctx = access(c, s.world, s.contact, clock())
+            ctx.require("private")
+            ctx.require("care")
+            if not ctx.settings["delivery"]:
+                raise Problem("请先为当前角色开启主动消息。")
+            if ctx.paused_until > clock() or "care" not in ctx.rules.types:
+                raise Problem("此会话已暂停主动关心，可在联系策略中调整。")
 
-            await self.db.read(authorized)
-            self._check_active(api)
-        if follow and not clock() <= start < end <= clock() + min(
-            604800, limits["followup_seconds"]
-        ):
+        await self.db.read(authorized)
+        self._check_active(api)
+        if not clock() <= start < end <= clock() + min(604800, limits["followup_seconds"]):
             raise Problem("请选择未来七天内的明确时段。")
         user = str(event.get_sender_id())
         if (
@@ -530,10 +537,9 @@ class Yunjian:
         for key in ("include_timing", "include_participation", "include_dormant"):
             if key in advertised:
                 filters[key] = key != "include_dormant"
-        if follow or pending:
-            if not self.status["pending"]:
-                raise Problem("当前云笺未提供待办筛选能力，未扩大查询范围。", 409)
-            filters["plan_status"] = "pending"
+        if not self.status["pending"]:
+            raise Problem("当前云笺未提供待办筛选能力，未扩大查询范围。", 409)
+        filters["plan_status"] = "pending"
 
         def allowed(item: Row, receipt: str) -> bool:
             ref = item.get("ref") or {}
@@ -551,9 +557,9 @@ class Yunjian:
                 or not item["text"].strip()
             ):
                 return False
-            if (follow or pending) and item.get("plan_status") != "pending":
+            if item.get("plan_status") != "pending":
                 return False
-            if follow and item.get("subject") != "self":
+            if item.get("subject") != "self":
                 return False
             if (
                 "include_participation" in advertised
@@ -614,52 +620,16 @@ class Yunjian:
                         for x in fresh["items"]
                         if x.get("ref") in refs and allowed(x, receipt)
                     ]
-                    if follow and (
-                        len(resolved) != len(refs) or len(eligible) != len(page["items"])
-                    ):
+                    if len(resolved) != len(refs) or len(eligible) != len(page["items"]):
                         return "对应记录已有变化或涉及其他人，请在原私聊说明自己的具体事项后重新申请。"
                     matches.extend(resolved)
-                    if not follow and resolved:
-                        refs = [x["ref"] for x in resolved]
-                        k = (s.umo, user, page["binding"])
-                        self._pages[k] = Page(
-                            purpose,
-                            refs,
-                            page["binding"],
-                            clock() + min(3600, limits["reference_seconds"]),
-                        )
-                        while len(self._pages) > 256:
-                            self._pages.popitem(last=False)
                 cursor = page.get("next_cursor")
-                if not cursor or len(matches) >= (2 if follow else 5):
+                if not cursor or len(matches) >= 2:
                     break
             await self.db.read(lambda c: self._scope(c, s))
             self._check_active(api)
             if not matches:
                 return "当前私聊没有可用记录。"
-            if not follow:
-                sections = []
-                for item in matches[:5]:
-                    label = {
-                        "reported": "转述",
-                        "assistant": "角色发言",
-                        "interaction": "互动",
-                        "dialogue": "对话",
-                        "self": "本人",
-                        "context": "情境",
-                        "image": "图像",
-                    }.get(item.get("subject"), "摘要")
-                    if item.get("subject") != "self" and (
-                        item.get("participation") or {}
-                    ).get("is_participant"):
-                        label += " · 参与，未认定具体分工"
-                    when = (
-                        " · " + timing(item)[0]
-                        if item.get("plan_status") == "pending"
-                        else ""
-                    )
-                    sections.append(f"· {label} | {item['text'][:240]}{when}")
-                return "本次可用的摘要\n" + "\n".join(sections)
             if len(matches) != 1 or cursor:
                 return "可能有多条相关事项，请缩小关键词后重新申请。"
             description, precise = timing(matches[0])
@@ -853,7 +823,6 @@ class Yunjian:
         for k, ch in list(self._challenges.items()):
             if (not world or ch.world == world) and (not contact or ch.contact == contact):
                 del self._challenges[k]
-        self._pages.clear()
         await self._cancel_many(
             [
                 jid
@@ -863,14 +832,9 @@ class Yunjian:
         )
 
     async def maintain(self) -> None:
-        """Poll only held page receipts. No user or memory table scan is involved."""
+        """Retire expired or disconnected follow-ups without polling chat history."""
         self._prune()
-        if (
-            not self._pages
-            and not self._tickets
-            and not self._lost
-            and not self._challenges
-        ):
+        if not self._tickets and not self._lost and not self._challenges:
             return
         self.probe()
         if self._lost:
@@ -905,22 +869,6 @@ class Yunjian:
 
             valid = await self.db.read(active)
             await self._cancel_many([jid for w, jid in held if (w, jid) not in valid])
-        for key, page in list(self._pages.items())[:8]:
-            if not self._enabled() or self._instance is not api:
-                return
-            try:
-                async with asyncio.timeout(4):
-                    result = await api.poll_invalidations(
-                        page.cursor, caller=self.owner, binding=page.binding
-                    )
-                page.refs = [r for r in page.refs if r not in result["items"]]
-                page.cursor = result["next_cursor"]
-                if result["reset"] or not page.refs:
-                    self._pages.pop(key, None)
-                elif key in self._pages:
-                    self._pages.move_to_end(key)
-            except Exception:
-                self._pages.pop(key, None)
 
     async def sync_role_life(self, identity: Any) -> None:
         """Submit a small idempotent batch only to an explicitly supported partner."""

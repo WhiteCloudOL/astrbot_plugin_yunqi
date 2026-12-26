@@ -27,6 +27,10 @@ CONTEXTS = (
     ("征求意见", "建议", "怎么选", "觉得呢", "怎么办", "推荐", "哪个好"),
     ("安慰", "失落", "失望", "不开心", "沮丧", "没通过", "好烦"),
 )
+SUPPORT = len(CONTEXTS) - 1
+NEGATED = re.compile(
+    r"(?:不|没(?:有|能)?|未)(?:太|很|那么)?(?:开心|高兴|成功|好看|通过)|不太好"
+)
 SEPARATORS = re.compile(r"[，、。；：,;:/\s]+")
 WORD = re.compile(r"[a-z0-9_]+", re.ASCII)
 MAX_MATCHES = 3
@@ -57,8 +61,8 @@ def _contains(text: str, phrase: str) -> bool:
 
 def _contexts(text: str) -> tuple[int, ...]:
     # Negations can otherwise make apologies or disappointment sound celebratory.
-    if re.search("不开心|没成功|不高兴|不太好|没通过", text):
-        return (len(CONTEXTS) - 1,)
+    if NEGATED.search(text):
+        return (SUPPORT,)
     return tuple(i for i, group in enumerate(CONTEXTS) if any(k in text for k in group))
 
 
@@ -113,7 +117,7 @@ class Catalog:
                 row["kind"],
                 normalize(row["term"]),
                 tuple(normalize(x) for x in json.loads(row["triggers"] or "[]") if x),
-                tuple(x for x in SEPARATORS.split(normalize(row["avoid"])) if len(x) >= 2),
+                tuple(x for x in SEPARATORS.split(normalize(row["avoid"])) if x),
                 _contexts(row["term"]) if row["kind"] == "expression" else (),
                 row["expires_at"] or 0,
                 row["confidence"],
@@ -168,6 +172,7 @@ def select(
         else {}
     )
     cues = set(_contexts(text))
+    support_only = cues == {SUPPORT}
     ranked: dict[str, list[tuple[int, float, str]]] = defaultdict(list)
     for k in keys:
         if k.learned and not enabled.get(k.kind):
@@ -184,6 +189,10 @@ def select(
             group = k.term
         else:
             if not ctx.allows("imitate") or k.confidence < 0.75:
+                continue
+            # A literal trigger like 成功 also occurs in 没成功. Do not let it
+            # override a clearly negative context with a conflicting style.
+            if support_only and k.contexts and SUPPORT not in k.contexts:
                 continue
             score = (
                 triggers * 6

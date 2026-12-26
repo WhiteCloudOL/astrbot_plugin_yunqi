@@ -235,6 +235,36 @@ def test_review_is_atomic_and_changes_immediately_affect_recall(tmp_path):
         )
 
 
+def test_negative_context_overrides_literal_style_triggers_and_jargon_exclusions(tmp_path):
+    """A negated success must not prompt celebration, even with a literal match."""
+    now = clock()
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now)
+        s, _ = _ingest(c, "开窑成功了", now)
+        ctx = access(c, w, s.subject, now)
+        for kind, term, meaning, avoid in (
+            ("expression", "成功", "轻快地祝贺", ""),
+            ("jargon", "开窑", "发布新画", "泥、陶"),
+        ):
+            learning.save(
+                c,
+                w,
+                learning.Phrase(
+                    audience=s.audience,
+                    kind=kind,
+                    term=term,
+                    meaning=meaning,
+                    state="use",
+                    confidence=0.9,
+                    triggers=[term],
+                    avoid=avoid,
+                ),
+                now,
+            )
+        assert len(lexicon.select(c, ctx, "开窑成功了", now, s.generation)) == 2
+        assert not lexicon.select(c, ctx, "这回陶杯开窑没成功", now, s.generation)
+
+
 @pytest.mark.parametrize("automatic", [False, True])
 def test_learning_is_scoped_and_never_overwrites_a_human_decision(tmp_path, automatic):
     """Queue evidence first, keep uncertain items pending and respect source withdrawal."""
