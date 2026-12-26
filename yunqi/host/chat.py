@@ -707,6 +707,8 @@ async def after_sent(rt: Runtime, event: Any) -> None:
             raise Problem("本轮人设已经改变。")
         now = clock()
         ctx = access(c, s.world, s.subject, now)
+        if turn.suggestion and turn.fingerprint in rt.recalled:
+            turn.suggestion = None
         history_allowed = (
             s.group
             and ctx.version == s.policy

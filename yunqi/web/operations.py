@@ -107,8 +107,16 @@ def configure(
                 "DELETE FROM phrase WHERE world_id=? AND id IN (SELECT phrase_id FROM evidence_link WHERE world_id=?)",
                 (w, w),
             )
-        if "analysis" not in cfg.features or "analysis" in cfg.denied:
+        if {"record", "reference"} & set(cfg.denied):
             c.execute("DELETE FROM proposal WHERE world_id=?", (w,))
+        else:
+            if "relation" in cfg.denied:
+                c.execute("DELETE FROM proposal WHERE world_id=? AND kind='relation'", (w,))
+            if "analysis" not in cfg.features or "analysis" in cfg.denied:
+                c.execute(
+                    "DELETE FROM proposal WHERE world_id=? AND json_type(body,'$.project_idea') IS NULL",
+                    (w,),
+                )
     else:
         before = cfg.model_copy(deep=True)
         cfg.delivery_override = override

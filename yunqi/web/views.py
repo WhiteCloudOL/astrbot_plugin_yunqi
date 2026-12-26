@@ -779,6 +779,7 @@ def library(c: DB, w: str, op: str, p: ListQuery) -> Row:
                     continue
         if op == "suggestions":
             r["body"] = unpack(r["body"])
+            r["body"].pop("project_idea", None)
             r["label"] = people.display(access(c, w, r["contact_id"], clock()).contact)
         if op == "tasks":
             r.pop("payload")

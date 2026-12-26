@@ -457,20 +457,21 @@ def _resolve(c: DB, r: Row, proposal: Outcome, now: int) -> str:
             (w, w, ident),
         )
         wake_event(c, w, ident, now)
-    elif r["visibility"] != "private":
-        for kind, title in (("item", proposal.item), ("habit", proposal.habit)):
-            if not title:
-                continue
-            if not value(
+    elif r["visibility"] != "private" and proposal.item:
+        # Habits need repeated, still-visible evidence. Only an acquired item
+        # can become a durable note from a single completed step.
+        if not value(
+            c,
+            "SELECT 1 FROM life_note WHERE world_id=? AND kind='item' AND title=? LIMIT 1",
+            (w, proposal.item),
+        ):
+            note(
                 c,
-                "SELECT 1 FROM life_note WHERE world_id=? AND kind=? AND title=? LIMIT 1",
-                (w, kind, title),
-            ):
-                note(
-                    c,
-                    w,
-                    Note(kind=kind, title=title, body=proposal.result, at=at, ref=ident),
-                )
+                w,
+                Note(
+                    kind="item", title=proposal.item, body=proposal.result, at=at, ref=ident
+                ),
+            )
     audit(c, w, "system", "step." + proposal.change, ident)
     return "blocked" if blocked else "finished"
 
@@ -619,7 +620,7 @@ def dialogue_events(
     return records
 
 
-def state(c: DB, w: str, now: int) -> Row:
+def state(c: DB, w: str, now: int, *, public: bool = False) -> Row:
     """Compute short-lived energy and mood independently of relationship evidence."""
     _, cfg = settings(c, w)
     recent = rows(
@@ -628,8 +629,8 @@ def state(c: DB, w: str, now: int) -> Row:
          AND (status='finished' OR (status='blocked' AND EXISTS(
               SELECT 1 FROM life_step s WHERE s.world_id=e.world_id AND s.event_id=e.id AND s.phase='blocked')))
          AND starts_at>=? AND starts_at<=? AND ends_at>? AND ends_at<=?
-         AND visibility IN ('public','character') ORDER BY ends_at DESC,id DESC LIMIT 12""",
-        (w, now - 2 * 86400, now, now - 86400, now),
+         AND visibility IN ('public',?) ORDER BY ends_at DESC,id DESC LIMIT 12""",
+        (w, now - 2 * 86400, now, now - 86400, now, "public" if public else "character"),
     )
     mood = None
     energy = 75
@@ -643,16 +644,20 @@ def state(c: DB, w: str, now: int) -> Row:
                 "tired": "有点累",
                 "mixed": "心情复杂",
                 "sad": "低落",
-            }.get(fields["mood"], cfg.baseline)
-    note_row = one(
-        c,
-        """SELECT body FROM life_note n WHERE n.world_id=? AND n.kind='mood'
+            }.get(fields["mood"])
+    note_row = (
+        None
+        if public
+        else one(
+            c,
+            """SELECT body FROM life_note n WHERE n.world_id=? AND n.kind='mood'
            AND n.at<=? AND (n.expires_at IS NULL OR n.expires_at>?)
            AND (coalesce(n.ref,'')='' OR EXISTS(
              SELECT 1 FROM life_event e WHERE e.world_id=n.world_id AND e.id=n.ref
                AND e.visibility IN ('public','character') AND e.status='finished' AND e.ends_at<=?
            )) ORDER BY n.at DESC,n.id DESC LIMIT 1""",
-        (w, now, now, now),
+            (w, now, now, now),
+        )
     )
     local = datetime.fromtimestamp(now, zone(cfg.timezone)).strftime("%H:%M")
     resting = (
@@ -669,11 +674,11 @@ def state(c: DB, w: str, now: int) -> Row:
         c,
         """SELECT 1 FROM life_event WHERE world_id=? AND status='ongoing'
            AND starts_at>=? AND starts_at<=? AND ends_at>?
-           AND visibility IN ('public','character') LIMIT 1""",
-        (w, now - 86400, now, now),
+           AND visibility IN ('public',?) LIMIT 1""",
+        (w, now - 86400, now, now, "public" if public else "character"),
     ):
         energy -= 12
-    mood = mood or cfg.baseline
+    mood = mood or ("平静" if public else cfg.baseline)
     sociability = (
         energy
         + (8 if mood == "开心" else -15 if mood in ("低落", "有点累") else 0)

@@ -45,7 +45,7 @@ from ..domain.group_turns import PEER
 from ..domain.limits import blocked
 from ..domain.persona import persona_context
 from ..domain.policy import access
-from ..services import bindings, lexicon, life, local_context
+from ..services import bindings, habits, lexicon, life, local_context, project_mood
 from ..services.delivery import Delivery, Halt, MessagePlan
 from ..services.prompts import public_voice
 from ..services.usage import BudgetExceeded
@@ -255,13 +255,39 @@ class Dispatch:
                 ORDER BY starts_at DESC LIMIT 1""",
                 (j["world_id"], now, now, int(bool(j["group"]))),
             )
-            if j["group"]:
-                return {"当前公开活动": activity["milestone"][:120]} if activity else {}
-            state = life.state(c, j["world_id"], now)
-            return {
-                "心情": state["mood"][:120],
-                "当前活动": activity["milestone"][:120] if activity else "",
-            }
+            public = bool(j["group"])
+            details = {}
+            if not public:
+                details["心情"] = life.state(c, w, now)["mood"][:120]
+            if activity:
+                details["当前公开活动" if public else "当前活动"] = activity["milestone"][
+                    :120
+                ]
+            if (
+                event
+                and ctx.config.chat_life_context
+                and ctx.allows("reference")
+                and event["status"] == "finished"
+            ):
+                if tone := project_mood.hint(
+                    c, w, now, public=public, ctx=ctx, event_id=event["id"]
+                ):
+                    details["项目语气"] = j["project_mood"] = tone
+                if ctx.config.chat_preference_context and kind in (
+                    "daily",
+                    "interest",
+                    "group_open",
+                ):
+                    routine = habits.recent(c, w, now, public=public)
+                    if (
+                        routine
+                        and not forbidden(c, ctx, routine)
+                        and normalize(routine)
+                        in normalize(event["milestone"] + " " + event["facts"])
+                    ):
+                        j["tendency"] = routine
+                        details["近期倾向"] = f"{routine}。近来常做，提及时别说成每天如此。"
+            return details
 
         state = await self.db.read(current_life) if kind != "group_reply" else {}
         fact = {
@@ -528,6 +554,8 @@ class Dispatch:
                 contribution["公开经历"] = window["contribution"]
             if role_state := window.get("role_state"):
                 contribution["语气参考"] = role_state.get("心情", "")
+                if cue_tone := role_state.get("项目语气"):
+                    contribution["项目语气"] = cue_tone
             weather_related = local_context.WEATHER_TOPIC.search(cue)
             if weather_related or re.search(r"几点|周几|节日|放假|日期|当地时间", cue):
                 contribution["角色当地"] = {
@@ -817,6 +845,14 @@ class Dispatch:
                 raise Problem("提交条件已变更。", 409)
             if j["kind"] == "group_reply" and not self.air.valid(c, j, now):
                 raise Problem("当前话题或引用授权已变化。", 409)
+            if (tone := j.get("project_mood")) and tone != project_mood.hint(
+                c, w, now, public=bool(j["group"]), ctx=j["ctx"], event_id=j["event_id"]
+            ):
+                raise Problem("角色状态已变化。", 409)
+            if (routine := j.get("tendency")) and routine != habits.recent(
+                c, w, now, public=bool(j["group"])
+            ):
+                raise Problem("生活习惯已变化。", 409)
 
         sealed = False
         warning = False

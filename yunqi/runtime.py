@@ -82,6 +82,8 @@ class Runtime:
         self._workers: list[asyncio.Task] = []
         self._watch: set[tuple[str, str]] = set()
         self._ticks: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self.recalled: OrderedDict[str, None] = OrderedDict()
+        self._pending_recalls: set[str] = set()
         self._counter = 0
         self.turns = Turns()
         self.profile_samples = profile_learning.ProfileSamples()
@@ -484,6 +486,13 @@ class Runtime:
         """Delay direct intake until host checks complete. Never wake a passive group."""
         if not self.enabled or event.get_extra("action_type") == "live":
             return False
+        raw = getattr(event.message_obj, "raw_message", None)
+        if (
+            isinstance(raw, dict)
+            and raw.get("notice_type") in ("friend_recall", "group_recall")
+            and raw.get("post_type") == "notice"
+        ):
+            return self.observe(event, cfg)
         if directed(event, cfg):
             event.set_extra(ADMISSION, self.activation)
             return True
@@ -530,12 +539,11 @@ class Runtime:
         wake = directed(event, cfg)
         raw = getattr(event.message_obj, "raw_message", None)
         withdrawal = (
-            group
-            and isinstance(raw, dict)
+            isinstance(raw, dict)
             and raw.get("post_type") == "notice"
-            and raw.get("notice_type") == "group_recall"
+            and raw.get("notice_type") == ("group_recall" if group else "friend_recall")
             and event.get_platform_name() == "aiocqhttp"
-            and str(raw.get("group_id")) == group
+            and str(raw.get("group_id") or "") == group
             and str(raw.get("self_id")) == str(event.get_self_id())
         )
         if key in self._ticks or wake or not group or key in self._watch or withdrawal:
@@ -546,14 +554,33 @@ class Runtime:
                 self._ticks.popitem(last=False)
         # Even a group with passive replies off can supply host history on @.
         if withdrawal:
-            self.air.retract(
-                key[0],
-                str(event.get_self_id()),
-                group,
-                str(raw.get("user_id") or ""),
-                str(raw.get("message_id") or ""),
-                self._ticks[key],
-            )
+            sender = str(raw.get("user_id") or "")
+            message_id = str(raw.get("message_id") or "")
+            if group:
+                self.air.retract(
+                    key[0],
+                    str(event.get_self_id()),
+                    group,
+                    sender,
+                    message_id,
+                    self._ticks[key],
+                )
+            if sender and message_id:
+                source = digest(
+                    key[0],
+                    str(event.get_self_id()),
+                    str(event.unified_msg_origin),
+                    sender,
+                    message_id,
+                )
+                self.recalled[source] = None
+                if len(self.recalled) > 256:
+                    self.recalled.popitem(last=False)
+                # Coalesce notices even when normal intake is saturated.
+                if len(self._pending_recalls) < 256:
+                    self._pending_recalls.add(source)
+                if self._intake.empty():
+                    self._intake.put_nowait((None, None, self._ticks[key]))
             return False
         if not wake and (not group or key not in self._watch):
             return False
@@ -693,6 +720,20 @@ class Runtime:
             a, future, tick = await self._intake.get()
             result = None
             try:
+                if self._pending_recalls:
+                    batch = tuple(self._pending_recalls)
+                    await self.db.write(
+                        lambda c, keys=batch: (
+                            c.execute(
+                                f"""DELETE FROM proposal WHERE kind='relation'
+                            AND json_extract(body,'$.project_idea.source') IN ({",".join("?" for _ in keys)})""",
+                                keys,
+                            ).rowcount
+                        )
+                    )
+                    self._pending_recalls.difference_update(batch)
+                if a is None:
+                    continue
                 inc = await self.identity.resolve(a)
                 if not self.enabled or not inc:
                     if a.wake and not a.command and self.enabled:

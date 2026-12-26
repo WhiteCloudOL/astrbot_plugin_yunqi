@@ -201,7 +201,8 @@
           "activity": "清理厨房，照料阳台植物",
           "location": "家中",
           "outcome": {
-            "result": "发现养护的绿植长出了一片新叶",
+            "result": "晚饭后给阳台绿植浇水，发现一片新叶",
+            "habit": "晚饭后给阳台绿植浇水",
             "topic": "绿植新叶",
             "importance": 45,
             "mood": "happy"

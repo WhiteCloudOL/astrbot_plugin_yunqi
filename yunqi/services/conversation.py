@@ -33,7 +33,17 @@ from ..domain.decisions import (
 from ..domain.persona import profile_values
 from ..domain.policy import Access, access, address
 from ..storage.database import DB, one, rows, value
-from . import air, book, lexicon, life, local_context, people
+from . import (
+    air,
+    book,
+    habits,
+    lexicon,
+    life,
+    local_context,
+    people,
+    project_ideas,
+    project_mood,
+)
 from .air import CLOSED, SENSITIVE, SERIOUS
 from .bindings import audience_target, binding
 from .outreach import interrupt_replies, log, transition
@@ -41,7 +51,9 @@ from .prompts import Prompts, estimate, public_voice
 from .usage import BudgetExceeded, Call, reserve, settle
 
 TASK = re.compile(
-    r"代码|报错|调试|命令行|编程|翻译|求解|公式|化简|怎么安装|分析日志|写个脚本|数学题|[\w]+Error|Traceback|\x60{3}|https?://|\bSQL\b",
+    r"代码|报错|调试|命令行|编程|翻译|求解|公式|化简|怎么安装|分析日志|数学题|"
+    r"(?:写|改|优化|运行|调试|生成|检查)(?:一?[个段份下])?\s*(?:[a-zA-Z0-9.+#-]{1,20}\s*)?(?:脚本|程序|函数)|"
+    r"[\w]+Error|Traceback|\x60{3}|https?://|\bSQL\b",
     re.I,
 )
 REPAIR = re.compile(r"记错|不是我|弄反|纠正|搞错|认错|说反|说错|别记错")
@@ -115,11 +127,12 @@ RELATION = re.compile(
     r"什么关系|我们(?:俩|算|是|熟)|咱俩|我俩|对我.{0,6}(?:感觉|印象|看法)|你觉得我|我们认识|怎么看我|是朋友吗|关系怎么样"
 )
 OTHER = re.compile(
+    r"(?:群友|同学|同事|朋友|群主|管理员|别人|其他人).{0,10}(?:心情|状态|习惯|平时|日常|作息|最近怎么样)|"
     r"(?:我|他|她|群主|群友|管理员)(?:的|自己|本人|今天|明天|今年|明年|刚才|现在|正|最近|这会儿?){0,3}"
     r"(?:日程|计划|安排|行程|在[做忙干哪]|心情|状态|精神|有空|忙什么|干嘛|做什么|生日|"
-    r"年龄|年纪|多大|几岁|多少岁|性别|名字|昵称|住哪|住在|家乡|外貌|长什么样|爱好|兴趣)|"
+    r"年龄|年纪|多大|几岁|多少岁|性别|名字|昵称|住哪|住在|家乡|外貌|长什么样|爱好|兴趣|习惯|日常|作息|平时|经常)|"
     r"(?:替|帮|给)我.{0,6}(?:安排|制定|规划|写|做份|整理)|我(?:这边|这里|家乡)的?天气|"
-    r"\b(?:my|his|her|their)\s+(?:birthday|age|gender|name|schedule|plans|hobbies)\b",
+    r"\b(?:my|his|her|their)\s+(?:birthday|age|gender|name|schedule|plans|hobbies|habits?|routine)\b",
     re.I,
 )
 WEEKDAYS = "一二三四五六日"
@@ -174,6 +187,8 @@ class Turn:
     ambient_events: dict[str, int] = field(default_factory=dict)
     locked_name: str = ""
     address_checked: bool = False
+    suggestion: Row | None = None
+    echo: tuple[str, int, str] | None = None
 
     def __repr__(self) -> str:
         return f"Turn(stage={self.stage!r}, injected={self.injected})"
@@ -281,6 +296,8 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
     ctx = access(c, s.world, s.subject, now)
     if not ctx.allows("record") or not ctx.allows("reference"):
         return
+    if addressing.direct(inc):
+        project_ideas.withdraw(c, s, inc.text, now)
     if not s.group and (
         SERIOUS.search(inc.text)
         or BUSY.search(inc.text)
@@ -350,7 +367,7 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
                 "declined"
                 if BLOCKED.search(inc.text)
                 else "participant"
-                if PARTICIPATE.search(inc.text)
+                if re.search(r"我来选|我选|一起做|我投", inc.text)
                 else "interested"
             )
             if not re.search(r"不喜欢|不爱|讨厌|不感兴趣", inc.text) or role == "declined":
@@ -911,16 +928,9 @@ def prepare(
                 styles.append(
                     "在角色允许的范围内准确回应任务，沿用表达风格；需要细讲时，根据本轮要求组织完整说明，不加入无关生活或寒暄。"
                 )
-        if (
-            stage != "task"
-            or cfg.persona_hint
-            or active["host.dialogue.task"][1]
-            or preferences
-            or extension
-        ):
-            if cfg.persona_hint:
-                styles.insert(0, active["host.fixed_instruction"][0])
-            payload["style"] = styles
+        if cfg.persona_hint:
+            styles.insert(0, active["host.fixed_instruction"][0])
+        payload["style"] = styles
         if CLOCK.search(text) and stage in ("support", "repair", "closing"):
             turn.payload["clock"] = _clock(now, cfg.timezone, bool(TOMORROW.search(text)))
         return turn
@@ -1002,7 +1012,39 @@ def prepare(
     )
     if extension:
         payload["extension"] = extension
-    other = ambiguous or bool(OTHER.search(text))
+    # A short name in front of a check-in often refers to a third person.
+    # Leave genuine requests addressed to this persona intact.
+    subject = re.match(
+        r"^(?:请问|你知道|你觉得|你看)?([\u3400-\u9fffA-Za-z]{2,8}?)(?:的|最近|今天|这两天|现在){1,3}(?:心情|状态|作息|习惯|日常|怎么样)",
+        text,
+    )
+    other = ambiguous or bool(
+        OTHER.search(text)
+        or (
+            subject
+            and subject[1] != inc.target.persona_name
+            and not re.search(r"你|您|最近|今天|这两天|现在|这会", subject[1])
+        )
+        or re.match(
+            r"^(?:我的|他[们]?的|她[们]?的|我自己[的做]|我做的)(?!建议|提议|主意)", text
+        )
+        or (
+            (
+                owner := re.match(
+                    r"^(?:请问|你知道|你觉得)?([\u3400-\u9fffA-Za-z]{2,6})的.{1,14}(?:怎么样|后来|进度|进展|效果|做完|结果|试了)",
+                    text,
+                )
+            )
+            and owner[1] != inc.target.persona_name
+            and not re.search(
+                "你|您|建议|上次|之前|昨天|今天|最近|刚才|那个|那次", owner[1]
+            )
+        )
+    )
+    if other and not ambiguous and (FEELING.search(text) or FOLLOW.search(text)):
+        styles.append(
+            "先看清问的是谁。对方或旁人的近况以已有信息为准，不清楚就直说，不编见面或交流经历。"
+        )
     if cfg.chat_preference_context and not other:
         prefs = profile_values(
             cfg,
@@ -1016,6 +1058,35 @@ def prepare(
         }
         if prefs:
             payload["role_preferences"] = prefs
+        if (
+            cfg.chat_life_context
+            and not OTHER_DAY.search(text)
+            and not TOMORROW.search(text)
+            and re.search(
+                r"习惯|平时|经常|每天|日常|作息|最近.{0,5}(?:常做|常吃|常喝|爱上)|routine|habit",
+                text,
+                re.I,
+            )
+            and not re.search(
+                r"不习惯|习惯了|我的|他的|她的|帮我|教我|怎么养成|坏习惯|我.{0,6}(?:养成|习惯|每天|经常|平时)",
+                text,
+            )
+        ):
+            tendency = habits.recent(c, s.world, now, public=bool(s.group))
+            if (
+                tendency
+                and not forbidden(c, ctx, tendency)
+                and (
+                    related(text, tendency)
+                    or re.search(
+                        r"(?:有些?(?:什么|啥|哪些)|养成了?什么|说说你的?|你的|聊聊你的?|介绍下你的?)(?:新|小|生活|日常){0,2}(?:习惯|日常)|"
+                        r"(?:平时|经常|每天).{0,5}(?:干嘛|做什么|干啥|做啥|干什么)|\byour\b.{0,14}\b(?:routine|habits?)\b",
+                        text,
+                        re.I,
+                    )
+                )
+            ):
+                payload["recent_habit"] = tendency
     if not other:
         introduction = bool(
             re.search(r"你是谁|介绍.{0,4}自己|自我介绍|who are you", text, re.I)
@@ -1079,6 +1150,12 @@ def prepare(
         and not outside_window
         and (PRESENT.search(text) or AGENDA.search(text) or FEELING.search(text))
     )
+    if relation_allowed and direct and not other and cfg.chat_life_context:
+        turn.suggestion = project_ideas.propose(c, ctx, s, text, now)
+        if turn.suggestion:
+            payload["project_option"] = (
+                "对方在给项目提建议，按自己的意愿回应。愿意尝试时可以自然点明选项，不预告结果。"
+            )
 
     def matches_date(r: Row) -> bool:
         if outside_window:
@@ -1185,6 +1262,34 @@ def prepare(
                 }
             elif not chosen and matches_date(previous):
                 chosen = previous
+    echo = None
+    if (
+        relation_allowed
+        and direct
+        and not other
+        and cfg.chat_life_context
+        and not turn.suggestion
+        and not tomorrow_only
+        and not outside_window
+        and not BLOCKED.search(text)
+        and not REPAIR.search(text)
+    ):
+        echo = project_ideas.outcome(
+            c, ctx, s, text, now, chosen["project_id"] if chosen else ""
+        )
+        if (
+            echo
+            and matches_date(echo)
+            and _allowed_event(c, ctx, echo)
+            and (
+                not chosen
+                or not chosen["project_id"]
+                or chosen["project_id"] == echo["project_id"]
+            )
+        ):
+            chosen = echo
+        else:
+            echo = None
     selected = life.event_data(chosen) if chosen else None
     candidates = rows(
         c,
@@ -1240,7 +1345,11 @@ def prepare(
         if permission(c, j, target, now) or forbidden(c, target, j["topic"]):
             continue
         if linked:
-            if chosen and "previous_progress" in payload and chosen["id"] != linked["id"]:
+            if (
+                chosen
+                and ("previous_progress" in payload or echo)
+                and chosen["id"] != linked["id"]
+            ):
                 continue
             if not matches_date(linked) or not _allowed_event(c, ctx, linked):
                 continue
@@ -1313,6 +1422,12 @@ def prepare(
                 turn.fact_revision = selected["revision"]
                 if status == "finished":
                     payload["life"]["fact"] = selected["facts"]
+                    if echo and echo["id"] == selected["id"]:
+                        turn.echo = echo["suggestion"], echo["version"], echo["term"]
+                        payload["suggestion_result"] = {
+                            "choice": echo["term"],
+                            "scope": "本次对话的发言者曾提议，你明确答应试试。只结合这次已证实的结果，合适时顺口回应一句，不夸大对方的作用。",
+                        }
                 elif selected["facts"] and value(
                     c,
                     "SELECT 1 FROM life_step WHERE world_id=? AND event_id=? AND phase='blocked'",
@@ -1341,7 +1456,7 @@ def prepare(
                             "SELECT role FROM audience_experience WHERE world_id=? AND contact_id=? AND project_id=?",
                             (s.world, s.subject, selected["project"]),
                         )
-                        if involvement in ("participant", "responded"):
+                        if not turn.echo and involvement in ("participant", "responded"):
                             payload["participation"] = (
                                 "本人曾参与建议"
                                 if involvement == "participant"
@@ -1371,13 +1486,42 @@ def prepare(
         other=other,
         outside_window=outside_window,
     )
+    if (
+        not other
+        and cfg.chat_life_context
+        and not outside_window
+        and not tomorrow_only
+        and not turn.suggestion
+        and (
+            turn.fact_id
+            or (
+                not selected
+                and not period
+                and FEELING.search(text)
+                and (
+                    re.search(
+                        r"你(?:的|最近|今天|现在|这会儿?|这几天|此刻|还|这两天){0,3}(?:心情|感觉|状态|精神|还好|累|过得|怎么样)",
+                        text,
+                    )
+                    or re.fullmatch(
+                        r"(?:最近|今天|现在)?(?:心情|感觉|状态|过得)?(?:如何|还好吗|怎么样|好不好)[呀啊嘛呢?？!！]*",
+                        text.strip(),
+                    )
+                )
+            )
+        )
+    ):
+        if tone := project_mood.hint(
+            c, s.world, now, public=bool(s.group), ctx=ctx, event_id=turn.fact_id
+        ):
+            payload["project_mood"] = tone
     if not s.group and not other and not outside_window and LIFE.search(text):
         notes = rows(
             c,
             """SELECT kind,title,substr(body,1,320) AS body FROM life_note n WHERE world_id=? AND kind IN ('item','habit','outfit')
-             AND (coalesce(n.ref,'')='' OR EXISTS(SELECT 1 FROM life_event e
+             AND (coalesce(n.ref,'')='' OR (n.kind!='habit' AND EXISTS(SELECT 1 FROM life_event e
                  WHERE e.world_id=n.world_id AND e.id=n.ref AND e.status='finished'
-                 AND e.visibility IN ('public','character') AND e.ends_at<=?))
+                 AND e.visibility IN ('public','character') AND e.ends_at<=?)))
              AND at<=? AND (expires_at IS NULL OR expires_at>?) ORDER BY at DESC LIMIT 12""",
             (s.world, now, now, now),
         )
@@ -1432,6 +1576,36 @@ def inject(
     ):
         return ""
     parts = dict(turn.payload)
+    if habit := parts.get("recent_habit"):
+        if (
+            habit != habits.recent(c, s.world, now, public=bool(s.group))
+            or forbidden(c, ctx, habit)
+            or any(habit in block for block in existing)
+        ):
+            parts.pop("recent_habit")
+        else:
+            parts["recent_habit"] = {
+                "近期常做": habit,
+                "分寸": "只是近来的倾向，合适才提，不说成每天或一贯如此，不编没记录的细节。",
+            }
+    if parts.get("project_mood") and parts["project_mood"] != project_mood.hint(
+        c, s.world, now, public=bool(s.group), ctx=ctx, event_id=turn.fact_id
+    ):
+        parts.pop("project_mood")
+        parts.pop("state", None)
+    if turn.echo:
+        project = value(
+            c,
+            "SELECT project_id FROM life_event WHERE world_id=? AND id=?",
+            (s.world, turn.fact_id),
+        )
+        current = project_ideas.outcome(c, ctx, s, turn.text, now, project)
+        if (
+            not current
+            or current["id"] != turn.fact_id
+            or (current["suggestion"], current["version"], current["term"]) != turn.echo
+        ):
+            parts.pop("suggestion_result", None)
     if "role_facts" in parts and "role_preferences" in parts:
         facts = {
             key: value
@@ -1532,6 +1706,9 @@ def inject(
             parts["expression"] = [r[2] for r in selected]
     order = (
         "style_example",
+        "recent_habit",
+        "project_mood",
+        "project_option",
         "group_identity_history",
         "memory",
         "participation",
@@ -1553,6 +1730,7 @@ def inject(
         "vision",
         "locale",
         "calendar",
+        "suggestion_result",
     )
     # Only stable role and style material precedes this turn's changing facts.
     # Never vary the host system prompt, message history or tool definitions.
@@ -1596,6 +1774,8 @@ def inject(
                     lexicon.count_injection(
                         c, s.world, s.audience, s.generation, now, selected
                     )
+                if "suggestion_result" not in parts:
+                    turn.echo = None
                 turn.injected = count
                 return body
             except BudgetExceeded:
@@ -1714,6 +1894,8 @@ def sent(
             )
     if uncertain or not reply or not turn.text:
         return []
+    if turn.suggestion:
+        project_ideas.accept(c, ctx, s, turn.suggestion, reply, turn.fingerprint, now)
     if turn.fact_id and turn.injected and not PENDING.search(reply):
         shown = one(
             c,
@@ -1743,6 +1925,11 @@ def sent(
                 """INSERT OR IGNORE INTO audience_progress VALUES(?,?,?,'mentioned',?)""",
                 (s.world, s.audience, turn.fact_id, now),
             )
+            if turn.echo and turn.echo[2] in normalize(reply):
+                c.execute(
+                    "DELETE FROM proposal WHERE world_id=? AND contact_id=? AND id=? AND revision=?",
+                    (s.world, s.subject, *turn.echo[:2]),
+                )
     if analysis:
         turns = [["m1", "本人", turn.text[:300]]]
         if PROMISE.search(turn.text):

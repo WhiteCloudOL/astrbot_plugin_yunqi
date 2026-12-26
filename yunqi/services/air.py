@@ -42,7 +42,7 @@ from ..domain.group_turns import PEER, mark_audience, thread_message
 from ..domain.persona import persona_context
 from ..domain.policy import Access, access, allowed_time
 from ..storage.database import DB, Database, one, rows, value
-from . import life, people
+from . import life, people, project_mood
 from .outreach import RESERVED, Plan, create_job
 from .prompts import estimate, public_voice
 
@@ -107,6 +107,18 @@ HISTORY_RETENTION = 3600
 WINDOW_SPAN = 20
 REVIEW_HORIZON = 40
 REPLY_HORIZON = 65
+
+
+def _tone_current(c: DB, speaker: Access, now: int, event_id: str, state: Row) -> bool:
+    """Keep optional tone bound to the same visible outcome across queue waits."""
+    cue = state.get("项目语气")
+    return not cue or (
+        bool(event_id)
+        and cue
+        == project_mood.hint(
+            c, speaker.world, now, public=True, ctx=speaker, event_id=event_id
+        )
+    )
 
 
 def _clip(body: str, limit: int) -> str:
@@ -772,6 +784,7 @@ class Air:
                     c, entry.scope, entry.members, now, model=entry.includes_text
                 )
             )
+            and _tone_current(c, speaker, now, entry.event_id, entry.data["role_state"])
             and (fresh := access(c, j["world_id"], j["contact_id"], now)).contact[
                 "generation"
             ]
@@ -1344,6 +1357,7 @@ class Air:
                 or not current.settings["delivery"]
                 or not current.allows("group_reply")
                 or not (speaker := self._speaker(c, s, members, at, model=True))
+                or not _tone_current(c, speaker, at, source["id"], source["role_state"])
                 or self._gate(
                     c,
                     current,
@@ -1745,7 +1759,7 @@ class Air:
                     }
                     interested = selected
             if source:
-                current = life.state(c, s.world, now)
+                current = life.state(c, s.world, now, public=True)
                 activity = one(
                     c,
                     """SELECT visibility,milestone FROM life_event WHERE world_id=? AND status='ongoing'
@@ -1784,6 +1798,15 @@ class Air:
                     rule_invite=speaker.rules.reply_invitation
                     and ctx.rules.reply_invitation,
                 )
+                if source["id"] and not SERIOUS.search(focus):
+                    from .conversation import TASK
+
+                    if not TASK.search(focus) and (
+                        tone := project_mood.hint(
+                            c, s.world, now, public=True, ctx=speaker, event_id=source["id"]
+                        )
+                    ):
+                        source["role_state"]["项目语气"] = tone
                 interested = interested or selected
             return ctx, source, interested, allow_text, "", pacing
 
@@ -1917,6 +1940,7 @@ class Air:
                     milestone="、".join(source["tags"])[:80] or "群内讨论",
                     facts="",
                 )
+                source["role_state"].pop("项目语气", None)
                 relevant = ""
 
         if (
@@ -1969,6 +1993,8 @@ class Air:
                 return None, reason
             if not fresh.settings["delivery"] or fresh.rules.air == "watch":
                 return None, "delivery_off"
+            if not _tone_current(c, speaker, at, source["id"], source["role_state"]):
+                source["role_state"].pop("项目语气")
             if reply_scope.member != s.member:
                 words = answered.text + " " + (opening["text"] if opening else relevant)
                 if forbidden(c, speaker, words) or any(
