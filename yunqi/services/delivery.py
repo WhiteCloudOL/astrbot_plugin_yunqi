@@ -25,7 +25,9 @@ from .bindings import audience_target
 PLAN = "yunqi.output.v1"
 MANAGED = "yunqi.complete.v1"
 STOP = re.compile(
-    r"^(?:/云栖\s*)?(?:(?:请|先|你|给我|马上|现在|这次|本轮|麻烦)\s*)*(?:停(?:一下|止|下|了)?|别(?:再|继续)?(?:发|说|读|念|回复)|不要(?:再|继续)?(?:发|说|回复)|够了|打住|取消|暂停|闭嘴|stop\b)",
+    r"^(?:/云栖\s*)?(?:(?:请|先|你|给我|马上|现在|这次|本轮|麻烦)\s*)*"
+    r"(?:(?:停(?:一下|止|下|了)?|暂停|取消)(?=$|[\s，。！!？，,.?~～]|吧|啊|呀|哦|哈|啦|一下|发送|回复|输出|说话|朗读|生成|语音|这条|本轮)"
+    r"|别(?:再|继续)?(?:发|说|读|念|回复)|不要(?:再|继续)?(?:发|说|回复)|够了|打住|闭嘴|stop\b)",
     re.I,
 )
 NO_VOICE = re.compile(
@@ -222,6 +224,7 @@ class Delivery:
         """Admit a plan before adding any local instructions to a generation request."""
         if (
             self._closing
+            or not ctx.contact["platform_enabled"]
             or ident in self._plans
             or len(self._plans) >= 512
             or not self.rt.enabled
@@ -341,6 +344,12 @@ class Delivery:
         for plan in tuple(self._plans.values()):
             if plan.target.adapter != adapter or plan.group != group:
                 continue
+            if (
+                plan.target.platform == "aiocqhttp"
+                and "self_id" in raw
+                and str(raw["self_id"]) != plan.target.bot_account
+            ):
+                continue
             if not group and umo != plan.umo:
                 continue
             if notice:
@@ -351,6 +360,13 @@ class Delivery:
                 ) or (
                     notice in ("group_ban", "group_decrease")
                     and user in (plan.target.bot_account, plan.sender)
+                    and not (
+                        notice == "group_ban"
+                        and (
+                            raw.get("sub_type") == "lift_ban"
+                            or raw.get("duration") in (0, "0")
+                        )
+                    )
                 ):
                     plan.cancelled.set()
                 continue

@@ -5,6 +5,7 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 
 from yunqi.adapters.providers import BREEZE_MODEL, Providers
 from yunqi.adapters.speech import Speech
@@ -14,7 +15,7 @@ from yunqi.domain.expression import Spoken
 from yunqi.domain.policy import access
 from yunqi.domain.segments import Segment
 from yunqi.domain.settings import WorldConfig
-from yunqi.services import bindings, people, receipts
+from yunqi.services import people, receipts
 from yunqi.storage.database import migrate, value
 
 
@@ -23,7 +24,7 @@ def test_speech_retries_do_not_reopen_transport(tmp_path):
     target = Target("test", "test", "mock", "app", "persona", "云")
     now = clock()
     with closing(migrate(tmp_path / "speech.sqlite")) as c:
-        world = bindings.create(c, target, "", "Asia/Shanghai", now)
+        world = create_active(c, target, "", "Asia/Shanghai", now)
         item = Incoming(target, "mock:FriendMessage:user", "user", "", "", "", uid(), now)
         contact = people.ingest(c, item).contact
         ctx = access(c, world, contact, now)

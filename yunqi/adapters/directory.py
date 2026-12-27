@@ -84,7 +84,7 @@ def _resolve(c: DB, world: str, epoch: int, contact: str) -> tuple[_Claim, Acces
     ctx.require("reference")
     t = ctx.contact
     audience = t["audience_id"]
-    target = bindings.audience_target(c, world, audience, epoch)
+    target = bindings.audience_target(c, world, audience, epoch, management=True)
     group = t["group_id"] or ""
     user = t["account_id"] or ""
     if (

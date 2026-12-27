@@ -12,7 +12,9 @@ defineEmits<{ retry: [] }>();
   <div v-if="error" class="empty" role="alert">
     <CloudOff /><strong>暂时无法读取</strong>
     <p>{{ error }}</p>
-    <button class="secondary" @click="$emit('retry')"><RefreshCw />重试</button>
+    <UiButton class="secondary" @click="$emit('retry')"
+      ><RefreshCw />重试</UiButton
+    >
   </div>
   <div v-else-if="loading" class="empty" role="status">
     <LoaderCircle class="spin" />正在读取…

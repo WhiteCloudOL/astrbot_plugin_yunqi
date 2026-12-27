@@ -35,7 +35,7 @@ async def recheck(rt: Runtime) -> Row:
             c,
             """
         SELECT b.*,r.umo,a.group_id FROM route r
-        JOIN routed_audience b ON b.world_id=r.world_id AND b.epoch=r.epoch AND b.audience_id=r.audience_id
+        JOIN enabled_audience b ON b.world_id=r.world_id AND b.epoch=r.epoch AND b.audience_id=r.audience_id
         JOIN audience a ON a.world_id=r.world_id AND a.id=r.audience_id
         JOIN contact p ON p.world_id=r.world_id AND p.audience_id=r.audience_id
         WHERE b.state='active' AND p.hidden=0 AND b.host_key=? AND b.platform!='webchat'

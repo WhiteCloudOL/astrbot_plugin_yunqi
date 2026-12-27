@@ -2,6 +2,7 @@
 import { defineAsyncComponent, ref } from "vue";
 import { MessagesSquare, AudioLines } from "@lucide/vue";
 import { go } from "../state";
+import { outputScope } from "../output";
 import Sheet from "./Sheet.vue";
 const OutputPage = defineAsyncComponent(
   () => import("../pages/OutputPage.vue"),
@@ -10,6 +11,7 @@ const props = defineProps<{
   contact?: string;
   channel: string;
   level?: string;
+  endpoint?: string;
   embedded?: boolean;
   caption?: string;
 }>();
@@ -21,9 +23,12 @@ function open(key: Section) {
     return;
   }
   go(key, {
-    contact: props.contact,
+    ...outputScope(
+      props.level || (props.contact ? "contact" : "global"),
+      props.endpoint || "",
+      props.contact || "",
+    ),
     channel: props.channel,
-    level: props.level,
   });
 }
 </script>
@@ -34,12 +39,12 @@ function open(key: Section) {
     role="group"
     aria-label="会话操作"
   >
-    <button type="button" @click="open('messages')">
+    <UiButton type="button" @click="open('messages')">
       <span><MessagesSquare /></span>消息设置
-    </button>
-    <button type="button" class="speech" @click="open('speech')">
+    </UiButton>
+    <UiButton type="button" class="speech" @click="open('speech')">
       <span><AudioLines /></span>语音设置
-    </button>
+    </UiButton>
     <slot />
   </div>
   <Sheet

@@ -11,16 +11,21 @@ from yunqi.adapters.providers import Providers
 from yunqi.domain.core import Problem, Target, clock
 from yunqi.domain.outputs import PersonaBook
 from yunqi.domain.policy import settings
+from yunqi.domain.settings import ModelRule
 from yunqi.host.identity import HostIdentity, Persona
 from yunqi.services import bindings, book
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, migrate, rows
+from yunqi.web import control, forms
 from yunqi.web.persona_import import Generate, ImportBooks, generate, save_books
 
 TARGET = Target("source", "local", "instance", "bot", "stable", "云")
 
 
-def test_persona_generation_uses_verified_prompt_without_mutating_settings(tmp_path):
+@pytest.mark.parametrize("provider", ["", "temporary"])
+def test_persona_generation_uses_verified_prompt_without_mutating_settings(
+    tmp_path, provider
+):
     """The real provider pipeline receives only the selected persona, even without a session."""
 
     async def verify():
@@ -115,9 +120,8 @@ def test_persona_generation_uses_verified_prompt_without_mutating_settings(tmp_p
 
             context = SimpleNamespace(
                 get_all_providers=lambda: [
-                    SimpleNamespace(
-                        meta=lambda: SimpleNamespace(id="background", model="text")
-                    )
+                    SimpleNamespace(meta=lambda k=k: SimpleNamespace(id=k, model="text"))
+                    for k in ("background", "temporary")
                 ],
                 llm_generate=llm_generate,
             )
@@ -143,7 +147,10 @@ def test_persona_generation_uses_verified_prompt_without_mutating_settings(tmp_p
                 session=session,
             )
             result = await generate(
-                runtime, w, 1, Generate(kind="profile", preference="侧重衣着")
+                runtime,
+                w,
+                1,
+                Generate(kind="profile", preference="侧重衣着", provider=provider),
             )
             assert result["profile"] == {
                 "wardrobe": "亚麻衬衫",
@@ -158,14 +165,17 @@ def test_persona_generation_uses_verified_prompt_without_mutating_settings(tmp_p
                     }
                 ],
             }
-            assert observed[0]["chat_provider_id"] == "background"
+            assert observed[0]["chat_provider_id"] == (provider or "background")
             assert json.loads(observed[0]["prompt"]) == {
                 "persona": prompt,
                 "character_name": TARGET.persona_name,
                 "preference": "侧重衣着",
             }
             assert (await db.read(lambda c: settings(c, w)[1])).wardrobe == ""
-            books = await generate(runtime, w, 1, Generate(kind="books"))
+            books = await generate(runtime, w, 1, Generate(kind="books", provider=provider))
+            assert observed[1]["chat_provider_id"] == (provider or "background")
+            assert books["selection"]["id"] == result["selection"]["id"]
+            assert (await db.read(lambda c: settings(c, w)[1])).models == {}
             assert [item["title"] for item in books["items"]] == ["蓝湾工坊"]
             assert books["filtered"] == 3
             assert (
@@ -178,6 +188,122 @@ def test_persona_generation_uses_verified_prompt_without_mutating_settings(tmp_p
             with pytest.raises(Problem, match="24000"):
                 await generate(runtime, w, 1, Generate(kind="profile"))
             assert len(observed) == 2
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
+
+
+@pytest.mark.asyncio
+async def test_persona_cancel_targets_its_role_and_preserves_submitted_usage(tmp_path):
+    """Stopping a submitted draft leaves the HTTP task usable and unreported usage pending."""
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        w = await db.write(
+            lambda c: bindings.create(c, TARGET, "", "Asia/Shanghai", clock())
+        )
+        entered = asyncio.Event()
+
+        async def infer(**kwargs):
+            if not entered.is_set():
+                entered.set()
+                await asyncio.Event().wait()
+            return SimpleNamespace(completion_text='{"items":[]}')
+
+        async def refresh(force=False):
+            return True
+
+        context = SimpleNamespace(
+            get_all_providers=lambda: [
+                SimpleNamespace(meta=lambda: SimpleNamespace(id="draft", model="draft"))
+            ],
+            llm_generate=infer,
+        )
+        runtime = SimpleNamespace(
+            running=True,
+            persona_drafts={},
+            db=db,
+            providers=Providers(context, db, Prompts(), lambda: False),
+            identity=SimpleNamespace(
+                refresh=refresh,
+                inventoried=True,
+                source=TARGET.host_key,
+                personas={
+                    TARGET.persona_name: Persona(
+                        TARGET.persona_key, TARGET.persona_name, "云住在海边。", True
+                    )
+                },
+            ),
+        )
+        request = forms.Envelope(
+            world=w,
+            epoch=1,
+            params={"request_id": "sample", "provider": "draft", "kind": "books"},
+        )
+        pending = asyncio.create_task(control.call(runtime, "persona_generate", request))
+        await asyncio.wait_for(entered.wait(), 3)
+        stop = forms.Envelope(world=w, epoch=1, params={"id": "sample"})
+        for changed in ({"epoch": 2}, {"world": "other"}):
+            assert not (
+                await control.call(
+                    runtime, "persona_cancel", stop.model_copy(update=changed)
+                )
+            )["cancelled"]
+        assert (await control.call(runtime, "persona_cancel", stop))["cancelled"]
+        assert await asyncio.wait_for(pending, 3) == {"cancelled": True}
+        assert await db.read(
+            lambda c: rows(c, "SELECT state,error FROM usage_request")
+        ) == [{"state": "unknown", "error": "cancelled"}]
+        assert (await control.call(runtime, "persona_generate", request))["items"] == []
+    finally:
+        await db.close()
+
+
+def test_explicit_persona_provider_never_switches_to_configured_backup(tmp_path):
+    """Both discovery and inference failures must respect a one-off selection."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            w = await db.write(
+                lambda c: bindings.create(c, TARGET, "", "Asia/Shanghai", clock())
+            )
+            seen = []
+
+            async def infer(**kw):
+                seen.append(kw["chat_provider_id"])
+                if seen[-1] == "broken":
+                    raise RuntimeError("Error code: 404")
+                return SimpleNamespace(completion_text='{"items":[]}')
+
+            context = SimpleNamespace(
+                get_all_providers=lambda: [
+                    SimpleNamespace(meta=lambda k=k: SimpleNamespace(id=k, model=k))
+                    for k in ("broken", "backup")
+                ],
+                llm_generate=infer,
+            )
+            service = Providers(
+                context,
+                db,
+                Prompts(),
+                lambda: False,
+                defaults=lambda: {"background": "broken"},
+                policies=lambda: {"background": ModelRule(fallback="backup")},
+            )
+            data = {
+                "persona": "云居住在海边。",
+                "character_names": ["云"],
+                "preference": "",
+            }
+            for choice in ("missing", "broken"):
+                with pytest.raises(Problem):
+                    await service.run(w, "persona_books", data, provider_id=choice)
+            assert seen == ["broken"]
+            result = await service.run(w, "persona_books", data)
+            assert result["items"] == [] and seen == ["broken", "broken", "backup"]
         finally:
             await db.close()
 

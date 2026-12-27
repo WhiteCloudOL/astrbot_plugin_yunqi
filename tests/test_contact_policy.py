@@ -4,11 +4,14 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 
+from yunqi.domain import layers
 from yunqi.domain.core import Incoming, Target, pack, uid
 from yunqi.domain.policy import access, allowed_time
+from yunqi.domain.scopes import platform_key
 from yunqi.runtime import Runtime
-from yunqi.services import bindings, initiative, people
+from yunqi.services import initiative, people
 from yunqi.storage.database import migrate
 
 BOT = Target("test", "aiocqhttp", "default", "990001", "stable", "Test")
@@ -19,7 +22,7 @@ NOW = 1797576000
 def role(tmp_path):
     """Create a synthetic role with private and group defaults."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        world = bindings.create(c, BOT, "", "Asia/Shanghai", NOW)
+        world = create_active(c, BOT, "", "Asia/Shanghai", NOW)
         contacts = {
             "observe": True,
             "group_open": True,
@@ -31,6 +34,37 @@ def role(tmp_path):
             "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(config), world)
         )
         yield c, world
+
+
+def test_reset_one_equal_category_keeps_others_independent(role):
+    """A reset must neither freeze inherited categories nor unpin its siblings."""
+    c, world = role
+    scope = people.ingest(
+        c, Incoming(BOT, "default:FriendMessage:101", "101", "A", "", "", uid(), NOW)
+    )
+    key = platform_key(BOT.adapter)
+    values = {"promise": 2, "care": 2, "daily": 1}
+    layers.store(c, key, {"rules": {"per_kind": values}}, BOT.adapter)
+    data = people.detail(c, world, scope.contact, NOW)
+    assert data["kind_pins"] == []
+    for pinned in (["care", "promise"], ["care"]):
+        data = people.edit(
+            c,
+            world,
+            people.Edit(
+                contact=scope.contact,
+                revision=data["revision"],
+                rules={"per_kind": values},
+                kind_pins=pinned,
+            ),
+            NOW,
+        )
+        assert data["kind_pins"] == pinned
+    layers.store(
+        c, key, {"rules": {"per_kind": {"promise": 4, "care": 4, "daily": 3}}}, BOT.adapter
+    )
+    data = people.detail(c, world, scope.contact, NOW)
+    assert data["effective_rules"]["per_kind"] == {"promise": 4, "care": 2, "daily": 3}
 
 
 def test_group_inheritance_updates_both_observation_and_initiative(role):
@@ -143,7 +177,7 @@ def test_local_settings_respect_global_pause(role):
 def test_group_mode_defaults_attach_existing_group_without_a_wakeup(tmp_path):
     """A newly discovered generation-zero group can admit its next ordinary message."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        world = bindings.create(c, BOT, "", "Asia/Shanghai", NOW - 60)
+        world = create_active(c, BOT, "", "Asia/Shanghai", NOW - 60)
         c.execute(
             "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
             (pack({"rules": {"air": "natural"}}), world),
@@ -394,7 +428,8 @@ def test_profile_sampler_collects_ordinary_dialogue_and_isolates_subjects(role):
                 final.append((scope.subject, samples))
     assert len(final) == 2
     assert all(
-        len(samples) == 4 and all(member == subject for member, _ in samples)
+        len(samples) == 4
+        and all(item.contact == subject and item.fingerprint for item in samples)
         for subject, samples in final
     )
     sampler.clear(world)

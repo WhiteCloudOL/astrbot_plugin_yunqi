@@ -184,9 +184,9 @@ function task(kind: string) {
     </div>
     <template v-else>
       <div class="callout" v-if="d.restored">
-        已保留未保存的内容。<button class="link" @click="reset()">
+        已保留未保存的内容。<UiButton class="link" @click="reset()">
           重新加载
-        </button>
+        </UiButton>
       </div>
       <div v-if="finished || locked" class="stack">
         <article class="softbox">
@@ -197,23 +197,23 @@ function task(kind: string) {
         </article>
         <p v-if="locked && !finished">解锁后再进行更改。</p>
         <div class="row wrap" v-if="f.status === 'finished'">
-          <button class="secondary" @click="go('journal', { new: true })">
+          <UiButton class="secondary" @click="go('journal', { new: true })">
             补充日记
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             v-if="f.visibility !== 'private'"
             class="secondary"
             @click="task('feeling')"
           >
             <Sparkles />整理心情
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             class="secondary"
             v-if="f.visibility === 'public'"
             @click="go('works', { event: f.id, tab: 'moments', new: true })"
           >
             起草动态
-          </button>
+          </UiButton>
         </div>
       </div>
       <template v-else>
@@ -231,7 +231,7 @@ function task(kind: string) {
               : type === "project"
                 ? "项目名称"
                 : "标题"
-          }}<input data-focus v-model.trim="f.title" maxlength="120"
+          }}<UiInput data-focus v-model.trim="f.title" maxlength="120"
         /></label>
         <template v-if="type === 'event'">
           <TimeWindowEditor
@@ -266,7 +266,7 @@ function task(kind: string) {
             /></label>
           </div>
           <label class="field"
-            >话题或内容<input
+            >话题或内容<UiInput
               v-model="f.topic"
               maxlength="120"
               placeholder="用于关联兴趣和后续进展"
@@ -289,7 +289,7 @@ function task(kind: string) {
             />
           </div>
           <label class="field" v-if="f.status === 'finished' || f.facts"
-            >活动结果<textarea v-model="f.facts" maxlength="600" />
+            >活动结果<UiTextarea v-model="f.facts" maxlength="600" />
           </label>
           <div class="row between">
             锁定以避免自动改期<Toggle v-model="f.locked" label="锁定活动" />
@@ -303,16 +303,19 @@ function task(kind: string) {
             <Toggle v-model="f.share" label="完成后考虑分享" />
           </div>
           <label class="check" v-if="f.visibility !== 'private'"
-            ><input type="checkbox" v-model="f.image" />分享时需要作品图</label
+            ><UiInput
+              type="checkbox"
+              v-model="f.image"
+            />分享时需要作品图</label
           >
           <section class="stack tight">
             <h3>地点、服装与感受</h3>
             <div class="stack">
               <label class="field"
-                >地点<input v-model="f.location" maxlength="120"
+                >地点<UiInput v-model="f.location" maxlength="120"
               /></label>
               <label class="field"
-                >服装<input v-model="f.outfit" maxlength="600"
+                >服装<UiInput v-model="f.outfit" maxlength="600"
               /></label>
               <div class="fields">
                 <label class="field"
@@ -322,7 +325,7 @@ function task(kind: string) {
                     :options="moods"
                 /></label>
                 <label class="field"
-                  >精力变化（−50 至 50）<input
+                  >精力变化（−50 至 50）<UiInput
                     type="number"
                     v-model.number="f.energy"
                     min="-50"
@@ -331,7 +334,7 @@ function task(kind: string) {
               </div>
               <label class="field"
                 >重要程度 · {{ f.importance
-                }}<input
+                }}<UiInput
                   type="range"
                   v-model.number="f.importance"
                   min="0"
@@ -339,13 +342,13 @@ function task(kind: string) {
               /></label>
             </div>
           </section>
-          <button
+          <UiButton
             v-if="item && item.start > state.clock && !d.dirty"
             class="soft"
             @click="task('reschedule')"
           >
             <Sparkles />局部重排
-          </button>
+          </UiButton>
           <p
             class="callout warn"
             v-if="f.status === 'finished' || f.status === 'cancelled'"
@@ -355,13 +358,17 @@ function task(kind: string) {
         </template>
         <template v-if="type === 'project'">
           <label class="field"
-            >项目目标<textarea v-model.trim="f.goal" maxlength="600" />
+            >项目目标<UiTextarea v-model.trim="f.goal" maxlength="600" />
           </label>
           <label class="field"
-            >下一步<textarea v-model.trim="f.next" maxlength="600" />
+            >下一步<UiTextarea v-model.trim="f.next" maxlength="600" />
           </label>
-          <label class="field">兴趣关键词<Tags v-model="f.interests" /></label>
-          <label class="field">可用资源<Tags v-model="f.resources" /></label>
+          <div class="field">
+            兴趣关键词<Tags label="兴趣关键词" v-model="f.interests" />
+          </div>
+          <div class="field">
+            可用资源<Tags label="可用资源" v-model="f.resources" />
+          </div>
           <label class="field"
             >状态<SearchSelect
               v-model="f.state"
@@ -374,22 +381,26 @@ function task(kind: string) {
           /></label>
           <div class="fields">
             <label class="field"
-              >进度 · {{ f.progress }}%<input
+              >进度 · {{ f.progress }}%<UiInput
                 type="range"
                 min="0"
                 max="100"
                 v-model.number="f.progress" /></label
             ><label class="field"
               >熟练度 · {{ f.skill
-              }}<input type="range" min="0" max="100" v-model.number="f.skill"
+              }}<UiInput
+                type="range"
+                min="0"
+                max="100"
+                v-model.number="f.skill"
             /></label>
           </div>
           <div class="row wrap" v-if="item && f.state === 'active' && !d.dirty">
-            <button class="secondary" @click="emit('next', item.id)">
-              <Plus />安排下一步</button
-            ><button class="soft" @click="task('project')">
+            <UiButton class="secondary" @click="emit('next', item.id)">
+              <Plus />安排下一步</UiButton
+            ><UiButton class="soft" @click="task('project')">
               <Sparkles />寻找灵感
-            </button>
+            </UiButton>
           </div>
         </template>
         <template v-if="type === 'note'">
@@ -405,7 +416,7 @@ function task(kind: string) {
             />
           </div>
           <label class="field"
-            >内容<textarea v-model="f.body" maxlength="3000" rows="8" />
+            >内容<UiTextarea v-model="f.body" maxlength="3000" rows="8" />
           </label>
           <label class="field">
             <span v-if="f.kind === 'anniversary'">
@@ -422,41 +433,42 @@ function task(kind: string) {
           /></label>
           <div class="fields">
             <label class="field"
-              >关联地点<input v-model="f.location" maxlength="120" /></label
+              >关联地点<UiInput v-model="f.location" maxlength="120" /></label
             ><label class="field"
-              >关联活动<input v-model="f.activity" maxlength="120"
+              >关联活动<UiInput v-model="f.activity" maxlength="120"
             /></label>
           </div>
         </template>
       </template>
-      <button v-if="canSchedule" class="link" @click="schedule">
+      <UiButton v-if="canSchedule" class="link" @click="schedule">
         <Plus />基于此活动安排联系
-      </button>
+      </UiButton>
     </template>
     <template #footer>
-      <button
+      <UiButton
         class="link danger-text"
         v-if="type === 'note' && item && !remove"
         @click="remove = true"
       >
-        <Trash2 />删除</button
+        <Trash2 />删除</UiButton
       ><span class="grow" />
-      <button
+      <UiButton
         class="secondary"
         @click="remove ? (remove = false) : emit('close')"
       >
         {{ finished ? "关闭" : "返回" }}
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-if="!finished"
         :class="remove ? 'destructive' : 'primary'"
         :disabled="!!state.busy || !f.title"
+        v-check-dates
         @click="save"
       >
         <Unlock v-if="locked" /><Save v-else-if="!remove" />{{
           remove ? "确认删除" : locked ? "解锁" : "保存"
         }}
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

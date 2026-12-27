@@ -16,7 +16,7 @@ const choices = computed(() => {
 </script>
 <template>
   <div class="model-name">
-    <input
+    <UiInput
       v-model.trim="model"
       placeholder="模型名称"
       :aria-label="label"

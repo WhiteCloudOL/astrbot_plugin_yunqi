@@ -17,6 +17,57 @@ from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database
 
 
+def test_cancelling_before_provider_starts_releases_pending_quota(tmp_path):
+    """Cancellation while SQLite commits a reservation must not consume a day's allowance."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            world = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            await db.write(
+                lambda c: usage.save_quota(
+                    c, world, usage.Quota(dimension="global", cap=30), clock()
+                )
+            )
+            providers = Providers(SimpleNamespace(), db, Prompts(), lambda: False)
+            call = usage.Call(
+                world, "persona_profile", "provider", "model", clock(), 20, 10
+            )
+            loop = asyncio.get_running_loop()
+
+            def cancel_during_reservation(_connection):
+                loop.call_soon_threadsafe(pending.cancel)
+
+            async def submit():
+                return {"usage": {"input_tokens": 15, "output_tokens": 5}}
+
+            pending = asyncio.create_task(
+                providers.metered(
+                    call, submit, usage.normalize_usage, before=cancel_during_reservation
+                )
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            quota = (await db.read(lambda c: usage.quotas(c, world, clock())))[0]
+            assert quota["used"] == quota["reserved"] == 0
+            await providers.metered(call, submit, usage.normalize_usage)
+            quota = (await db.read(lambda c: usage.quotas(c, world, clock())))[0]
+            assert quota["used"] == 20 and quota["reserved"] == 0
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
+
+
 def test_air_deadline_is_recorded_as_timeout(tmp_path):
     """Expiry of the complete review budget is a timeout, not a voluntary cancellation."""
 

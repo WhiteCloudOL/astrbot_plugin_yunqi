@@ -8,22 +8,32 @@ import sqlite3
 
 from astrbot import __version__ as HOST_VERSION
 from astrbot.api import logger
+from astrbot.api.message_components import Plain
 
 from .. import VERSION
-from ..domain import presets
-from ..domain.core import Conflict, Problem, Row, Target, clock, digest, unpack
+from ..domain import segments
+from ..domain.core import Conflict, Problem, Row, Target, clock, digest, uid
 from ..domain.policy import access, calendar_window, settings
 from ..domain.regions import cities
 from ..domain.settings import WorldConfig
 from ..runtime import Runtime
-from ..services import bindings, clean_output, media, preferences, usage
-from ..storage.database import DB, need, one, rows, value
-from . import delivery, discovery, operations, persona_import
+from ..services import (
+    bindings,
+    clean_output,
+    media,
+    model_scope,
+    platforms,
+    preferences,
+    usage,
+)
+from ..storage.database import DB, one, rows, value
+from . import delivery, discovery, operations, persona_import, policy_editor
 from . import forms as f
 
 INVALIDATE = {
     "primary_save",
     "world_save",
+    "platform_policy_save",
     "global_save",
     "person_save",
     "person_change",
@@ -37,13 +47,9 @@ INVALIDATE = {
     "batch_remove",
     "remove",
     "prompt_save",
+    "model_scope_save",
     "prompt_reset",
     "binding",
-    "bind",
-    "transfer",
-    "activate",
-    "rollback",
-    "follow_rename",
     "quota_save",
     "quota_remove",
 }
@@ -97,29 +103,32 @@ async def diagnostics(rt: Runtime) -> Row:
 async def _trial(rt: Runtime, w: str, epoch: int, p: f.Trial) -> Row:
     if p.slot == "tts":
         raise Problem("请从语音模型旁的「试听」进入，选择会话和服务后再合成。", 409)
-    umo = await rt.session(w, epoch, p.contact)
+    umo = await rt.session(w, epoch, p.contact) if p.contact or not p.endpoint else ""
     if p.contact and not umo:
         raise Conflict("会话的登录账号或人设已变更，请选择当前会话。")
 
     def snapshot(c: DB):
         bindings.binding(c, w, epoch)
-        stored, cfg = settings(c, w)
         if p.contact:
             ctx = access(c, w, p.contact, clock())
+            if p.endpoint and ctx.contact["adapter"] != p.endpoint:
+                raise Problem("请选择此平台上的会话。")
+            cfg = ctx.config
             ctx.require("reference")
             if ctx.contact["umo"] != umo:
                 raise Conflict("会话已变化，请重新检查。")
+        else:
+            _, cfg = settings(c, w if p.endpoint else "", adapter=p.endpoint)
         asset = None
         if p.slot == "vision" and p.asset:
-            media.allowed(c, w, "vision")
+            media.allowed(c, w, "vision", cfg=cfg)
             r = media.asset(c, w, p.asset, clock())
             if r["visibility"] != "public":
                 raise Problem("试用视觉模型时请选择已确认的公开素材。")
             media.public_source(c, w, "", p.asset, clock())
             asset = (r["hash"], r["revision"])
         return cfg, (
-            stored["security_version"],
-            value(c, "SELECT revision FROM control WHERE id=1"),
+            *model_scope.generation_version(c, w),
             asset,
         )
 
@@ -176,6 +185,7 @@ async def _trial(rt: Runtime, w: str, epoch: int, p: f.Trial) -> Row:
                     20,
                     category="trial",
                     contact=p.contact,
+                    endpoint=p.endpoint,
                 ),
                 operation,
                 lambda _: usage.Usage(),
@@ -205,6 +215,7 @@ async def _trial(rt: Runtime, w: str, epoch: int, p: f.Trial) -> Row:
         epoch=epoch,
         trial=True,
         contact=p.contact,
+        endpoint=p.endpoint,
         images=images,
         provider_id=p.provider,
         policy_slot=p.slot,
@@ -224,12 +235,63 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
     now = clock()
     p = f.SCHEMAS[op].model_validate(env.params)
     w, epoch = env.world, env.epoch
+    if (isinstance(p, f.ModelScope) and p.level == "adapter") or (
+        op == "trial" and p.endpoint
+    ):
+        if p.endpoint not in {x["id"] for x in platforms.inventory(rt.identity)}:
+            raise Conflict("请选择已配置的平台实例。")
+    if op == "model_scope_save":
+        before = await rt.db.read(lambda c: model_scope.snapshot(c, w, p))
+        old = model_scope.Choices.model_validate(before["config"])
+        rt.providers.validate(old.models, p.config.models)
+        rt.providers.validate_policy(
+            old.model_policy, p.config.model_policy, p.config.models
+        )
+    if op in ("platform_policy", "platform_policy_save") and p.endpoint:
+        inventory = platforms.inventory(rt.identity)
+        if p.endpoint not in {r["id"] for r in inventory} and not await rt.db.read(
+            lambda c: value(
+                c, "SELECT 1 FROM platform_enabled WHERE adapter=? LIMIT 1", (p.endpoint,)
+            )
+        ):
+            raise Conflict("平台实例已变化，请重新选择。")
+    if op in ("platforms", "platforms_save"):
+        inventory = platforms.inventory(rt.identity)
+        if op == "platforms_save":
+            changed = await rt.db.write(
+                lambda c: platforms.save(c, p.roles, inventory, now)
+            )
+            await platforms.applied(rt, changed)
+        return await rt.db.read(lambda c: platforms.snapshot(c, inventory))
     if w and op in ("primary", "primary_save", "person"):
         await rt.refresh_admins(w, force=op == "primary_save")
     if op in ("output", "output_save", "output_audition"):
         return await delivery.call(rt, w, epoch, p, now)
+    if op == "persona_cancel":
+        pending = rt.persona_drafts.get((w, epoch, p.id))
+        return {
+            "cancelled": bool(pending and not pending.cancelling() and pending.cancel())
+        }
     if op == "persona_generate":
-        return await persona_import.generate(rt, w, epoch, p)
+        key = (w, epoch, p.request_id or uid())
+        if key in rt.persona_drafts:
+            raise Conflict("这次生成已在进行中，请等待结果。")
+        if not rt.running or len(rt.persona_drafts) >= 4:
+            raise Problem("正在处理其他生成请求，请稍后再试。", 503)
+        task = asyncio.create_task(
+            persona_import.generate(rt, w, epoch, p), name="yunqi:persona"
+        )
+        rt.persona_drafts[key] = task
+        try:
+            return await task
+        except asyncio.CancelledError:
+            # A draft cancelled from the view must not cancel its HTTP worker.
+            caller = asyncio.current_task()
+            if caller and caller.cancelling():
+                raise
+            return {"cancelled": True}
+        finally:
+            rt.persona_drafts.pop(key, None)
     if op == "persona_book_import":
         result = await rt.db.write(lambda c: persona_import.save_books(c, w, epoch, p))
         if result["imported"]:
@@ -247,12 +309,25 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         }
     if op == "setup":
         control = await rt.db.read(
-            lambda c: need(c, "SELECT revision,permits FROM control WHERE id=1")
+            lambda c: policy_editor.snapshot(c, "", 0, policy_editor.Scope())
         )
         return {
             "settings": rt.preferences.public(),
-            "global_revision": control["revision"],
-            **presets.catalog(unpack(control["permits"]).get("role_defaults", {})),
+            **{
+                k: control[k]
+                for k in (
+                    "global_revision",
+                    "factory_defaults",
+                    "role_defaults",
+                    "presets",
+                    "preset_fields",
+                    "preset_features",
+                    "primary_settings",
+                )
+            },
+            "interactions": {
+                k: control["config"][k] for k in f.GuideInteractions.model_fields
+            },
             "memory": rt.memory.probe(),
             "memory_feature": bool(
                 w
@@ -261,6 +336,18 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
             ),
             **rt.providers.choices(integrated=True),
             "resolved": await rt.model_context(w, epoch) if w and epoch else {},
+        }
+    if op == "output_preview":
+        p.policy.validate_range()
+        # Use the middle of the configured interval to make slider comparisons repeatable.
+        midpoint = (p.policy.low + p.policy.high) / 2
+        options = p.policy.model_copy(update={"low": midpoint, "high": midpoint})
+        parts = segments.compose([Plain(p.sample)], options, energy=p.energy)
+        return {
+            "parts": [
+                {"text": part.visible, "delay": part.delay, "note": part.note}
+                for part in parts
+            ]
         }
     if op == "availability":
         base = WorldConfig(timezone=rt.timezone)
@@ -281,7 +368,7 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
             "zone": base.timezone,
             "quiet": [base.rules.quiet_start, base.rules.quiet_end],
         }
-    if op == "preferences_save":
+    if op in ("preferences_save", "setup_finish"):
         if p.models is not None:
             rt.providers.validate(rt.preferences.current.models, p.models)
         if p.model_policy is not None or p.models is not None:
@@ -292,7 +379,40 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
                 p.models if p.models is not None else existing.models,
             )
         previous_memory = rt.preferences.current.yunjian_enabled
-        updated = await rt.preferences.save(p)
+        if op == "setup_finish":
+            inventory = platforms.inventory(rt.identity)
+            changed_roles: set[str] = set()
+            voices = rt.providers.choices()["rules"]["tts"]["ids"] if p.output else []
+
+            def finish(c: DB, at: int) -> None:
+                if p.output:
+                    if (
+                        p.output.level != "global"
+                        or p.output.channel != "all"
+                        or p.output.contact
+                        or p.output.endpoint
+                    ):
+                        raise Problem("向导只调整全局通用消息和语音。")
+                    delivery.save(c, "", 0, p.output, at, voices)
+                changed_roles.update(operations.finish_setup(c, p, inventory, at))
+
+            change = preferences.Change(
+                revision=p.revision,
+                models=p.models,
+                model_policy=p.model_policy,
+                auto_plan=p.auto_plan,
+                yunjian_enabled=p.yunjian_enabled,
+                memory_scope=p.memory_scope,
+                role_life_memory=p.role_life_memory,
+            )
+            updated = await rt.preferences.save(change, finish_setup=finish)
+            await platforms.applied(rt, changed_roles, global_update=True)
+            if p.role_defaults is not None and f.revokes_followups(
+                f.Global(revision=p.global_revision, role_defaults=p.role_defaults), now
+            ):
+                await rt.memory.revoke()
+        else:
+            updated = await rt.preferences.save(p)
         if previous_memory and not rt.preferences.current.yunjian_enabled:
             await rt.memory.revoke()
         logger.info(
@@ -301,7 +421,8 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
             rt.preferences.current.yunjian_enabled,
             p.models is not None,
         )
-        await rt.invalidate()
+        if op != "setup_finish":
+            await rt.invalidate()
         if not rt.enabled or rt.guard() or rt.model_guard():
             await rt.memory.revoke()
         return updated
@@ -435,6 +556,9 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
             return {"src": "data:image/png;base64," + data}
         if op == "job":
             available, gate = await rt.dispatch.preflight(w, p.id, now)
+    if op == "job_change" and p.action == "advance":
+        if rt.guard() or not rt.enabled:
+            raise Problem("当前已暂停外发，请恢复后再提前发送。", 409)
 
     def action(c: DB):
         return operations.execute(
@@ -467,6 +591,16 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
                 guide=rt.preferences.current.guide,
                 preferences=rt.preferences.public(),
             )
+        if op == "model_scope":
+            result.update(
+                **rt.providers.choices(integrated=True),
+                defaults=rt.preferences.current.models,
+                default_policy={
+                    k: v.model_dump(exclude_none=True)
+                    for k, v in rt.preferences.current.model_policy.items()
+                },
+                models_blocked=rt.model_guard(),
+            )
         if op == "usage" and not p.after:
             result["prefix"] = rt.turns.counters(w)
         if op == "initiative_status":
@@ -497,13 +631,7 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         return result
     if op == "world_save" and p.delivery and rt.guard():
         raise Problem("云栖全局设置已禁止外发。", 403)
-    if op == "world_save" and p.config is not None:
-        prior = await rt.db.read(lambda c: settings(c, w)[1])
-        rt.providers.validate(prior.models, p.config.models)
-        rt.providers.validate_policy(
-            prior.model_policy, p.config.model_policy, p.config.models
-        )
-    if op == "global_save" and p.auto_plan is not None:
+    if op in {"global_save", "platform_policy_save"} and p.auto_plan is not None:
         async with rt.preferences.lock:
             try:
                 result = await rt.db.write(action)
@@ -527,14 +655,34 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         or (op == "batch_remove" and p.collection == "works")
     ):
         await rt.files.retire(rt.db)
+    if op == "platform_policy_save" and (p.pause or p.reset or p.config):
+        await rt.memory.maintain()
     if op in ("world_save", "global_save") and f.revokes_followups(p, now):
         await rt.memory.revoke(w if op == "world_save" else "")
     if op in ("phrase_save", "phrase_review") or (
         op == "remove" and p.collection == "phrases"
     ):
         rt.learning.catalog.clear(w)
+    elif op in ("bind", "transfer", "activate", "rollback", "follow_rename"):
+        # A split can detach routes owned by a different role than the new binding.
+        await platforms.applied(rt, {result["id"]}, global_update=True)
+    elif op in ("mapping", "mapping_remove"):
+        await rt.refresh_routes()
     elif op in INVALIDATE and not (op in ("bulk", "book_import") and not p.stamp):
-        await rt.invalidate(w if op != "global_save" else "")
+        await rt.invalidate(
+            ""
+            if op
+            in {
+                "global_save",
+                "platform_policy_save",
+                "model_scope_save",
+                "prompt_save",
+                "prompt_reset",
+                "quota_save",
+                "quota_remove",
+            }
+            else w
+        )
     else:
         rt.wake.set()
         rt.work.wake()

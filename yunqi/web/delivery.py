@@ -9,13 +9,12 @@ from typing import TYPE_CHECKING
 
 from ..adapters.speech import Voice
 from ..domain.bubbles import speech_safe
-from ..domain.core import Problem, Row, clock, unpack
+from ..domain.core import Problem, Row, clock
 from ..domain.delivery import CHANNELS, Output
 from ..domain.expression import parse_speech
 from ..domain.policy import settings
-from ..domain.settings import WorldConfig
 from ..services import output_settings as schema
-from ..services import people, receipts
+from ..services import people, platforms, receipts
 from ..services.delivery import host_reason
 from ..storage.database import DB, audit, value
 
@@ -23,25 +22,40 @@ if TYPE_CHECKING:
     from ..runtime import Runtime
 
 
+def save(
+    c: DB, w: str, epoch: int, p: schema.Change, now: int, available: list[str]
+) -> tuple[Row, str]:
+    """Check the selected provider and persist overrides in the caller's transaction."""
+    existing, _ = schema.inspect(c, w, epoch, p, now)
+    effective = existing.edited(p.overrides)
+    if (
+        effective.provider
+        and effective.provider != existing.options.provider
+        and effective.provider not in available
+    ):
+        raise Problem("请选择已启用的 AstrBot 语音服务商。", 409)
+    return schema.save(c, w, epoch, p, now), existing.key
+
+
 async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -> Row:
     """Resolve or change options from the same versioned layers as live delivery."""
-    if p.level == "global" and not epoch:
+    if p.level != "contact":
         w = ""
+    adapter = p.endpoint if p.level == "adapter" else ""
+    if p.level == "adapter":
+        inventory = platforms.inventory(rt.identity)
+        if not adapter or (
+            not any(item["id"] == adapter for item in inventory)
+            and not await rt.db.read(
+                lambda c: value(
+                    c, "SELECT 1 FROM platform_enabled WHERE adapter=? LIMIT 1", (adapter,)
+                )
+            )
+        ):
+            raise Problem("平台实例已变化，请重新选择。", 409)
     if type(p) is schema.Change:
-
-        def write(c: DB):
-            existing, _ = schema.inspect(c, w, epoch, p, now)
-            effective = existing.edited(p.overrides)
-            if (
-                effective.provider
-                and effective.provider != existing.options.provider
-                and effective.provider not in available
-            ):
-                raise Problem("请选择已启用的 AstrBot 语音服务商。", 409)
-            return schema.save(c, w, epoch, p, now), existing.key
-
         available = rt.providers.choices()["rules"]["tts"]["ids"]
-        saved, layer = await rt.db.write(write)
+        saved, layer = await rt.db.write(lambda c: save(c, w, epoch, p, now, available))
         if saved["revision"] != p.revision:
             rt.delivery.invalidate(layer=layer, channel=p.channel)
         rt.wake.set()
@@ -49,13 +63,7 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
 
     def read(c: DB):
         profile, ctx = schema.inspect(c, w, epoch, p, now)
-        if p.level == "global":
-            defaults = unpack(value(c, "SELECT permits FROM control WHERE id=1")).get(
-                "role_defaults", {}
-            )
-            cfg = WorldConfig(timezone=rt.timezone, **defaults)
-        else:
-            cfg = ctx.config if ctx else settings(c, w)[1] if w else WorldConfig()
+        cfg = ctx.config if ctx else settings(c, "", adapter=adapter)[1]
         target = schema.endpoint(c, w, epoch, p, ctx)
         options = profile.options
         route = p.channel
@@ -66,7 +74,9 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
             rates = {}
             for key in CHANNELS:
                 if key != "all":
-                    obj = schema.resolve(c, key, level=p.level, w=w, target=target, ctx=ctx)
+                    obj = schema.resolve(
+                        c, key, level=p.level, w=w, endpoint=adapter, target=target, ctx=ctx
+                    )
                     rates[key] = {
                         "chance": obj.options.chance,
                         "limit": obj.options.limit,
@@ -75,7 +85,9 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
                         "custom": bool(obj.overrides),
                     }
             data.update(
-                label=people.display(ctx.contact) if ctx else "",
+                label=people.display(ctx.contact) if ctx else adapter,
+                adapter=ctx.contact["adapter"] if ctx else adapter,
+                audience=ctx.contact["audience_id"] if ctx else "",
                 revision=profile.version,
                 inherited=profile.inherited,
                 parents=profile.parents,
@@ -90,6 +102,7 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
                     p.contact if ctx else "",
                     p.channel,
                     now,
+                    adapter=adapter,
                     group=bool(
                         ctx
                         and ctx.contact["kind"] == "group"
@@ -97,10 +110,13 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
                     ),
                 ),
                 group=ctx.contact["kind"] == "group" if ctx else None,
+                member=bool(
+                    ctx and ctx.contact["kind"] == "group" and ctx.contact["person_id"]
+                ),
                 authorization=ctx.effects["voice"] if ctx else None,
                 feature="voice" in cfg.features,
                 active_allowed=ctx.rules.voice if ctx else cfg.rules.voice,
-                timezone=ctx.tz if ctx else cfg.timezone if w else rt.timezone,
+                timezone=ctx.tz if ctx else cfg.rules.zone or rt.timezone,
             )
         reason = ""
         if ctx:
@@ -120,21 +136,11 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
     data, cfg, profile, options, route, reason, group = await rt.db.read(read)
     contact = p.contact if p.level == "contact" else ""
     umo = ""
-    if w:
+    if contact:
         try:
             umo = await rt.session(w, epoch, contact)
         except Problem:
             pass
-    if umo and not contact:
-        group = await rt.db.read(
-            lambda c: value(
-                c,
-                """SELECT a.group_id FROM audience a JOIN route r
-           ON r.world_id=a.world_id AND r.audience_id=a.id WHERE r.world_id=? AND r.umo=? AND r.epoch=?""",
-                (w, umo, epoch),
-                "",
-            )
-        )
     group = group or ""
     if not umo:
         group = ""
@@ -200,13 +206,7 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
 
         def inspect(c: DB):
             _, current = schema.inspect(c, w, epoch, p, clock())
-            fresh = (
-                current.config
-                if current
-                else settings(c, w)[1]
-                if w and p.level != "global"
-                else WorldConfig()
-            )
+            fresh = current.config if current else settings(c, "", adapter=adapter)[1]
             if fresh.models.get("tts") != cfg.models.get("tts") or any(
                 fresh.model_policy.get(k) != cfg.model_policy.get(k)
                 for k in ("tts", "default")
@@ -260,6 +260,7 @@ async def call(rt: Runtime, w: str, epoch: int, p: schema.Selection, now: int) -
                         w or None,
                         "admin",
                         "delivery.audition",
+                        receipts.audition_subject(profile.layers, p.channel),
                         chars=len(spoken.visible.strip()) * requested,
                         attempts=requested,
                         ms=elapsed,

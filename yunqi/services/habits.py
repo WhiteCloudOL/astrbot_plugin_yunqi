@@ -48,7 +48,13 @@ def key(text: str) -> str:
 
 
 def recent(
-    c: DB, w: str, now: int, *, public: bool = False, for_day: date | None = None
+    c: DB,
+    w: str,
+    now: int,
+    *,
+    public: bool = False,
+    for_day: date | None = None,
+    after_work: bool = False,
 ) -> str:
     """Select one recurring tendency without changing the authored persona.
 
@@ -58,6 +64,7 @@ def recent(
         now: Unix time at which to check completion and expiry.
         public: Count public evidence only, including for public planning.
         for_day: Exclude evidence which will have expired by the planned date.
+        after_work: Require evidence of winding down after work.
 
     Returns:
         One habit supported on at least three of the last fourteen local dates,
@@ -73,7 +80,7 @@ def recent(
     # Events last at most a day. Bound starts_at to use life_timeline while
     # counting an overnight activity on the local day on which it finished.
     for row in c.execute(
-        """SELECT e.ends_at, e.facts, json_extract(s.proposal,'$.habit') AS habit
+        """SELECT e.ends_at, e.milestone, e.facts, json_extract(s.proposal,'$.habit') AS habit
            FROM life_event e JOIN life_step s ON s.world_id=e.world_id AND s.event_id=e.id
            JOIN binding_head b ON b.world_id=e.world_id AND b.state='active'
            WHERE e.world_id=? AND e.visibility IN ('public',?) AND e.status='finished'
@@ -86,6 +93,16 @@ def recent(
         (w, "public" if public else "character", start - 86400, now, start, now),
     ):
         if not _UNREALIZED.search(row["facts"]) and (label := key(row["habit"])):
+            if after_work and not (
+                re.search(
+                    r"(?:收工|下班|忙完|工作结束|干完活|收尾)(?:之后|后|了|就|会|时)", label
+                )
+                or (
+                    re.search(r"收(?:拾|好|尾)|整理(?:好|完)", row["milestone"])
+                    and re.search(r"^(?:收|整理)[^\s,。]{1,7}(?:后|完|好|再)", label)
+                )
+            ):
+                continue
             days.setdefault(label, set()).add(
                 datetime.fromtimestamp(row["ends_at"], tz).date()
             )

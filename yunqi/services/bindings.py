@@ -5,12 +5,14 @@ from __future__ import annotations
 from dataclasses import astuple
 from typing import TYPE_CHECKING
 
+from ..domain import layers
 from ..domain.core import (
     Conflict,
     Incoming,
     Problem,
     Row,
     Target,
+    clock,
     digest,
     pack,
     uid,
@@ -19,6 +21,7 @@ from ..domain.core import (
 from ..domain.policy import settings
 from ..domain.settings import LearningOptions, PersonaData, RoleDefaults, WorldConfig
 from ..storage.database import DB, audit, need, one, rows, value
+from . import model_scope, platforms
 
 if TYPE_CHECKING:
     from ..host.identity import HostIdentity
@@ -74,7 +77,9 @@ def profile_target(host: str, key: str, name: str) -> Target:
     return Target(host, PERSONA, "persona", key, key, name)
 
 
-def audience_target(c: DB, w: str, aid: str, epoch: int | None = None) -> Target:
+def audience_target(
+    c: DB, w: str, aid: str, epoch: int | None = None, *, management: bool = False
+) -> Target:
     """Resolve an active delivery endpoint without guessing a persona's login.
 
     Args:
@@ -82,6 +87,7 @@ def audience_target(c: DB, w: str, aid: str, epoch: int | None = None) -> Target
         w: Owner of the audience.
         aid: Audience, not member, ID.
         epoch: Expected binding version when known.
+        management: Resolve stored presentation and editor settings without permitting delivery.
 
     Returns:
         Coordinates verified at intake for this audience.
@@ -93,8 +99,9 @@ def audience_target(c: DB, w: str, aid: str, epoch: int | None = None) -> Target
         c,
         """SELECT d.* FROM routed_audience d WHERE d.world_id=? AND d.audience_id=?
         AND d.state='active' AND EXISTS (SELECT 1 FROM route r WHERE r.world_id=d.world_id
-            AND r.audience_id=d.audience_id AND r.epoch=d.epoch)""",
-        (w, aid),
+            AND r.audience_id=d.audience_id AND r.epoch=d.epoch)
+        AND (? OR EXISTS (SELECT 1 FROM platform_enabled p WHERE p.world_id=d.world_id AND p.adapter=d.adapter))""",
+        (w, aid, management),
     )
     if (
         not target
@@ -121,10 +128,11 @@ def binding(c: DB, w: str, epoch: int | None = None, *, editable: bool = True) -
 
 def locate(c: DB, inc: Incoming) -> Row | None:
     """Select the group override before falling back to the default world, even if paused."""
-    return _lookup(c, inc.target, inc.group)
+    return lookup(c, inc.target, inc.group)
 
 
-def _lookup(c: DB, t: Target, group: str) -> Row | None:
+def lookup(c: DB, t: Target, group: str) -> Row | None:
+    """Find the exact role before falling back to a persona home, without creating it."""
     if t.platform in ("webchat", PERSONA):
         return None
     exact = one(
@@ -217,7 +225,7 @@ def discover_scope(c: DB, t: Target, group: str, tz: str, at: int) -> Row | None
     """
     if t.platform in ("webchat", PERSONA):
         return None
-    if observed := _lookup(c, t, group):
+    if observed := lookup(c, t, group):
         return observed
     if value(
         c,
@@ -230,7 +238,7 @@ def discover_scope(c: DB, t: Target, group: str, tz: str, at: int) -> Row | None
     ):
         return None
     create(c, t, "", tz, at)
-    return _lookup(c, t, group)
+    return lookup(c, t, group)
 
 
 def _append(
@@ -310,7 +318,7 @@ def create(
     if t.platform != PERSONA:
         # A scope split supersedes the old home only for this login and group.
         # Never turn a stopped role back on via the independent-scope shortcut.
-        owner = _lookup(c, t, "")
+        owner = lookup(c, t, "")
         if not owner and not previous:
             owner = one(
                 c,
@@ -325,26 +333,13 @@ def create(
             raise Conflict("请先处理原角色的停用或迁移状态。")
         if owner:
             old = owner["world_id"]
-            source = settings(c, old)[1]
-            cfg.denied = source.denied
-            cfg.features = [f for f in cfg.features if f in source.features]
-            cfg.study = restricted_study(source.study, cfg.study)
-            cfg.rules.contacts = {
-                k: False
-                for rules in (cfg.rules, source.rules)
-                for k, v in rules.contacts.items()
-                if not v
-            }
-            cfg.rules.air = "off"
-            cfg.rules.voice = cfg.rules.use_timing = False
-            cfg.delivery_override = cfg.proactive_delivery = False
             if value(
                 c,
                 "SELECT 1 FROM outbox WHERE world_id=? AND phase='intent' LIMIT 1",
                 (old,),
             ):
                 raise Conflict("有消息正在提交，请在完成后再建立独立范围。")
-            c.execute(
+            detached = c.execute(
                 """DELETE FROM route WHERE world_id=? AND audience_id IN (
                 SELECT d.audience_id FROM audience_endpoint d JOIN audience a
                 ON d.world_id=a.world_id AND d.audience_id=a.id WHERE d.world_id=?
@@ -352,6 +347,12 @@ def create(
                 AND (?='' OR a.group_id=?))""",
                 (old, old, t.platform, t.adapter, t.bot_account, group, group),
             )
+            if detached.rowcount:
+                c.execute(
+                    "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
+                    (old,),
+                )
+                platforms.retire(c, old, now, reason="binding_changed")
     c.execute(
         "INSERT INTO world VALUES(?,?,?,?,?,?,?,1)",
         (w, t.platform, t.adapter, t.bot_account, t.persona_key, w, tz),
@@ -361,7 +362,7 @@ def create(
         cfg.delivery_override = cfg.proactive_delivery = False
     c.execute(
         "INSERT INTO world_settings(world_id,settings,last_seen,delivery) VALUES(?,?,?,?)",
-        (w, pack(cfg.model_dump()), now, cfg.proactive_delivery),
+        (w, pack(layers.profile(cfg)), now, cfg.proactive_delivery),
     )
     _append(
         c,
@@ -384,7 +385,7 @@ def suspend(c: DB, w: str, now: int, *, reason: str = "binding_changed") -> None
     ) or value(c, "SELECT 1 FROM draft WHERE world_id=? AND state='publishing'", (w,)):
         raise Conflict("有一条消息正在提交，待结果确定后再切换。")
     c.execute(
-        "UPDATE world_settings SET delivery=0,settings=json_set(settings,'$.delivery_override',json('false'),'$.proactive_delivery',json('false')),security_version=security_version+1 WHERE world_id=?",
+        "UPDATE world_settings SET delivery=0,security_version=security_version+1 WHERE world_id=?",
         (w,),
     )
     for j in rows(
@@ -485,7 +486,7 @@ def reconcile(c: DB, host: HostIdentity, now: int) -> list[str]:
         else:
             c.execute("UPDATE binding_head SET state='review' WHERE world_id=?", (w,))
             c.execute(
-                "UPDATE world_settings SET delivery=0,settings=json_set(settings,'$.delivery_override',json('false'),'$.proactive_delivery',json('false')),security_version=security_version+1 WHERE world_id=?",
+                "UPDATE world_settings SET delivery=0,security_version=security_version+1 WHERE world_id=?",
                 (w,),
             )
             c.execute(
@@ -589,7 +590,7 @@ def destination(
         JOIN world_settings s ON s.world_id=w.id
         WHERE w.id=? AND w.revision=1 AND b.epoch=1 AND b.reason='initial'
         AND b.persona_name=? AND b.state='active' AND s.pause_until=0
-        AND s.delivery=coalesce(json_extract(s.settings,'$.proactive_delivery'),0)
+        AND s.delivery=coalesce((SELECT json_extract(permits,'$.role_defaults.proactive_delivery') FROM control WHERE id=1),0)
         AND s.security_version IN (2,3) AND s.export_version=1
         AND NOT EXISTS (SELECT 1 FROM contact WHERE world_id=w.id AND (
             generation!=0 OR last_in!=0 OR last_out!=0 OR hidden OR revision!=1 OR name!=''
@@ -615,7 +616,7 @@ def destination(
             timezone=config.timezone,
             **RoleDefaults.model_validate(inherited).model_dump(exclude={"custom"}),
         )
-        if config == defaults:
+        if layers.profile(config) == layers.profile(defaults):
             return None, home
     return home, None
 
@@ -654,10 +655,10 @@ def preview(c: DB, w: str, t: Target, epoch: int, group: str) -> Row:
             ("book", "book"),
             ("learning", "phrase"),
             ("works", "asset"),
-            ("prompts", "template_revision"),
             ("contacts", "contact"),
         )
     }
+    counts["prompts"] = len(model_scope.transferable(c, w, t.adapter).get("prompts", []))
     counts["groups"] = value(
         c, "SELECT count(*) FROM audience WHERE world_id=? AND kind='group'", (w,)
     )
@@ -718,6 +719,7 @@ def stage(
     ):
         raise Problem("无可靠身份的旧库只能认领角色资料一次，个人资料继续隔离。")
     _, cfg = settings(c, w)
+    inherited = model_scope.transferable(c, w, t.adapter)
     suspend(c, w, now)
     c.execute("UPDATE binding_head SET state='retired' WHERE world_id=?", (w,))
     if impact["placeholder"]:
@@ -791,8 +793,15 @@ def stage(
             JOIN life_note n ON n.world_id=e.world_id AND n.id=d.note_id WHERE d.world_id=?""",
             (new, new, w),
         )
-    if "models" in selection:
-        fields.update(("models", "model_policy", "prices"))
+    model_scope.stage(
+        c,
+        new,
+        {
+            "settings": inherited.get("settings", {}) if "models" in selection else {},
+            "prompts": inherited.get("prompts", []) if "prompts" in selection else [],
+        },
+        t.adapter if t.platform != PERSONA else "",
+    )
     if "book" in selection:
         fields.add("book_preference")
         c.execute(
@@ -807,34 +816,65 @@ def stage(
             AND world_id=? AND visibility='public' AND contact_id IS NULL""",
             (new, new, w),
         )
-    if "prompts" in selection:
-        c.execute(
-            "INSERT INTO template_revision SELECT ?,'',slot,revision,instruction,at,schema_version FROM template_revision WHERE world_id=? AND scope=''",
-            (new, w),
-        )
-    # Neither a new role preset nor the source can grant new contact capabilities.
-    local = settings(c, new)[1]
-    refused = {
-        k: False
-        for rules in (cfg.rules, local.rules)
-        for k, v in rules.contacts.items()
-        if not v
-    }
-    new_cfg = {
-        "timezone": cfg.timezone,
-        "denied": sorted(set(cfg.denied).union(local.denied)),
-        "features": [],
-        "study": restricted_study(cfg.study, local.study).model_dump(),
-        "rules": {"contacts": refused},
-        **cfg.model_dump(include=fields),
-    }
-    c.execute("UPDATE world_settings SET settings=? WHERE world_id=?", (pack(new_cfg), new))
+    local = settings(c, new, adapter=t.adapter if t.platform != PERSONA else "")[1]
+    stage_profile(c, new, cfg, local, now, fields=fields)
     c.execute(
         "INSERT INTO transfer VALUES(?,?,?,?,?,?,NULL)",
         (uid(), w, new, pack(selection), "staged", now),
     )
     audit(c, w, "admin", "transfer.staged", new)
     return new
+
+
+def stage_profile(
+    c: DB,
+    w: str,
+    source: WorldConfig,
+    local: WorldConfig,
+    now: int,
+    *,
+    fields: set[str] | None = None,
+) -> None:
+    """Store character content separately from its temporary review restrictions.
+
+    Args:
+        c: The import or transfer transaction.
+        w: Newly created destination.
+        source: Validated source data with grants removed.
+        local: Destination defaults, including any applicable platform restrictions.
+        now: Transfer timestamp.
+        fields: Explicit transfer selection, or all portable profile fields.
+    """
+    profile = layers.profile(source)
+    profile.pop("creative", None)
+    if fields is not None:
+        profile = {k: v for k, v in profile.items() if k == "timezone" or k in fields}
+    review = {
+        "denied": sorted(set(source.denied).union(local.denied)),
+        "features": [],
+        "creative": {},
+        "proactive_delivery": False,
+        "study": restricted_study(source.study, local.study).model_dump(),
+        "rules": {
+            "contacts": {
+                k: False
+                for rules in (source.rules, local.rules)
+                for k, allowed in rules.contacts.items()
+                if not allowed
+            },
+            "air": "off",
+            "voice": False,
+            "use_timing": False,
+        },
+    }
+    c.execute(
+        "UPDATE world_settings SET settings=?,delivery=0 WHERE world_id=?",
+        (pack(profile), w),
+    )
+    c.execute(
+        "INSERT INTO config_version VALUES(?, 'staging', 1, 1, ?, ?)",
+        (w, pack(review), now),
+    )
 
 
 def restore(c: DB, w: str, epoch: int, now: int) -> str:
@@ -873,7 +913,7 @@ def restore(c: DB, w: str, epoch: int, now: int) -> str:
 
 
 def activate(c: DB, w: str, epoch: int, t: Target, now: int) -> None:
-    """Activate the verified route with outbound contact disabled."""
+    """Activate the verified profile under the destination's existing contact policy."""
     b = binding(c, w, epoch, editable=False)
     if b["state"] not in ("paused", "review") or Target.from_row(b) != t:
         raise Conflict("请核实当前账号及人设，身份变化请使用重新绑定。")
@@ -896,15 +936,104 @@ def activate(c: DB, w: str, epoch: int, t: Target, now: int) -> None:
         (now, w),
     )
     c.execute(
-        "UPDATE world_settings SET delivery=0,settings=json_set(settings,'$.delivery_override',json('false'),'$.proactive_delivery',json('false')),security_version=security_version+1 WHERE world_id=?",
+        "UPDATE world_settings SET delivery=?,security_version=security_version+1 WHERE world_id=?",
+        (layers.defaults(c)["proactive_delivery"], w),
+    )
+    c.execute(
+        "UPDATE config_version SET namespace='staging_audit' WHERE world_id=? AND namespace='staging'",
         (w,),
     )
     audit(c, w, "admin", "binding.activate")
 
 
+def delivery_states(c: DB, world: str = "", *, now: int | None = None) -> dict[str, Row]:
+    """Summarize dispatch across connected conversations, including opt-in exceptions.
+
+    Args:
+        c: Current read transaction.
+        world: Restrict the projection to one identity, or include all for bootstrap.
+        now: Current time used to choose a live pause to manage in the dashboard.
+
+    Returns:
+        Per-role status and editor destinations without raw chat addresses. Contact
+        mutes remain separate from the pauses managed by the scheduling panel.
+    """
+    at = clock() if now is None else now
+    platforms: dict[str, list[Row]] = {}
+    for item in rows(
+        c,
+        f"""WITH chats AS (
+            SELECT d.world_id,d.adapter,count(*) AS total,sum(l.delivery) AS active,
+              min(t.id) FILTER (WHERE l.delivery) AS recipient,
+              min(t.id) FILTER (WHERE l.delivery AND json_extract(l.local,'$.pause_until')>?) AS held,
+              min(coalesce(json_extract(l.local,'$.pause_until'),0)) FILTER (WHERE l.delivery) AS first_pause,
+              max(coalesce(json_extract(l.local,'$.pause_until'),0)) FILTER (WHERE l.delivery) AS last_pause
+            FROM enabled_audience d JOIN conversation_layers l USING(world_id,audience_id)
+            JOIN audience a ON a.world_id=d.world_id AND a.id=d.audience_id
+            JOIN contact t ON t.world_id=d.world_id AND t.audience_id=d.audience_id
+                AND t.person_id IS a.private_person AND t.hidden=0
+            {"WHERE d.world_id=?" if world else ""}
+            GROUP BY d.world_id,d.adapter
+        )
+        SELECT e.world_id,e.adapter,s.pause_until,s.delivery AS global_on,
+          coalesce(json_extract(p.patch,'$.proactive_delivery'),s.delivery) AS default_on,
+          coalesce(json_extract(p.patch,'$.pause_until'),0) AS pause,
+          a.active,a.total,a.recipient,a.held,a.first_pause,a.last_pause
+        FROM platform_enabled e JOIN world_settings s USING(world_id)
+        LEFT JOIN policy_layer p ON p.adapter=e.adapter AND p.platform='' AND p.bot_account='' AND p.umo=''
+        LEFT JOIN chats a ON a.world_id=e.world_id AND a.adapter=e.adapter
+        {"WHERE e.world_id=?" if world else ""}
+        ORDER BY e.world_id,e.adapter""",
+        (at, world, world) if world else (at,),
+    ):
+        platforms.setdefault(item["world_id"], []).append(item)
+    result = {}
+    for ident, items in platforms.items():
+        # A newly enabled adapter without any chat still has an editable default.
+        live = [i for i in items if i["active"] or (not i["total"] and i["default_on"])]
+        target = {}
+        if live and (len(live) == 1 or not items[0]["global_on"]):
+            item = next((i for i in live if i["default_on"]), live[0])
+            target = (
+                {"contact": item["recipient"]}
+                if not item["default_on"] and item["recipient"]
+                else {"endpoint": item["adapter"]}
+            )
+        held = next((i for i in live if i["pause"] > at or i["held"]), None)
+        result[ident] = {
+            "enabled_platforms": [i["adapter"] for i in items],
+            "delivery": int(bool(live)),
+            "delivery_target": target,
+            "partial_delivery": bool(live)
+            and (
+                len(live) != len(items)
+                or any(
+                    not i["default_on"] or (i["total"] and i["active"] < i["total"])
+                    for i in live
+                )
+            ),
+            "pause_until": max(
+                items[0]["pause_until"],
+                min((max(i["pause"], i["first_pause"] or 0) for i in live), default=0),
+            ),
+            "latest_pause": max(
+                (max(i["pause"], i["last_pause"] or 0) for i in live), default=0
+            ),
+            "pause_target": (
+                {"endpoint": held["adapter"]}
+                if held and held["pause"] > at
+                else {"contact": held["held"]}
+                if held
+                else {}
+            ),
+        }
+    return result
+
+
 def catalog(c: DB) -> list[Row]:
     """List live and archived worlds without returning private routing data."""
     result = []
+    availability = delivery_states(c)
     channels: dict[str, list[Row]] = {}
     for item in rows(
         c,
@@ -922,23 +1051,24 @@ def catalog(c: DB) -> list[Row]:
         channels.setdefault(item.pop("world_id"), []).append(item)
     for r in rows(
         c,
-        """SELECT w.id,w.timezone,w.revision,s.settings,s.last_seen,s.delivery,s.pause_until,s.follow_rename,
+        """SELECT w.id,w.timezone,w.revision,s.settings,s.last_seen,s.pause_until,s.follow_rename,
         b.adapter,b.platform,b.bot_account,b.persona_name,b.epoch,b.state,b.reason,b.changed_at,
-        EXISTS(SELECT 1 FROM persona_home ph WHERE ph.world_id=w.id) AS is_home,
+        coalesce(b.bound_adapter,'') AS bound_adapter,
         b.previous_world,k.group_key,w.adapter AS legacy_adapter,w.persona_slot AS legacy_slot
         FROM world w JOIN world_settings s ON w.id=s.world_id JOIN binding_scope k ON k.world_id=w.id
-        LEFT JOIN current_binding b ON w.id=b.world_id
+        LEFT JOIN instance_binding b ON w.id=b.world_id
         WHERE NOT (b.state='retired' AND EXISTS (
             SELECT 1 FROM audit a WHERE a.world_id=w.id AND a.action='binding.replaced'))
         ORDER BY s.last_seen DESC,w.id""",
     ):
-        if r.pop("is_home") and r["platform"] == "webchat":
+        if not r["bound_adapter"] and r["platform"] == "webchat":
             r["platform"] = PERSONA
         if r["platform"] == "webchat" or r["persona_name"] == "_chatui_default_":
             continue
         r["label"] = unpack(r.pop("settings")).get("label", "")
         r["account"] = "••" + (r.pop("bot_account") or "")[-4:]
         r["channels"] = channels.get(r["id"], [])
+        r.update(availability.get(r["id"], {"enabled_platforms": [], "delivery": 0}))
         r["sessions"] = sum(x["sessions"] for x in r["channels"])
         r["recent"] = max((x["seen_at"] for x in r["channels"]), default=0)
         r["epoch"] = r["epoch"] or 0

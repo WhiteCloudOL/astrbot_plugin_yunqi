@@ -22,6 +22,7 @@ from ..domain.core import (
     Target,
     clock,
     digest,
+    mentions_topic,
     normalize,
     pack,
     speaker_identity,
@@ -49,6 +50,9 @@ from .prompts import estimate, public_voice
 CLOSED = re.compile(
     r"先这样|解决了|不用了|睡了|晚安|散了|知道了|明白了|先不聊|聊完了|好了谢谢"
 )
+CLOSED_END = re.compile(
+    rf"(?:^|[，,。！!\s])(?:问题|算了|已经)?(?:{CLOSED.pattern})[。！!~～\s]*$"
+)
 ANSWERED = re.compile(
     r"答案是|已经[有人]*答|已经说了|就是这个|明白了|试过了|搞定了|解决了|谢谢你|正确的是|应该选"
 )
@@ -66,7 +70,8 @@ ROLE_QUESTION = re.compile(
 )
 FOLLOW = re.compile(r"然后呢|后来呢|接着呢|怎么样了|那只呢|还有吗|结果呢|怎么说|有新进展吗")
 DECLINE = re.compile(
-    r"别[再提说聊问]|不要再|不用再|不要接话|别插话|别打扰|没兴趣|不感兴趣|不想聊|不想听|到此为止"
+    r"别[再提说聊问]|不要再|不用再|不要接话|别插话|别打扰|没兴趣|不感兴趣|不想聊|不想听|到此为止|"
+    r"(?:算了|先不用(?:回(?:复)?|答|说)|不用(?:回(?:复)?|答)了)[吧啦哦。！!~～\s]*$"
 )
 DISPUTE = re.compile(
     r"抬杠|别杠|杠精|吵起来|争执|争议|吵什么|吵什么吵|互骂|骂人|你闭嘴|谁对谁错|"
@@ -319,7 +324,7 @@ def recent_response(c: DB, ctx: Access, s: Scope, inc: Incoming) -> Row | None:
             and (
                 len(terms) <= 2
                 or any(
-                    word and normalize(word) in normalize(inc.text)
+                    word and mentions_topic(normalize(inc.text), word)
                     for word in (
                         current["topic"],
                         current["event_topic"],
@@ -358,6 +363,7 @@ def _boundary(
     last = msgs[-1]
     if any(
         m.wake
+        or m.native_reply
         or m.command
         or m.target.bot_account in m.mentions
         or (m.quoted and m.reply_to == m.target.bot_account)
@@ -379,10 +385,7 @@ def _boundary(
         return "closed"
     # A phrase like "解决了" may be followed by a new question or a punchline.
     if model:
-        if re.search(
-            rf"(?:^|[，。！\s])(?:问题|算了|已经)?(?:{CLOSED.pattern})[。！!~～\s]*$",
-            last.text,
-        ):
+        if CLOSED_END.search(last.text):
             return "closed"
     elif CLOSED.search(text):
         return "closed"
@@ -514,7 +517,7 @@ def _contribution(
         if not (overlap or explicit or active or bare_follow or previous_match):
             continue
         if SENSITIVE.search(public) or any(
-            rule.topics and not any(normalize(k) in public for k in rule.topics)
+            rule.topics and not any(mentions_topic(public, k) for k in rule.topics)
             for rule in speaker.windows
         ):
             continue
@@ -522,12 +525,14 @@ def _contribution(
         # Neither the scores nor the profile or project keywords leave this query.
         common = bool(
             pacing.stage
-            and (event["involvement"] or any(normalize(x) in public for x in preferences))
+            and (
+                event["involvement"] or any(mentions_topic(public, x) for x in preferences)
+            )
         )
         if pacing.stage.get("contact") == "shared" and not (common or prior):
             continue
         if pacing.stage.get("topics") and not any(
-            normalize(x) in public for x in pacing.stage["topics"]
+            mentions_topic(public, x) for x in pacing.stage["topics"]
         ):
             continue
         score = 1 + min(len(overlap), 6) * 3 + 5 * explicit + 3 * active
@@ -637,6 +642,13 @@ class Air:
         self._recalls.move_to_end(route)
         if len(self._recalls) > 256:
             self._recalls.popitem(last=False)
+        for key, task in tuple(self._reviews.items()):
+            window = self._claimed.get(key)
+            if not window or not window.parts:
+                continue
+            target = window.parts[-1].target
+            if (target.adapter, target.bot_account, window.scope.group) == route:
+                task.cancel()
         for key, history in list(self._history.items()):
             last = history[-1][1]
             if (last.target.adapter, last.target.bot_account, last.group) != route:
@@ -684,12 +696,24 @@ class Air:
 
     @staticmethod
     def _speaker(
-        c: DB, s: Scope, participants: tuple[str, ...], now: int, *, model: bool
+        c: DB,
+        s: Scope,
+        participants: tuple[str, ...],
+        now: int,
+        *,
+        model: bool,
+        resolved: dict[str, Access] | None = None,
     ) -> Access | None:
         speaker = None
         try:
-            for member in (s.contact, *participants):
-                ctx = access(c, s.world, member, now)
+            for member in dict.fromkeys((s.contact, *participants)):
+                # Reuse only decisions from the same read transaction, scope
+                # and instant. No permission snapshot survives a model call.
+                ctx = resolved.get(member) if resolved is not None else None
+                if ctx is None:
+                    ctx = access(c, s.world, member, now)
+                    if resolved is not None:
+                        resolved[member] = ctx
                 if (
                     ctx.version != s.policy
                     or ctx.contact["audience_id"] != s.audience
@@ -997,7 +1021,8 @@ class Air:
                         },
                     )
                 )
-        verified: dict[str, bool] = {}
+        verified: dict[str, Access | None] = {}
+        resolved = {ctx.contact["id"]: ctx}
         for scope, message in (*older, *history):
             if (
                 scope.epoch != epoch
@@ -1007,10 +1032,11 @@ class Air:
             ):
                 continue
             if scope.subject not in verified:
-                verified[scope.subject] = bool(
-                    self._speaker(c, scope, (scope.subject,), now, model=True)
+                verified[scope.subject] = self._speaker(
+                    c, scope, (scope.subject,), now, model=True, resolved=resolved
                 )
-            if not verified[scope.subject]:
+            author = verified[scope.subject]
+            if not author or forbidden(c, author, message.text):
                 continue
             entry = {
                 "role": "assistant" if message.bot else "user",
@@ -1059,6 +1085,9 @@ class Air:
         recent: tuple[tuple[Scope, Incoming], ...],
         submissions: list[Row],
         opening: Row | None,
+        *,
+        resolved: dict[str, Access],
+        model: bool = True,
     ) -> tuple[list[list], tuple[str, ...]]:
         """Include recent approved group history and mark the role's own turns explicitly."""
         current = {m.fingerprint for m in msgs}
@@ -1083,9 +1112,14 @@ class Air:
                 continue
             if scope.subject not in verified:
                 verified[scope.subject] = bool(
-                    self._speaker(c, s, (s.member, scope.subject), now, model=True)
+                    self._speaker(
+                        c, s, (s.member, scope.subject), now, model=model, resolved=resolved
+                    )
                 )
-            if not verified[scope.subject]:
+            if not verified[scope.subject] or (
+                scope.subject != s.member
+                and forbidden(c, resolved[scope.subject], item.text)
+            ):
                 continue
             history.append(
                 (
@@ -1199,16 +1233,27 @@ class Air:
 
     def feed(
         self, s: Scope, inc: Incoming, delay: int, *, remember: bool = True, tick: int = 0
-    ) -> None:
-        """Receive only gated group snapshots. Explicit wakeups always belong to the host."""
+    ) -> int | None:
+        """Merge gated snapshots and return the next eligible wake-up for this group."""
         if not s.group or inc.bot:
             return
         _, withdrawn = self.last_recall(inc.target, inc.group)
         if tick <= withdrawn:
             return
+        lane = s.world, s.audience
+        pending = self._claimed.get(lane)
+        if pending and (tick > pending.tick or s.generation > pending.scope.generation):
+            if task := self._reviews.get(lane):
+                task.cancel()
         if remember:
             self.remember(s, inc)
-        if inc.wake or inc.command or not inc.text or SENSITIVE.search(inc.text):
+        if (
+            inc.wake
+            or inc.native_reply
+            or inc.command
+            or not inc.text
+            or SENSITIVE.search(inc.text)
+        ):
             for key in list(self._windows):
                 if key[:2] == (s.world, s.audience):
                     self._windows.pop(key, None)
@@ -1217,7 +1262,7 @@ class Air:
         old = self._windows.pop(key, None)
         # The running judgment will be stale. Keep its unanswered messages
         # eligible as targets when a short interjection arrives mid-inference.
-        if old is None and (pending := self._claimed.get(key[:2])):
+        if old is None and pending:
             old = replace(pending, parts=pending.parts.copy(), scopes=pending.scopes.copy())
         if (
             old is None
@@ -1242,6 +1287,7 @@ class Air:
         self._windows[key] = old
         if len(self._windows) > 256:
             self._windows.popitem(last=False)
+        return None if pending else old.due
 
     def deadline(self, default: int) -> int:
         """Expose the next coalescing deadline to the shared alarm."""
@@ -1432,6 +1478,17 @@ class Air:
             return "topic_changed", "neutral", False, {}
         if reply and any(item[0] == target and item[9] in PEER for item in thread):
             return "pair_chat", "neutral", False, {}
+        if reply:
+            # A later interjection can leave a question open. A refusal or an
+            # explicit topic change ends it, even if the judge prefers the old turn.
+            index = int(target[1:])
+            if any(DECLINE.search(item.text) for item in msgs[index:]):
+                return "closed", "neutral", False, {}
+            if any(
+                SHIFT.search(item.text) or CLOSED_END.search(item.text)
+                for item in msgs[index + 1 :]
+            ):
+                return "topic_changed", "neutral", False, {}
         return (
             reason,
             result["tone"],
@@ -1509,8 +1566,9 @@ class Air:
         def context(c: DB):
             nonlocal thread, prior_members, discussion, resume_at
             ctx = access(c, s.world, s.contact, now)
+            resolved = {s.contact: ctx}
             if ctx.contact["generation"] != s.generation or not (
-                speaker := self._speaker(c, s, members, now, model=False)
+                speaker := self._speaker(c, s, members, now, model=False, resolved=resolved)
             ):
                 return None
             names = [
@@ -1536,9 +1594,15 @@ class Air:
                 return ctx, None, False, False, boundary or "observe", None
             if not ctx.allows("group_reply") or not ctx.settings["delivery"]:
                 return None
-            gate = boundary or (
-                "topic" if forbidden(c, ctx, text) or forbidden(c, speaker, focus) else ""
-            )
+            gate = boundary
+            if not gate and (
+                forbidden(c, ctx, text)
+                or forbidden(c, speaker, focus)
+                or any(
+                    forbidden(c, resolved[scope.subject], msg.text) for scope, msg in turns
+                )
+            ):
+                gate = "topic"
             if gate:
                 return ctx, None, False, False, gate, None
             modes = ("off", "watch", "quiet", "natural", "active")
@@ -1551,9 +1615,7 @@ class Air:
             # An open public question can call for a small suggestion even when
             # there is no publishable life event. Never invent an experience or
             # store a group utterance as a life event, topic or task description.
-            allow_text = bool(
-                ctx.allows("air_model") and self._speaker(c, s, members, now, model=True)
-            )
+            allow_text = all(member.allows("air_model") for member in resolved.values())
             # Read once per merged window. Both follow-up detection and the
             # model context use the same verified submission snapshot.
             submissions = (
@@ -1612,7 +1674,12 @@ class Air:
                         and 0 <= last.at - item.at <= 120
                         and (not opening or item.at > opening["at"])
                         and self._speaker(
-                            c, s, (s.member, previous.subject), now, model=True
+                            c,
+                            s,
+                            (s.member, previous.subject),
+                            now,
+                            model=True,
+                            resolved=resolved,
                         )
                         and not forbidden(c, ctx, item.text)
                         and not forbidden(c, speaker, item.text)
@@ -1633,7 +1700,7 @@ class Air:
             if opening and any(
                 rule.topics
                 and not any(
-                    normalize(tag) in normalize(focus + " " + opening["text"])
+                    mentions_topic(normalize(focus + " " + opening["text"]), tag)
                     for tag in rule.topics
                 )
                 for rule in speaker.windows
@@ -1654,7 +1721,16 @@ class Air:
             pacing = replace(pacing, weight=max(0, pacing.weight - penalty))
             if allow_text:
                 thread, prior_members = self._thread(
-                    c, s, msgs, ctx, speaker, now, recent, submissions, opening
+                    c,
+                    s,
+                    msgs,
+                    ctx,
+                    speaker,
+                    now,
+                    recent,
+                    submissions,
+                    opening,
+                    resolved=resolved,
                 )
                 if called and thread[-1][9] in ("peer_followup", "peer_answer"):
                     thread[-1][9] = "self"
@@ -1668,6 +1744,29 @@ class Air:
                     discussion = discussion or any(
                         item[4] >= -120 and _terms(item[2]) for item in thread[:-1]
                     )
+            elif ctx.rules.air == "off" and not called:
+                # Local-only participation must also respect a peer exchange
+                # across short pauses. Never forward this local thread.
+                tail = tuple((p, m) for p, m in recent if 0 <= last.at - m.at <= 90)
+                if any(
+                    m.quoted or m.mentions or m.text.startswith(("@", "＠"))
+                    for _, m in tail
+                ):
+                    local, _ = self._thread(
+                        c,
+                        s,
+                        msgs,
+                        ctx,
+                        speaker,
+                        now,
+                        tail,
+                        [],
+                        None,
+                        resolved=resolved,
+                        model=False,
+                    )
+                    if local[-1][9] in PEER:
+                        return ctx, None, False, False, "pair_chat", None
             source, interested = _contribution(
                 c, ctx, speaker, pacing, s, focus, now, follow and not invite
             )
@@ -1693,8 +1792,7 @@ class Air:
                         *unpack(ctx.contact["profile"]).get("interest", []),
                         *(tag for rule in ctx.windows for tag in rule.topics),
                     )
-                    if normalize(tag)
-                    and normalize(tag) in focus_key
+                    if mentions_topic(focus_key, tag)
                     and not SENSITIVE.search(tag)
                     and not forbidden(c, ctx, tag)
                     and not forbidden(c, speaker, tag)
@@ -1739,13 +1837,13 @@ class Air:
                     )
                     and not any(
                         rule.topics
-                        and not any(normalize(x) in normalize(focus) for x in rule.topics)
+                        and not any(mentions_topic(focus_key, x) for x in rule.topics)
                         for rule in speaker.windows
                     )
                     and (pacing.stage.get("contact") != "shared" or selected)
                     and (
                         not pacing.stage.get("topics")
-                        or any(normalize(x) in focus_key for x in pacing.stage["topics"])
+                        or any(mentions_topic(focus_key, x) for x in pacing.stage["topics"])
                     )
                 ):
                     source = {
@@ -1999,7 +2097,9 @@ class Air:
                 words = answered.text + " " + (opening["text"] if opening else relevant)
                 if forbidden(c, speaker, words) or any(
                     rule.topics
-                    and not any(normalize(tag) in normalize(words) for tag in rule.topics)
+                    and not any(
+                        mentions_topic(normalize(words), tag) for tag in rule.topics
+                    )
                     for rule in speaker.windows
                 ):
                     observe_log(c, s, "topic", at)

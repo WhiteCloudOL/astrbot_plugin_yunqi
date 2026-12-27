@@ -126,6 +126,13 @@ def normalize(config: RoleDefaults, previous: RoleDefaults) -> None:
         config: Mutable, validated settings being saved.
         previous: Previously persisted state for this scope.
     """
+    # A profile-only save must not create or overwrite a manual preset.
+    if config.preset == previous.preset and all(
+        getattr(config, key) == getattr(previous, key) for key in PresetValues.model_fields
+    ):
+        config.base_preset = previous.base_preset
+        config.custom = previous.custom
+        return
     candidate = RECOMMENDATIONS.get(config.preset)
     if candidate:
         config.base_preset = config.preset

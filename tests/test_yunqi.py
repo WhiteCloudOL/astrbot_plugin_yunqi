@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Incoming, Problem, Target, pack, uid, zone
 from yunqi.domain.decisions import assess, job_row
@@ -36,7 +37,7 @@ NOON = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
 def world(tmp_path: Path):
     """Provide a fresh SQLite world without starting a host or a transport."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        yield c, bindings.create(c, TARGET, "", "Asia/Shanghai", NOON)
+        yield c, create_active(c, TARGET, "", "Asia/Shanghai", NOON)
 
 
 def receive(c, text="", *, at=NOON, group="", user="one"):
@@ -94,6 +95,10 @@ def test_scoped_preferences_and_member_refusal(world):
             ),
             NOON,
         )
+    people.consent(c, w, private.subject, "mention", False, NOON)
+    private_ctx = access(c, w, private.subject, NOON)
+    assert private_ctx.effects["mention"]["source"] == "本次私聊"
+    assert not private_ctx.effects["mention"]["allowed"]
     people.consent(c, w, group_a.subject, "mention", False, NOON)
     ctx = access(c, w, group_a.subject, NOON)
     people.edit(
@@ -388,7 +393,7 @@ def test_upgrade_rename_stage_and_restore(tmp_path: Path):
     migrate(path, old).close()
     with closing(migrate(path)) as c:
         assert next((tmp_path / "backups").glob("upgrade-*.sqlite"))
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOON)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", NOON)
         c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
         s, _ = receive(c)
         jid = outreach.arrange(
@@ -434,7 +439,7 @@ def test_atomic_quota_and_stable_prompt(world):
     measure = usage.normalize_usage({"usage": {"input_tokens": 52, "output_tokens": 5}})
     assert measure.cached is None and measure.cache_state == "unknown"
     usage.settle(c, ident, measure, 3)
-    usage.save_quota(c, w, usage.Quota(dimension="world", cap=120), NOON)
+    usage.save_quota(c, w, usage.Quota(dimension="global", cap=120), NOON)
     ident = usage.reserve(c, call)
     with pytest.raises(usage.BudgetExceeded):
         usage.reserve(c, call)

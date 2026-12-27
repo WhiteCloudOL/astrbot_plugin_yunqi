@@ -29,6 +29,7 @@ from .services import (
     bindings,
     book,
     conversation,
+    mapping,
     people,
     preferences,
     primary,
@@ -48,6 +49,7 @@ INTAKE = "yunqi.arrival.v1"
 SHORTCUT = "yunqi.command.v1"
 TURN = "yunqi.turn.v1"
 ADMISSION = "yunqi.admission.v1"
+PLATFORM = "yunqi.platform.v1"
 
 
 class Runtime:
@@ -75,19 +77,25 @@ class Runtime:
         )
         self.running = False
         self.wake = asyncio.Event()
+        self._alarm = 0
         self._publish = asyncio.Event()
         self._intake: asyncio.Queue = asyncio.Queue(256)
         self._effects: asyncio.Queue = asyncio.Queue(64)
         self._air_effects: asyncio.Queue = asyncio.Queue(16)
         self._workers: list[asyncio.Task] = []
+        self.persona_drafts: dict[tuple[str, int, str], asyncio.Task] = {}
         self._watch: set[tuple[str, str]] = set()
+        self._adapters: frozenset[str] = frozenset()
+        self._transfer_adapters: frozenset[str] = frozenset()
+        self._confirmations: dict[str, dict[str, int]] = {}
+        self._routing_generation = 0
         self._ticks: OrderedDict[tuple[str, str], int] = OrderedDict()
         self.recalled: OrderedDict[str, None] = OrderedDict()
         self._pending_recalls: set[str] = set()
         self._counter = 0
         self.turns = Turns()
         self.profile_samples = profile_learning.ProfileSamples()
-        self._similar: OrderedDict[str, tuple[int, list[str]]] = OrderedDict()
+        self._similar: OrderedDict[str, tuple[int, list[str], str]] = OrderedDict()
         self._refresh_lock = asyncio.Lock()
         self._sync_lock = asyncio.Lock()
         self._admin_lock = asyncio.Lock()
@@ -129,7 +137,7 @@ class Runtime:
         self.images = Images(self.db, self.files, self.providers)
         self.vision = Vision(self.providers, self.files)
         self.publisher = Publisher(self.db, self.identity, self.guard)
-        self.learning = Learning(self.db, self.providers)
+        self.learning = Learning(self.db, self.providers, self.recalled)
         self.delivery = Delivery(self)
         self.air = Air(
             self.db,
@@ -173,7 +181,7 @@ class Runtime:
             lambda c: (
                 value(c, "SELECT max(version) FROM schema_migration"),
                 value(c, "SELECT count(*) FROM live_target WHERE state='active'"),
-                value(c, "SELECT count(*) FROM routed_audience WHERE state='active'"),
+                value(c, "SELECT count(*) FROM enabled_audience"),
             )
         )
         logger.info(
@@ -237,9 +245,12 @@ class Runtime:
         if hasattr(self, "dispatch"):
             self.dispatch.running = False
             self.delivery.invalidate()
-        for task in self._workers:
-            task.cancel()
-        await asyncio.gather(*self._workers, return_exceptions=True)
+        active = [*self._workers, *self.persona_drafts.values()]
+        for task in active:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        self.persona_drafts.clear()
         self._workers.clear()
         while not self._intake.empty():
             _, future, _ = self._intake.get_nowait()
@@ -250,6 +261,13 @@ class Runtime:
             while not queue.empty():
                 queue.get_nowait()
                 queue.task_done()
+        if self._pending_recalls:
+            keys = tuple(self._pending_recalls)
+            try:
+                await self.db.write(lambda c: conversation.retract(c, keys))
+                self._pending_recalls.clear()
+            except Exception as exc:
+                self._warn(exc, "withdrawal")
         try:
             async with asyncio.timeout(5):
                 await self.memory.revoke()
@@ -289,7 +307,7 @@ class Runtime:
             return rows(
                 c,
                 """SELECT d.*, r.umo,a.group_id FROM route r
-                JOIN routed_audience d USING(world_id,audience_id,epoch)
+                JOIN enabled_audience d USING(world_id,audience_id,epoch)
                 JOIN audience a ON a.world_id=r.world_id AND a.id=r.audience_id
                 WHERE r.world_id=? AND r.epoch=? AND d.state='active' AND d.platform!='webchat'"""
                 + condition
@@ -385,6 +403,7 @@ class Runtime:
         if (
             not self.enabled
             or not self.identity.inventoried
+            or not self._adapters
             or self._sync_lock.locked()
             or clock() - self._synced_at < 12
         ):
@@ -393,7 +412,7 @@ class Runtime:
             self._synced_at = clock()
             try:
                 async with asyncio.timeout(5):
-                    recent = await self.identity.recent()
+                    recent = await self.identity.recent(self._adapters)
                 if not recent or not self.enabled:
                     return 0
                 added = await self.db.write(
@@ -438,6 +457,7 @@ class Runtime:
                         len(changed),
                     )
                 if changed:
+                    self._routing_generation += 1
                     self.turns.clear()
                 for w in changed:
                     self.relay.invalidate(w)
@@ -448,28 +468,51 @@ class Runtime:
                     self.profile_samples.clear(w)
                     self.vision.clear()
                     await self.memory.revoke(w)
-            active = await self.db.read(lambda c: people.watched_groups(c, clock()))
+            active, adapters, self._confirmations = await self.db.read(
+                lambda c: (
+                    people.watched_groups(c, clock()),
+                    rows(
+                        c,
+                        """SELECT DISTINCT p.adapter,h.state FROM platform_enabled p
+                        JOIN binding_head h USING(world_id)
+                        WHERE h.state IN ('active','paused')""",
+                    ),
+                    mapping.pending_confirmations(c, clock()),
+                )
+            )
+            self._adapters = frozenset(
+                a["adapter"] for a in adapters if a["state"] == "active"
+            )
+            self._transfer_adapters = frozenset(
+                a["adapter"] for a in adapters if a["state"] != "active"
+            )
             self._watch = {(x["adapter"], x["group_id"]) for x in active}
             self.turns.active = bool(
                 await self.db.read(
                     lambda c: value(
                         c,
-                        """SELECT 1 FROM world_settings s
-                JOIN binding_head b USING(world_id),json_each(s.settings,'$.features') flag
-                WHERE b.state='active' AND flag.value='merge' LIMIT 1""",
+                        """SELECT 1 FROM platform_enabled e JOIN binding_head b USING(world_id)
+                    JOIN world_settings ws USING(world_id) JOIN control g ON g.id=1
+                    LEFT JOIN policy_layer p ON p.adapter=e.adapter AND p.platform='' AND p.umo=''
+                    WHERE b.state='active' AND (coalesce(json_extract(p.patch,'$.features.merge'),
+                      EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(g.permits,'$.role_defaults.features'),
+                      json_extract(ws.settings,'$.features'))) WHERE value='merge'))=1 OR EXISTS (
+                       SELECT 1 FROM policy_layer s WHERE s.adapter=e.adapter AND s.umo<>'' AND
+                       json_extract(s.patch,'$.features.merge')=1)) LIMIT 1""",
                     )
                 )
             )
 
-    async def invalidate(self, w: str = "") -> None:
-        """Invalidate derivative caches before acknowledging a policy or configuration write."""
-        self.relay.invalidate(w)
-        self.delivery.invalidate(w)
-        self.directory.invalidate(w)
+    async def invalidate(self, w: str | set[str] = "") -> None:
+        """Evict role caches separately, then refresh shared services once per write."""
+        for role in w if isinstance(w, set) else (w,):
+            self.relay.invalidate(role)
+            self.delivery.invalidate(role)
+            self.directory.invalidate(role)
+            self.air.clear(role)
+            self.learning.clear(role)
+            self.profile_samples.clear(role)
         self.weather.wake()
-        self.air.clear(w)
-        self.learning.clear(w)
-        self.profile_samples.clear(w)
         self.vision.clear()
         self.providers.clear()
         self._similar.clear()
@@ -482,9 +525,92 @@ class Runtime:
         """Read a local arrival sequence immediately, including during database backpressure."""
         return self._ticks.get((umo.split(":", 1)[0], group or umo), 0)
 
+    def adapter_enabled(self, event: Any, *, commands: bool = False) -> bool:
+        """Reject unselected adapter instances before observing messages or commands."""
+        if not self.enabled:
+            return False
+        adapter = str(event.get_platform_id() or "")
+        if adapter in self._adapters:
+            return True
+        if not commands or not event.is_at_or_wake_command:
+            return False
+        pending = self._confirmations.get(str(event.unified_msg_origin))
+        if adapter not in self._transfer_adapters and not pending:
+            return False
+        parts = (event.message_str or "").rsplit(None, 2)
+        if adapter in self._transfer_adapters and parts[-1:] == ["登记"]:
+            return True
+        if len(parts) < 2 or parts[-2] != "确认映射":
+            return False
+        return adapter in self._transfer_adapters or bool(
+            pending and pending.get(parts[-1], 0) >= clock()
+        )
+
+    async def accepts(self, event: Any, *, command: str = "") -> bool:
+        """Verify the selected role without creating a contact or claiming a host turn."""
+        op, _, arg = command.strip().partition(" ")
+        transfer = op in ("登记", "确认映射")
+        if not self.adapter_enabled(event, commands=transfer):
+            return False
+        key = (self.activation, str(event.unified_msg_origin))
+        # Registration and bilateral approval never authorize ordinary event hooks.
+        cached = None if transfer else event.get_extra(PLATFORM)
+        if cached is not None:
+            if not isinstance(cached, tuple) or len(cached) != 3 or cached[0] != key:
+                return False
+            if cached[1] == self._routing_generation:
+                return True
+        try:
+            cfg = self.context.get_config(event.unified_msg_origin)
+            arrival = self.identity.capture(event, cfg, text_allowed=False)
+            if not arrival or arrival.bot:
+                return False
+            inc = await self.identity.resolve(arrival)
+            if not inc or not self.identity.current(inc.target):
+                return False
+            if self.identity.changed:
+                await self.refresh_routes()
+
+            def accepts_role(c: DB) -> str:
+                b = bindings.locate(c, inc)
+                if b and (b["state"] == "active" or (transfer and b["state"] == "paused")):
+                    revision = value(
+                        c,
+                        """SELECT p.revision FROM platform_enabled e
+                        JOIN platform_scope p USING(world_id) WHERE e.world_id=? AND e.adapter=?""",
+                        (b["world_id"], inc.target.adapter),
+                    )
+                    if revision:
+                        return digest(b["world_id"], b["epoch"], revision, inc.target.key)
+                if op == "确认映射":
+                    try:
+                        mapping.confirmation(c, inc, arg.strip(), arrival.group_admin)
+                    except Problem:
+                        return ""
+                    return "mapping"
+                return ""
+
+            # An unrelated role edit must not break a response already being
+            # decorated. Never resume a turn after its own grant has changed.
+            generation = self._routing_generation
+            stamp = await self.db.read(accepts_role)
+            if (
+                stamp
+                and generation == self._routing_generation
+                and (cached is None or cached[2] == stamp)
+            ):
+                if not transfer:
+                    event.set_extra(PLATFORM, (key, generation, stamp))
+                return True
+        except Exception as exc:
+            self._warn(exc, "platform")
+        if not transfer:
+            event.set_extra(PLATFORM, False)
+        return False
+
     def route(self, event: Any, cfg: Any) -> bool:
         """Delay direct intake until host checks complete. Never wake a passive group."""
-        if not self.enabled or event.get_extra("action_type") == "live":
+        if not self.adapter_enabled(event) or event.get_extra("action_type") == "live":
             return False
         raw = getattr(event.message_obj, "raw_message", None)
         if (
@@ -530,10 +656,9 @@ class Runtime:
 
     def observe(self, event: Any, cfg: Any, *, chat: bool = False) -> bool:
         """Capture authorized direct chat or explicitly enabled ambient group input."""
-        if not self.enabled:
+        if not self.adapter_enabled(event):
             return False
         event.set_extra(ADMISSION, None)
-        self.delivery.observe(event)
         group = str(event.get_group_id() or "")
         key = (str(event.get_platform_id() or ""), group or str(event.unified_msg_origin))
         wake = directed(event, cfg)
@@ -545,7 +670,19 @@ class Runtime:
             and event.get_platform_name() == "aiocqhttp"
             and str(raw.get("group_id") or "") == group
             and str(raw.get("self_id")) == str(event.get_self_id())
+            and str(raw.get("user_id")) == str(event.get_sender_id())
+            and str(raw.get("message_id") or "") not in ("", "0")
+            and not event.get_messages()
+            and not event.message_str
         )
+        if (
+            isinstance(raw, dict)
+            and raw.get("post_type") == "notice"
+            and raw.get("notice_type") in ("friend_recall", "group_recall")
+            and not withdrawal
+        ):
+            return False
+        self.delivery.observe(event)
         if key in self._ticks or wake or not group or key in self._watch or withdrawal:
             self._counter += 1
             self._ticks[key] = self._counter
@@ -565,6 +702,8 @@ class Runtime:
                     message_id,
                     self._ticks[key],
                 )
+            else:
+                self.turns.interrupt(str(event.unified_msg_origin))
             if sender and message_id:
                 source = digest(
                     key[0],
@@ -574,10 +713,16 @@ class Runtime:
                     message_id,
                 )
                 self.recalled[source] = None
-                if len(self.recalled) > 256:
+                self.recalled.move_to_end(source)
+                if len(self.recalled) > 2048:
                     self.recalled.popitem(last=False)
+                self.learning.retract(source)
+                self.profile_samples.retract(source)
+                for sample, entry in list(self._similar.items()):
+                    if entry[2] == source:
+                        del self._similar[sample]
                 # Coalesce notices even when normal intake is saturated.
-                if len(self._pending_recalls) < 256:
+                if len(self._pending_recalls) < 2048:
                     self._pending_recalls.add(source)
                 if self._intake.empty():
                     self._intake.put_nowait((None, None, self._ticks[key]))
@@ -586,17 +731,26 @@ class Runtime:
             return False
         text = event.message_str.strip()
         if CONFIRM.fullmatch(text.lstrip("/")):
+            self.turns.interrupt(str(event.unified_msg_origin))
             event.should_call_llm(True)
             if self.memory.accepts(event):
                 event.set_extra(SHORTCUT, "follow")
                 return True
             return False
         if wake and (line := natural(text)):
+            self.turns.interrupt(str(event.unified_msg_origin))
             event.set_extra(SHORTCUT, line)
             return True
-        if event.get_extra(INTAKE) is not None or text.split(" ", 1)[0].lower().lstrip(
-            "/"
-        ) in ("云栖", "yunqi", "云笺", "yj", "yunjian"):
+        if event.get_extra(INTAKE) is not None:
+            return False
+        if text.split(" ", 1)[0].lower().lstrip("/") in (
+            "云栖",
+            "yunqi",
+            "云笺",
+            "yj",
+            "yunjian",
+        ):
+            self.turns.interrupt(str(event.unified_msg_origin))
             return False
         if self._intake.full():
             self.dropped += 1
@@ -630,6 +784,7 @@ class Runtime:
         if a.command:
             # A real command registers through its command handler only. It should
             # never consume a conversation fingerprint before an admitted chat.
+            self.turns.interrupt(a.umo)
             return False
         future = (
             asyncio.get_running_loop().create_future() if a.wake and not a.command else None
@@ -679,8 +834,6 @@ class Runtime:
                 or not access(c, b["world_id"], existing["id"], i.at).allows("observe")
             ):
                 return None
-        if i.wake and not i.command and not bindings.discover(c, i, self.timezone):
-            return None
         s = people.ingest(c, i, observing=active)
         if not s:
             return None
@@ -703,17 +856,21 @@ class Runtime:
             delay = max(3, min(8, ctx.rules.air_delay + max(-2, min(2, shift))))
         return s, ctx, delay
 
-    def effect(self, *task) -> None:
-        """Drop optional, short-lived work first if the queue is saturated."""
-        queue = self._air_effects if task[0] == "air" else self._effects
+    def effect(
+        self, kind: str, s: Scope, payload: Any, *, sources: tuple[str, ...] = ()
+    ) -> None:
+        """Keep source keys outside the model payload so queued work can be withdrawn."""
+        if any(key in self.recalled for key in sources):
+            return
+        queue = self._air_effects if kind == "air" else self._effects
         if queue.full():
             self.dropped += 1
             if queue is self._effects:
                 return
-            _, _, dropped = queue.get_nowait()
+            _, _, dropped, _ = queue.get_nowait()
             self.air.release(dropped)
             queue.task_done()
-        queue.put_nowait(task)
+        queue.put_nowait((kind, s, payload, sources))
 
     async def _listen(self) -> None:
         while self.running:
@@ -722,17 +879,9 @@ class Runtime:
             try:
                 if self._pending_recalls:
                     batch = tuple(self._pending_recalls)
-                    await self.db.write(
-                        lambda c, keys=batch: (
-                            c.execute(
-                                f"""DELETE FROM proposal WHERE kind='relation'
-                            AND json_extract(body,'$.project_idea.source') IN ({",".join("?" for _ in keys)})""",
-                                keys,
-                            ).rowcount
-                        )
-                    )
+                    await self.db.write(lambda c, keys=batch: conversation.retract(c, keys))
                     self._pending_recalls.difference_update(batch)
-                if a is None:
+                if a is None or a.fingerprint in self.recalled:
                     continue
                 inc = await self.identity.resolve(a)
                 if not self.enabled or not inc:
@@ -745,7 +894,11 @@ class Runtime:
                     await self.refresh_routes()
                 if not self.identity.current(inc.target):
                     continue
+                if inc.fingerprint in self.recalled:
+                    continue
                 record = await self.db.write(lambda c, inc=inc: self._record(c, inc))
+                if inc.fingerprint in self.recalled:
+                    continue
                 if not record:
                     if inc.wake and not inc.command:
                         self._miss(a.adapter, "policy")
@@ -778,10 +931,13 @@ class Runtime:
                             self.stats["joined"],
                         )
                 if delay:
-                    self.air.feed(
+                    due = self.air.feed(
                         s, inc, delay, remember=ctx.allows("reference"), tick=tick
                     )
-                    self.wake.set()
+                    # Extending a busy group's pause must not rescan all worlds.
+                    # An active scheduler will see this window before sleeping.
+                    if due is not None and due < self._alarm:
+                        self.wake.set()
                 elif inc.group and ctx.allows("observe") and ctx.allows("reference"):
                     self.air.remember(s, inc)
                 if (
@@ -799,7 +955,15 @@ class Runtime:
                         samples = self.profile_samples.collect(s, inc, group=group)
                         if samples:
                             self.effect(
-                                "contact_profile", s, {"samples": samples, "group": group}
+                                "contact_profile",
+                                s,
+                                {
+                                    "samples": [
+                                        (item.contact, item.text) for item in samples
+                                    ],
+                                    "group": group,
+                                },
+                                sources=tuple(item.fingerprint for item in samples),
                             )
                 if (
                     "learning" in ctx.config.features
@@ -810,7 +974,12 @@ class Runtime:
                     and not self.model_guard()
                 ):
                     if samples := self.learning.collect(s, inc, ctx.config.study):
-                        self.effect("learn", s, samples)
+                        self.effect(
+                            "learn",
+                            s,
+                            samples,
+                            sources=tuple(item.fingerprint for item in samples),
+                        )
                 if (
                     "semantic" in ctx.config.features
                     and ctx.allows("semantic")
@@ -821,7 +990,7 @@ class Runtime:
                     and not SENSITIVE.search(inc.text)
                     and conversation.stage_for(inc.text) in ("opening", "follow")
                 ):
-                    self.effect("semantic", s, (inc.text, ctx))
+                    self.effect("semantic", s, (inc.text, ctx), sources=(inc.fingerprint,))
             except Exception as exc:
                 self._warn(exc, "intake")
             finally:
@@ -844,14 +1013,23 @@ class Runtime:
     async def _optional(self, *, air_only: bool = False) -> None:
         queue = self._air_effects if air_only else self._effects
         while self.running:
-            kind, s, payload = await queue.get()
+            kind, s, payload, sources = await queue.get()
+
+            def check_sources(_c: DB, sources=sources) -> None:
+                if any(key in self.recalled for key in sources):
+                    raise Problem("本轮消息已撤回。", 409)
+
             try:
-                if not self.enabled or clock() - s.at > 180:
+                if (
+                    not self.enabled
+                    or clock() - s.at > 180
+                    or any(key in self.recalled for key in sources)
+                ):
                     continue
                 route = await self.db.read(
                     lambda c, s=s: one(
                         c,
-                        "SELECT * FROM routed_audience WHERE world_id=? AND state='active' AND epoch=? AND audience_id=?",
+                        "SELECT * FROM enabled_audience WHERE world_id=? AND epoch=? AND audience_id=?",
                         (s.world, s.epoch, s.audience),
                     )
                 )
@@ -866,6 +1044,8 @@ class Runtime:
                         != target
                     ):
                         continue
+                if any(key in self.recalled for key in sources):
+                    continue
                 if kind == "air":
                     await self.air.evaluate(
                         payload,
@@ -891,6 +1071,7 @@ class Runtime:
                                 ],
                                 "group": True,
                             },
+                            sources=tuple(item.fingerprint for item in payload.parts),
                         )
                 elif kind == "contact_profile":
                     if self.model_guard():
@@ -903,7 +1084,8 @@ class Runtime:
                     if not work:
                         continue
 
-                    def check_profile(c, s=s, work=work):
+                    def check_profile(c, s=s, work=work, check=check_sources):
+                        check(c)
                         ctx = profile_learning.permitted(
                             c, s, work["id"], work["members"], clock()
                         )
@@ -921,11 +1103,14 @@ class Runtime:
                         check=check_profile,
                         deadline=30,
                     )
-                    updated = await self.db.write(
-                        lambda c, s=s, work=work, result=result: profile_learning.apply(
-                            c, s, work, result, clock()
-                        )
-                    )
+
+                    def apply_profile(
+                        c: DB, s=s, work=work, result=result, check=check_sources
+                    ):
+                        check(c)
+                        return profile_learning.apply(c, s, work, result, clock())
+
+                    updated = await self.db.write(apply_profile)
                     if updated:
                         logger.info(
                             "Yunqi profile learned scope=%s fields=%d",
@@ -953,14 +1138,28 @@ class Runtime:
                     )
                     if docs:
                         matches = await self.providers.semantic(
-                            s.world, ctx.config, text, docs, s.subject, s.epoch, s.policy
+                            s.world,
+                            ctx.config,
+                            text,
+                            docs,
+                            s.subject,
+                            s.epoch,
+                            s.policy,
+                            check=check_sources,
                         )
+                        if sources[0] in self.recalled:
+                            continue
                         key = digest(s.world, s.subject, s.epoch, s.policy, s.umo)
-                        self._similar[digest(key, text)] = (clock() + 900, matches)
+                        self._similar[digest(key, text)] = (
+                            clock() + 900,
+                            matches,
+                            sources[0],
+                        )
                         if matches and not s.group:
                             self._similar[digest(key, s.generation)] = (
                                 clock() + 120,
                                 matches,
+                                sources[0],
                             )
                         while len(self._similar) > 512:
                             self._similar.popitem(last=False)
@@ -974,14 +1173,29 @@ class Runtime:
                         epoch=s.epoch,
                         policy=s.policy,
                         contact=s.subject,
+                        check=check_sources,
                     )
-                    await self.db.write(
-                        lambda c, s=s, kind=kind, r=r, jid=jid: conversation.review(
-                            c, s, kind, r, jid, clock()
-                        )
-                    )
+
+                    def apply_review(
+                        c: DB,
+                        s=s,
+                        kind=kind,
+                        r=r,
+                        jid=jid,
+                        sources=sources,
+                        check=check_sources,
+                    ):
+                        check(c)
+                        conversation.review(c, s, kind, r, jid, clock(), sources=sources)
+
+                    await self.db.write(apply_review)
             except Exception as exc:
-                self._warn(exc, "context")
+                if not (
+                    isinstance(exc, Problem)
+                    and exc.code == 409
+                    and any(key in self.recalled for key in sources)
+                ):
+                    self._warn(exc, "context")
             finally:
                 if kind == "air":
                     self.air.release(payload)
@@ -1012,6 +1226,7 @@ class Runtime:
     async def _schedule(self) -> None:
         while self.running:
             self.wake.clear()
+            self._alarm = 0
             delay = 30
             try:
                 if self.enabled:
@@ -1037,6 +1252,7 @@ class Runtime:
             except Exception as exc:
                 self._warn(exc, "schedule")
                 delay = 10
+            self._alarm = clock() + delay
             try:
                 await asyncio.wait_for(self.wake.wait(), delay)
             except TimeoutError:

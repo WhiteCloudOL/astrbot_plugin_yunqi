@@ -6,6 +6,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 from astrbot.api.message_components import At, Plain, Reply
 
 from yunqi.adapters.directory import Directory
@@ -13,7 +14,7 @@ from yunqi.domain.core import Incoming, Target, pack, uid, zone
 from yunqi.domain.persona import persona_context
 from yunqi.domain.settings import Anchor, Relation, Rules, WorldConfig
 from yunqi.host.chat import attach_group_identity
-from yunqi.services import bindings, book, conversation, life, local_context, media, people
+from yunqi.services import book, conversation, life, local_context, media, people
 from yunqi.services.prompts import Prompts, prune_duplicates
 from yunqi.storage.database import migrate
 
@@ -34,7 +35,7 @@ def chat(tmp_path):
     target = Target("test", "local", "instance", "bot", "stable", "云")
     prompts = Prompts()
     with closing(migrate(tmp_path / "chat.sqlite")) as db:
-        w = bindings.create(db, target, "", "Asia/Shanghai", NOW)
+        w = create_active(db, target, "", "Asia/Shanghai", NOW)
 
         def ask(text, group=""):
             route = "GroupMessage:" + group if group else "FriendMessage:one"
@@ -126,6 +127,14 @@ def test_role_profile_stable_context_and_selected_facts(chat):
     c.execute(
         "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(cfg.model_dump()), w)
     )
+    for question in (
+        "我喜欢喝什么？",
+        "还记得我最爱喝哪种茶吗？",
+        "你上次怎么认识小张的？",
+    ):
+        payload = ask(question).payload
+        assert not {"role_preferences", "calendar", "state"}.intersection(payload)
+    assert cfg.likes in str(ask("我喜欢吃辣，你呢？").payload)
     first = ask("你好").payload
     assert first["extension"]["occupation"] == cfg.occupation
     assert first["extension"]["personality"] == cfg.personality

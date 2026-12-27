@@ -10,6 +10,10 @@ PUBLIC = re.compile(
     r"(?:^|[，,。!！?？\s])(?:大家|大伙|各位|群友|群里有|你们(?:有|觉得|看|都|呢)|请问下?群|有没有人|"
     r"有人.{0,20}(?:吗|嘛|没|[?？])|谁(?:有|会|知道|能))"
 )
+REPORTED = re.compile(
+    r"(?:大家|大伙|各位|群友)(?:刚才|之前|上次|昨天|刚刚|都)?"
+    r"(?:说|聊|提|发|推荐|讨论|讲)(?:过)?的.{0,28}你(?!们)"
+)
 RESET = re.compile(r"换个话题|说点别的|另外问|话说回来|对了[，, ]|另一个问题")
 CONTINUATION = re.compile(
     r"你(?!们)|等我|刚才|刚刚说|到时候|回头|发给|不是说|^(?:那|还|只|等|没|就|才|再|但|我这|因为|所以)|^\d{1,4}[吗嘛么呢?？]?$"
@@ -54,7 +58,9 @@ def mark_audience(turns: list[Row], self_id: str) -> None:
         mentioned = set(item.get("mentioned_user_ids", ()))
         quote = item.get("reply_to_user_id") or by_ref.get(item.get("reply_to"))
         recipients = (mentioned | {quote}) - {None, "", user, "all", "0"}
-        open_floor = "all" in mentioned or PUBLIC.search(text)
+        open_floor = "all" in mentioned or (
+            PUBLIC.search(text) and not REPORTED.search(text)
+        )
         if self_id in recipients:
             pairs.pop(user, None)
             item["address"] = "self"

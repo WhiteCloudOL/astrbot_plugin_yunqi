@@ -11,7 +11,7 @@ from ..domain.core import Incoming, Problem, Scope, clock, day_bounds, normalize
 from ..domain.decisions import REASONS
 from ..domain.policy import access, address
 from ..domain.settings import Address
-from ..services import bindings, mapping, outreach, people, relay
+from ..services import bindings, mapping, outreach, people, platforms, relay
 from ..storage.database import DB, rows
 
 HELP = """云栖 · 在当前会话管理自己的资料
@@ -66,15 +66,15 @@ def _open(
 ) -> Scope | str:
     if op == "确认映射":
         return mapping.confirm(c, inc, arg, group_admin)
-    b = bindings.discover(c, replace(inc, wake=True), tz)
+    b = bindings.locate(c, inc)
+    if not b or not platforms.enabled(c, b["world_id"], inc.target.adapter):
+        raise Problem("当前角色未在此平台启用。", 409)
     if op == "绑定":
-        name = inc.target.persona_name if b and b["state"] == "active" else "暂时隔离"
+        name = inc.target.persona_name if b["state"] == "active" else "暂时隔离"
         return f"当前会话 · {name}。正常聊天会自动识别，无需绑定。" + (
             "迁移或群独立设置请前往角色 → 平台与人设 → 高级管理。" if admin else ""
         )
-    if not b:
-        raise Problem("身份变化待核实，请联系管理员在角色 → 平台与人设中检查。")
-    if b and b["state"] != "active" and op != "登记":
+    if b["state"] != "active" and op != "登记":
         raise Problem("角色已暂停，请先确认人设和平台。迁移时可在此发送 /云栖 登记。")
     explicit = op == "恢复" and arg == "确认"
     s = people.ingest(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -135,7 +136,11 @@ def initialize(c: DB, legacy: Row, fingerprint: str, now: int) -> tuple[int, Pre
         return revision + 1, prefs
     existing = value(
         c,
-        "SELECT 1 FROM world_settings LEFT JOIN binding_head USING(world_id) WHERE state='active' OR json_type(settings,'$.models')='object' AND EXISTS (SELECT 1 FROM json_each(settings,'$.models') WHERE value!='') LIMIT 1",
+        """SELECT EXISTS (SELECT 1 FROM binding_head WHERE state='active')
+               OR EXISTS (SELECT 1 FROM model_choice m,json_each(m.config,'$.models') j
+                          WHERE j.value!='')
+               OR EXISTS (SELECT 1 FROM model_pending m,json_each(m.payload,'$.settings.models') j
+                          WHERE j.value!='')""",
     )
     prefs = Preferences.model_validate(
         {**legacy, "guide": "existing" if existing else "new", "yunjian_enabled": linked}
@@ -184,7 +189,12 @@ class Store:
         """Return a detached snapshot, even before discovery of the first world."""
         return {**self.current.model_dump(), "revision": self.revision}
 
-    async def save(self, change: Change) -> Row:
+    async def save(
+        self,
+        change: Change,
+        *,
+        finish_setup: Callable[[DB, int], None] | None = None,
+    ) -> Row:
         """Commit an optimistic change and invalidate all older outstanding work atomically."""
         async with self.lock:
             if self.revision != change.revision:
@@ -195,6 +205,8 @@ class Store:
                 and not patch.keys() <= {"guide", "models", "model_policy", "auto_plan"}
             ):
                 raise Problem("请将模型和运行开关分开保存。")
+            if finish_setup is not None:
+                patch["guide"] = "saved"
             prefs = Preferences.model_validate({**self.current.model_dump(), **patch})
             if not change.confirm and (
                 (prefs.enabled and not self.current.enabled)
@@ -218,6 +230,8 @@ class Store:
                     != change.revision
                 ):
                     raise Conflict()
+                if finish_setup is not None:
+                    finish_setup(c, now)
                 c.execute(
                     "INSERT INTO install_preferences VALUES(?,?,?,?,?)",
                     (rev, SCHEMA, body, digest(SCHEMA, body), now),

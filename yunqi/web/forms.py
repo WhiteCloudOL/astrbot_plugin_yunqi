@@ -8,10 +8,17 @@ from pydantic import Field, model_validator
 
 from ..adapters.images import ImageSettings
 from ..domain.core import Problem
+from ..domain.delivery import Output
 from ..domain.settings import (
     Action,
+    Anchor,
     Form,
+    Hour,
+    Kind,
+    Line,
+    ModelRule,
     Permission,
+    PersonaData,
     RoleDefaults,
     Rules,
     Short,
@@ -32,7 +39,10 @@ from ..services import (
     primary,
     usage,
 )
-from . import persona_import
+from ..services.model_scope import Change as ModelChange
+from ..services.model_scope import Scope as ModelScope
+from ..services.platforms import PlatformSave, RoleSelection
+from . import persona_import, policy_editor
 from .views import COLLECTIONS, ListQuery
 
 
@@ -72,6 +82,77 @@ class Bootstrap(Form):
     refresh: bool = False
 
 
+class MessagePreview(Form):
+    """Preview the supplied text locally without consulting or changing a live target."""
+
+    policy: Output
+    sample: str = Field(min_length=1, max_length=1200)
+    energy: int = Field(default=65, ge=0, le=100)
+
+
+class SetupFields(PersonaData):
+    """Only profile fields exposed in the setup editor may be merged."""
+
+    profile_preference: Line = ""
+    sleep: Hour = "23:00"
+    wake: Hour = "07:30"
+    anchors: list[Anchor] = Field(default=[], max_length=36)
+    timezone: Title = "Asia/Shanghai"
+    calendar_mode: Literal["cn", "festivals", "off"] = "cn"
+    weather_city: Short = ""
+    plan_visibility: Literal["character", "public"] = "character"
+    plan_density: Literal["relaxed", "balanced", "full"] = "balanced"
+    plan_preference: Line = ""
+    book_preference: Line = ""
+
+
+class GuideInteractions(Form):
+    """Installation defaults shared across profiles in the guide."""
+
+    chat_life_context: bool = True
+    chat_preference_context: bool = True
+    persona_hint: bool = False
+    book_tokens: int | None = Field(default=None, ge=0, le=200000)
+    one_hop: bool = False
+
+
+class SetupProfile(Form):
+    """A sparse set of approved fields from one version of a character."""
+
+    world: Title
+    epoch: int = Field(ge=1)
+    revision: int = Field(ge=1)
+    fields: SetupFields
+    books: persona_import.ImportBooks | None = None
+
+
+class GuideQuota(usage.Quota):
+    """Include routing metadata only when editing an existing conversation."""
+
+    world: Short = ""
+    epoch: int = Field(0, ge=0)
+
+
+class FinishSetup(Form):
+    """Review and apply all steps as one optimistic write."""
+
+    revision: int = Field(ge=1)
+    global_revision: int = Field(ge=0)
+    models: dict[Title, Title] = Field(max_length=40)
+    model_policy: dict[Title, ModelRule] = Field(max_length=41)
+    auto_plan: bool
+    yunjian_enabled: bool
+    memory_scope: Literal["conversation", "persona"] | None = None
+    role_life_memory: bool | None = None
+    output: output_settings.Change | None = None
+    role_defaults: RoleDefaults | None = None
+    primary_settings: primary.Options | None = None
+    interactions: GuideInteractions | None = None
+    profiles: list[SetupProfile] = Field(default=[], max_length=2048)
+    budgets: list[GuideQuota] = Field(default=[], max_length=2048)
+    platforms: list[RoleSelection] = Field(default=[], max_length=2048)
+
+
 class Availability(Form):
     rules: list[Rules] = Field(default=[], max_length=3)
 
@@ -90,6 +171,7 @@ class Pair(Form):
 
 class Config(Form):
     revision: int
+    profile_only: bool = False
     config: WorldConfig | None = None
     delivery: bool | None = None
     delivery_inherit: bool = False
@@ -153,6 +235,17 @@ class Mutate(RowEdit):
     confirm: bool = False
 
 
+class JobChange(RowEdit):
+    action: Literal["cancel", "skip", "reschedule", "asset", "edit", "advance"]
+    start: Stamp = 0
+    end: Stamp = 0
+    asset: Short = ""
+    kind: Kind | None = None
+    topic: Short = ""
+    approved_text: Line = ""
+    confirm: bool = False
+
+
 class Calendar(Form):
     start: Stamp
     end: Stamp
@@ -176,15 +269,13 @@ class BookExport(Form):
     ids: list[Short] = Field(default=[], max_length=150)
 
 
-class Prompt(Form):
+class Prompt(ModelScope):
     slot: Title
-    scope: Short = ""
     draft: str | None = Field(None, max_length=4000)
     revision: int = Field(0, ge=0)
 
 
-class PromptReset(Form):
-    scope: Short
+class PromptReset(ModelScope):
     guard: int = Field(ge=0)
     confirm: Literal[True]
 
@@ -222,6 +313,7 @@ class Reconcile(Id):
 
 
 class Trial(Form):
+    endpoint: str = Field(default="", max_length=256)
     slot: Title
     stamp: Short = ""
     provider: Short = ""
@@ -276,6 +368,8 @@ class SpaceRead(Form):
 
 
 SCHEMAS: dict[str, type[Form]] = {
+    "platforms": Form,
+    "platforms_save": PlatformSave,
     "space_read": SpaceRead,
     "output": output_settings.Selection,
     "output_save": output_settings.Change,
@@ -284,8 +378,10 @@ SCHEMAS: dict[str, type[Form]] = {
     "check_sessions": Form,
     "setup": Form,
     "availability": Availability,
+    "output_preview": MessagePreview,
     "regions": Form,
     "preferences_save": preferences.Change,
+    "setup_finish": FinishSetup,
     "today": Form,
     "jobs": ListQuery,
     "outreach_sessions": ListQuery,
@@ -295,11 +391,12 @@ SCHEMAS: dict[str, type[Form]] = {
     "windows": Id,
     "job": Id,
     "arrange": outreach.Plan,
-    "job_change": Mutate,
+    "job_change": JobChange,
     "people": ListQuery,
     "primary": primary.Query,
     "primary_save": primary.Change,
     "persona_generate": persona_import.Generate,
+    "persona_cancel": Id,
     "persona_book_import": persona_import.ImportBooks,
     "directory": Id,
     "own_avatar": Id,
@@ -309,6 +406,8 @@ SCHEMAS: dict[str, type[Form]] = {
     "bulk": Bulk,
     "person_undo": RowEdit,
     "forget": Forget,
+    "platform_policy": policy_editor.Scope,
+    "platform_policy_save": policy_editor.Change,
     "world": Form,
     "world_save": Config,
     "global_save": Global,
@@ -346,12 +445,14 @@ SCHEMAS: dict[str, type[Form]] = {
     "drawing_check": Form,
     "scene": media.Drawing,
     "models": Form,
+    "model_scope": ModelScope,
+    "model_scope_save": ModelChange,
     "trial": Trial,
     "prompts": Form,
     "prompt": Prompt,
     "prompt_save": Prompt,
     "prompt_reset": PromptReset,
-    "quotas": Form,
+    "quotas": ModelScope,
     "quota_save": usage.Quota,
     "quota_remove": usage.Quota,
     "reconcile": Reconcile,
@@ -364,7 +465,10 @@ SCHEMAS: dict[str, type[Form]] = {
     **{name: ListQuery for name in COLLECTIONS},
 }
 READ = {
+    "platform_policy",
+    "platforms",
     "availability",
+    "output_preview",
     "regions",
     "own_avatar",
     "setup",
@@ -387,6 +491,7 @@ READ = {
     "calendar",
     "scene",
     "models",
+    "model_scope",
     "space_read",
     "prompts",
     "prompt",
@@ -395,12 +500,27 @@ READ = {
     *COLLECTIONS,
 }
 GLOBAL = {
+    "platform_policy",
+    "platform_policy_save",
+    "prompts",
+    "prompt",
+    "prompt_save",
+    "prompt_reset",
+    "quota_save",
+    "quota_remove",
+    "quotas",
+    "model_scope",
+    "model_scope_save",
+    "platforms",
+    "platforms_save",
     "check_sessions",
     "availability",
+    "output_preview",
     "regions",
     "own_avatar",
     "setup",
     "preferences_save",
+    "setup_finish",
     "bootstrap",
     "bind",
     "global_save",

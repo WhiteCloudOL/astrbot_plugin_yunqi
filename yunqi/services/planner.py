@@ -25,6 +25,7 @@ from ..domain.policy import settings
 from ..storage.database import DB, Database, changed, need, rows, value
 from . import clean_output, habits, life, local_context, project_ideas, project_mood
 from .bindings import binding
+from .prompts import public_voice
 
 
 class IncompletePlan(clean_output.ModelFailure):
@@ -215,13 +216,17 @@ class Planner:
             )
         else:
             profile_fields.update({"baseline", "social_style", "interests", "habits"})
+        public = cfg.plan_visibility == "public"
+        public_material = public and kind in ("plan", "reschedule", "project")
         persona = persona_context(
             cfg,
             "\n".join(filter(None, (f"角色人设：{target.persona_name}", host_prompt))),
             include=profile_fields,
+            public=public_material,
         )
+        if public_material:
+            persona = public_voice("", persona, limit=6000)
 
-        public = cfg.plan_visibility == "public"
         project_ids: dict[str, str] = {}
         ideas: dict[str, str] = {}
         tendency = tone = ""
@@ -304,12 +309,13 @@ class Planner:
                             AND at<=? AND (expires_at IS NULL OR expires_at>?) ORDER BY at DESC LIMIT 8""",
                         (w, now, now),
                     )
-                    return {
+                    context = {
                         "近期进展": recent,
                         "可用线索": notes,
-                        "当前状态": life.state(c, w, now),
-                        "角色住处": cfg.home,
                     }
+                    if day == datetime.fromtimestamp(now, tz).date():
+                        context["当前状态"] = life.state(c, w, now)
+                    return context
 
                 project_ids = source["project_ids"]
                 hints, tendency, ideas = await self.db.read(
@@ -321,6 +327,9 @@ class Planner:
                 )
                 if tendency:
                     hints["近期倾向"] = tendency
+                    hints["倾向用法"] = (
+                        "手写设定优先，合适时最多顺带一次，不据此再填 habit。"
+                    )
                 if ideas:
                     hints["项目可尝试的选项"] = ideas
                     hints["选项用法"] = (
@@ -351,9 +360,7 @@ class Planner:
                 ]
                 fields["constraints"] = [
                     *fields["constraints"],
-                    "独立的起居、饮食、休息、工作或兴趣的 project 取 null；长期项目只占合理的部分，切勿为同一项目拆分相似活动。",
-                    "仅规划 day 0 的指定日期，按人设用不同的自然活动填充全部可用清醒时段，合理安排起居、餐饮、职责、兴趣、社交、休息和闲暇。",
-                    "已占用时段及睡眠无需另生成活动。保留短暂过渡，避免留下数小时无安排的可用时段；如适合角色，可显式安排自由活动或休息。",
+                    "只填 day 0 的 free。独立活动 project=null，保留过渡，避免把同一项目拆成相似活动。",
                     {
                         "生成密度": {
                             "relaxed": "舒缓",
@@ -368,10 +375,6 @@ class Planner:
                         "最低覆盖率": f"{minimum}%",
                         "单处空白不超过分钟": gap_limit,
                     },
-                    "天气仅供所标日期的参考，不写成已发生的经历。",
-                    "贴合人设和当日安排时，近期倾向最多顺带出现一次。手写设定优先。"
-                    "仅当本次活动本身体现了具体的小习惯时，才在 outcome.habit 写简短动作，"
-                    "用稳定措辞，不照抄已有倾向、计划或他人的偏好，其他情况留空。",
                     {"生成倾向": cfg.plan_preference},
                     *({"day": i, "日期资料": d["calendar"]} for i, d in enumerate(days)),
                     hints,
@@ -520,7 +523,15 @@ class Planner:
                 result = await generate(
                     "reschedule",
                     {
-                        "event": {"ref": "e1", "title": original["title"]},
+                        "event": {
+                            "ref": "e1",
+                            "title": original["title"],
+                            "date": day.isoformat(),
+                            "duration_minutes": ceil(duration / 60),
+                            "original_start": datetime.fromtimestamp(
+                                original["start"], tz
+                            ).strftime("%Y-%m-%d %H:%M"),
+                        },
                         "future_slots": list(slots),
                         "locked": source["plan"]["anchors"],
                     },
@@ -630,14 +641,38 @@ class Planner:
                 start = int(
                     (datetime.fromtimestamp(start, tz) - timedelta(days=6)).timestamp()
                 )
-            entries = await self.db.read(
-                lambda c: rows(
-                    c,
-                    """SELECT id,milestone,facts,revision FROM life_event WHERE world_id=?
-                AND status='finished' AND visibility!='private' AND ends_at BETWEEN ? AND ? ORDER BY ends_at,id LIMIT 30""",
-                    (w, start, end),
+
+            def diary_entries(c: DB):
+                # A busy morning must not crowd out the rest of a week.
+                # Slice by local midnights, including DST changes.
+                remaining = start
+                ranked = []
+                while remaining <= end:
+                    until = (
+                        min(end, day_bounds(remaining, cfg.timezone)[1] - 1)
+                        if data.get("week")
+                        else end
+                    )
+                    records = rows(
+                        c,
+                        """SELECT id,milestone,facts,revision,ends_at,
+                            coalesce(json_extract(detail,'$.importance'),0) AS importance
+                        FROM life_event WHERE world_id=? AND status='finished'
+                        AND visibility!='private' AND ends_at BETWEEN ? AND ?
+                        ORDER BY importance DESC,ends_at DESC,id LIMIT 30""",
+                        (w, remaining, until),
+                    )
+                    ranked.extend(enumerate(records))
+                    remaining = until + 1
+                ranked.sort(
+                    key=lambda item: (item[0], -item[1]["importance"], -item[1]["ends_at"])
                 )
-            )
+                return sorted(
+                    (record for _, record in ranked[:30]),
+                    key=lambda e: (e["ends_at"], e["id"]),
+                )
+
+            entries = await self.db.read(diary_entries)
             if not entries:
                 raise Problem("这段时间没有已完成的可回顾活动。")
             fingerprint = digest("diary", [e["id"] for e in entries])
@@ -659,7 +694,15 @@ class Planner:
                 "diary",
                 {
                     "events": [
-                        [f"e{i}", e["milestone"], e["facts"]] for i, e in enumerate(entries)
+                        [
+                            f"e{i}",
+                            e["milestone"],
+                            e["facts"],
+                            datetime.fromtimestamp(e["ends_at"], tz).strftime(
+                                "%Y-%m-%d %H:%M"
+                            ),
+                        ]
+                        for i, e in enumerate(entries)
                     ],
                     "viewpoint": viewpoint + ("\n" + tone if tone else ""),
                 },
@@ -722,7 +765,7 @@ class Planner:
             ideas = await self.db.read(
                 lambda c: project_ideas.options(c, w, project_ids, now, public=public)
             )
-            project_title = p["title"]
+            project_title = p["title"] + (f"\n目标：{p['goal']}" if p["goal"] else "")
             if ideas:
                 project_title += f"\n可尝试的选项「{ideas['current']}」仅作素材，符合项目时再考虑，不提来源，不当成已完成。"
             result = await generate(

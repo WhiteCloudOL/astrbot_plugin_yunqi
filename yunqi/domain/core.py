@@ -17,13 +17,13 @@ type Row = dict[str, Any]
 FOREVER = 253402214400
 
 
-IDENTITY_GUIDANCE = (
-    "在同一平台实例按 user_id 认人，昵称用于显示，不同 ID 即使同名也是不同人。self 与 assistant 表示当前角色，"
-    "sender 与 user 表示实际发言者；第一人称归属于该条消息的发言者。"
-    "群聊用 reply_to、reply_to_user_id、mentioned_user_ids 和 group_identity_history 核对引用、点名和上下文。"
-    "address 中 peer、peer_answer、peer_followup 表示群友之间的交流，public 表示面向全群。"
-    "同一人连续说的“你”通常沿用前面的对象。自己刚发过言、对方紧接着说话，都不足以证明对方在和自己说。"
-    "被点名也要分清实际当事人。身份不明时保留未知，不代入自己。回复使用正常称呼。"
+SPEAKER_GUIDANCE = (
+    "同一平台实例按 user_id 认人，不同 ID 即使同名也分开。self 和 assistant 指角色，"
+    "每句的“我”指该句发言者。昵称只供辨认，不说账号。"
+)
+IDENTITY_GUIDANCE = SPEAKER_GUIDANCE + (
+    "群里按 sender、引用和点名分清对象。address 为 peer、peer_answer 或 peer_followup 时是群友之间的交流，"
+    "public 面向全群。同一人连说的“你”通常沿用前一个对象，角色刚插过话不代表别人转向了你。"
 )
 
 
@@ -93,6 +93,26 @@ def digest(*parts: Any) -> str:
 def normalize(text: str) -> str:
     """Normalize lookup keys without changing stored display strings."""
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def mentions_topic(vocabulary: str, topic: str) -> bool:
+    """Match a topic without treating an ASCII fragment as a shared interest.
+
+    Args:
+        vocabulary: Normalized conversation text or event subjects.
+        topic: One configured term or activity name.
+
+    Returns:
+        Whether the term occurs, including next to Chinese punctuation or words.
+    """
+    key = normalize(topic)
+    if not key or key not in vocabulary:
+        return False
+    if key.isascii() and any(ch.isalnum() for ch in key):
+        return bool(
+            re.search(r"(?<![a-z0-9_])" + re.escape(key) + r"(?![a-z0-9_])", vocabulary)
+        )
+    return True
 
 
 def phrase_key(audience: str, kind: str, term: str, meaning: str) -> str:
@@ -213,3 +233,4 @@ class Incoming:
     addressable: bool = True
     reply_key: str = ""
     host_admin: bool | None = None
+    native_reply: bool = False

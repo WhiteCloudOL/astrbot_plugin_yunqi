@@ -6,11 +6,11 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Conflict, Incoming, Target, pack, uid, zone
 from yunqi.domain.outputs import Outcome, parse
 from yunqi.services import (
-    bindings,
     conversation,
     habits,
     life,
@@ -58,7 +58,7 @@ def _step(
 def test_distinct_local_dates_and_completed_unedited_steps_only(tmp_path):
     """One local day, a postponed activity, edits and private evidence cannot tip the count."""
     with closing(migrate(tmp_path / "habits.sqlite")) as c:
-        w = bindings.create(c, ROLE, "", TZ, NOW - 16 * DAY)
+        w = create_active(c, ROLE, "", TZ, NOW - 16 * DAY)
         _step(c, w, NOW - 14 * DAY)
         _step(c, w, NOW - 13 * DAY)
         _step(c, w, NOW - 12 * DAY, change="delay")
@@ -81,14 +81,14 @@ def test_distinct_local_dates_and_completed_unedited_steps_only(tmp_path):
         assert not habits.recent(c, w, NOW, for_day=date(2027, 1, 1))
         assert not habits.recent(c, w, NOW + DAY)
         other = Target("test", "local", "instance", "bot", "other", "月")
-        alternate = bindings.create(c, other, "", TZ, NOW)
+        alternate = create_active(c, other, "", TZ, NOW)
         assert not habits.recent(c, alternate, NOW)
 
 
 def test_manual_material_and_sensitive_suggestions_take_precedence(tmp_path):
     """A temporary trend cannot override authored preferences or preserve old linked notes."""
     with closing(migrate(tmp_path / "habits.sqlite")) as c:
-        w = bindings.create(c, ROLE, "", TZ, NOW - 4 * DAY)
+        w = create_active(c, ROLE, "", TZ, NOW - 4 * DAY)
         for ago in (3, 2, 1):
             at = NOW - ago * DAY
             ident = _step(c, w, at)
@@ -113,7 +113,7 @@ def test_chat_requires_a_relevant_question_and_rechecks_public_evidence(tmp_path
     """Do not answer about a user, unrelated topic or group with private role habits."""
     prompts = Prompts()
     with closing(migrate(tmp_path / "habits.sqlite")) as c:
-        w = bindings.create(c, ROLE, "", TZ, NOW - 4 * DAY)
+        w = create_active(c, ROLE, "", TZ, NOW - 4 * DAY)
 
         def ask(text, group=""):
             route = "GroupMessage:" + group if group else "FriendMessage:one"
@@ -128,10 +128,20 @@ def test_chat_requires_a_relevant_question_and_rechecks_public_evidence(tmp_path
         question = "你最近有什么新习惯？"
         assert ask(question).payload["recent_habit"] == TEA
         assert "recent_habit" not in ask(question, "小组").payload
+        for casual in ("最近收工后会做些什么？", "你平常都做点啥呀", "你一般忙完会干嘛？"):
+            assert ask(casual).payload.get("recent_habit") == TEA, casual
+            assert "recent_habit" not in ask(casual, "小组").payload
         for text in (
             "早呀",
             "你平时几点睡？",
             "日常打卡",
+            "你平时睡前会做什么？",
+            "你每天早上干什么？",
+            "小张最近收工后会做些什么？",
+            "你觉得我忙完会干嘛？",
+            "你明天下班后做些什么？",
+            "我最近收工后一般做什么？",
+            "你收工后要做什么项目？",
             "帮我制定日常作息",
             "我最近养成了早睡的习惯",
             "你有熬夜的习惯吗？",
@@ -159,7 +169,7 @@ def test_planning_rechecks_sources_and_does_not_reinforce_its_own_hint(tmp_path)
     prompts = Prompts()
 
     def seed(c):
-        w = bindings.create(c, ROLE, "", TZ, NOW - 4 * DAY)
+        w = create_active(c, ROLE, "", TZ, NOW - 4 * DAY)
         for ago in (3, 2, 1):
             _step(c, w, NOW - ago * DAY)
         life.project(c, w, life.Project(title="陶杯"), NOW)

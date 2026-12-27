@@ -40,6 +40,17 @@ _NOT_DONE = re.compile(
     r"想试|准备|计划|打算|决定|下[次回]|考虑|以后|要不要|差点|改天|放弃|如果|也许|或者|[?？]|"
     r"听说|据说|听别人|群友|别人|朋友|他|她|有人|转述|[「『“”」』]"
 )
+# A vague follow-up is only meaningful when this chat has one accepted idea.
+OWN_IDEA = re.compile(
+    r"(?:上次|上回|之前|那次)?我(?:上次|上回|之前|那次)?(?:给你|跟你|向你)?"
+    r"(?:提过?|说过?)?的(?:那[个条次])?(?:建议|提议|主意|办法)[, ]*(?:你|后来|到底|最后|有){0,3}"
+    r"(?:试了|试过|用了|用上|采纳|效果|结果|怎么样|如何)(?:了|吗|没|么|呀|啊|呢|怎么样|如何)*[?!.。]*"
+)
+OWN_PICK = re.compile(
+    r"(?:上次|上回|之前|那次)?我(?:上次|上回|之前|那次)?(?:帮|替|给)你(?:挑|选|推荐|建议)(?:过|好)?的"
+    r"(?:那[个种款件])?([\u3400-\u9fff]{1,6})[, ]+(?:你|那个|那只|那件){0,2}"
+    r"([\u3400-\u9fff]{1,5}?)(?:后来|做|用|试|烧|画|穿|调|效果|结果|怎么样|咋样|如何)"
+)
 _AGE = 30 * 86400
 _SCHEDULED = """
     SELECT 1 FROM life_event e
@@ -144,7 +155,15 @@ def propose(c: DB, ctx: Access, s: Scope, text: str, now: int) -> Row | None:
 
 
 def accept(
-    c: DB, ctx: Access, s: Scope, idea: Row, reply: str, source: str, now: int
+    c: DB,
+    ctx: Access,
+    s: Scope,
+    idea: Row,
+    reply: str,
+    source: str,
+    now: int,
+    *,
+    fragments: tuple[str, ...] = (),
 ) -> None:
     """Keep only a concrete choice explicitly accepted in a verified host response.
 
@@ -156,6 +175,7 @@ def accept(
         reply: Delivered text.
         source: Original message fingerprint for deduplication and recall.
         now: Delivery time in Unix seconds.
+        fragments: Other incoming lines merged into this turn.
     """
     term, pid = idea["term"], idea["project"]
     answer = normalize(reply)
@@ -193,6 +213,7 @@ def accept(
         {
             "items": [{"kind": "shared_activity", "value": f"商量下次试试「{term}」"}],
             "project_idea": {**idea, "route": route, "source": source},
+            "_sources": (*fragments, source),
         }
     )
     c.execute(
@@ -353,13 +374,43 @@ def outcome(
             now - _AGE,
         ),
     )
+    if not records:
+        return None
+    question = normalize(text)
+    own_pick = not s.group and OWN_PICK.match(question)
+    only_idea = not s.group and OWN_IDEA.fullmatch(question)
+    if (
+        only_idea
+        and value(
+            c,
+            """SELECT count(*) FROM proposal WHERE world_id=? AND contact_id=?
+            AND kind='relation' AND created_at BETWEEN ? AND ?
+            AND json_extract(body,'$.project_idea.route')=?""",
+            (s.world, s.subject, now - _AGE, now, digest(s.epoch, s.umo)),
+        )
+        != 1
+    ):
+        return None
     matches = {}
     for r in records:
         idea = unpack(r["body"])["project_idea"]
         term = idea["term"]
+        # A category on its own is too weak. Require both the chosen material
+        # and the project noun, in addition to the speaker's explicit reference.
+        paired = (
+            own_pick
+            and len(idea["title"]) >= 2
+            and term[-1] != idea["title"][-1]
+            and (own_pick[1].startswith(term[-1]) or own_pick[1] == term)
+            and (own_pick[2].startswith(idea["title"][-1]) or own_pick[2] == idea["title"])
+        )
+        if own_pick and not paired:
+            continue
         if (
             not (
-                term in normalize(text)
+                paired
+                or only_idea
+                or term in question
                 or (not s.group and idea["title"] in text)
                 or (
                     project == r["project_id"]

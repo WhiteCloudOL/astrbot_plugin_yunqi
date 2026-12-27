@@ -1,63 +1,183 @@
-# 云栖开发与运维说明
+# 云栖开发与运维
 
-[使用指南](../../README.md) · [升级与恢复](upgrade.md) · [消息分段](messages.md) · [语音](speech.md)
+[控制台](webui.md) · [Bridge 接口](#平台与向导接口) · [事件](#事件路径与授权) · [构建](#构建与检查) · [升级](upgrade.md)
 
-云栖的程序入口是 `main.py`，管理页面通过 AstrBot 插件页的 Bridge 请求本插件。安装包内的 `views/dashboard/` 可直接加载。独立源码包还包含前端工程、构建脚本与测试。
+插件入口为 `main.py`。安装包自带 `views/dashboard/`。源码包另含前端工程、构建脚本和测试。
 
 ## 页面与源码对应
 
-| 功能 | 页面与组件 | 主要实现 |
+导航、页名和通用控件分别见 `frontend/src/` 下的 `App.vue`、`state.ts` 和 `ui/index.ts`。后端路径相对 `yunqi/`。
+
+| 功能 | 前端入口 | 后端入口 |
 | --- | --- | --- |
-| 今天、生活、角色 | Today、Character、Life、Persona、Binding | `runtime.py`、`host/identity.py`、`services/bindings.py`、`services/life.py`、`services/planner.py` |
-| 人设生成角色档案、世界书 | Persona、Library、PersonaImport | `web/persona_import.py`、`domain/outputs.py`、`services/book.py` |
-| 主动消息、群聊 | Outreach、DecisionTrace、ActivityTimeline | `services/initiative.py`、`services/air.py`、`domain/decisions.py`、`jobs/dispatch.py` |
-| 用户与群聊、主要用户 | People、Closeness、Primary | `services/people.py`、`services/primary.py`、`services/relay.py` |
-| 表达与黑话 | Learning、LearningPreferences | `services/learning.py`、`services/lexicon.py` |
-| 消息、语音 | OutputPage、VoiceSettings | `services/delivery.py`、`services/output_settings.py`、`domain/bubbles.py`、`jobs/sender.py` |
-| 创作空间 | Works、SpaceFeed、CreativeSettings、DrawingStudio | `services/media.py`、`services/space.py`、`adapters/qzone.py`、`jobs/space_comments.py`、`jobs/background.py` |
-| 模型、用量、提示词 | Models、Providers、Limits、Usage、Prompts、ModelRetry | `adapters/providers.py`、`services/retries.py`、`services/usage.py`、`services/prompts.py` |
-| 备份、迁移、诊断 | Settings、Data、Memory | `web/control.py`、`web/operations.py`、`storage/` |
+| 配置向导与平台 | SetupGuide、PlatformManager | `web/control.py`、`web/operations.py`、`services/platforms.py` |
+| 生活与角色 | Today、Character | `services/planner.py`、`services/bindings.py` |
+| 人设与世界书 | PersonaImport、Library | `web/persona_import.py`、`services/book.py` |
+| 主动消息与群聊 | Outreach、People | `services/initiative.py`、`services/air.py`、`services/people.py` |
+| 表达与黑话 | Learning | `services/learning.py`、`services/lexicon.py` |
+| 消息与语音 | OutputPage | `services/output_settings.py`、`jobs/sender.py` |
+| 创作空间 | Works、CreativeSettings | `services/media.py`、`services/space.py` |
+| 模型与用量 | Models、Prompts | `adapters/providers.py`、`services/usage.py`、`services/prompts.py` |
+| 备份与诊断 | Data | `web/control.py`、`storage/` |
 
-`SearchSelect` 在短列表直接列出选项，长列表提供搜索。`Sheet` 和 `DialogRow` 承载需要独立编辑的内容。`HelpTip` 支持悬停、点击和键盘焦点。`InheritedField`、`ResetButton`、`DraftActions` 统一显示继承、重置与未保存状态。新增设置时先复用 `frontend/src/components/` 下已有组件。
+## 平台与向导接口
 
-## 旧配置如何迁入
+通过 AstrBot 插件页 Bridge 发送 `POST /astrbot_plugin_yunqi/<operation>`。请求体为 `{world, epoch, params}`，全局操作可省略外层角色和绑定版本。
 
-本机 4.30.5 的 `star_manager.py` 会在实例化前按存在的原生 schema 读取并校验配置。参考 [AstrBot 插件配置](https://docs.astrbot.app/dev/star/guides/plugin-config.html)和[独立插件页面](https://docs.astrbot.app/dev/star/guides/plugin-views/plugin-page.html)。本版不提供 `_conf_schema.json`，保留旧文件供一次迁入。先整目录替换程序，详见[升级操作](upgrade.md)。
+注册见 `web/dashboard.py`，表单见 `web/forms.py`。下文返回值已由前端 `api()` 解包。
 
-| 1.0 来源 | 1.1 去向与语义 |
+### 设置范围
+
+`platform_policy` 返回同一快照中的 `config`、直接上级 `parent`、稀疏差异 `overrides` 和 `revision`。读写对象用下面三种参数之一表示。
+
+| 范围 | `params` | 用途 |
+| --- | --- | --- |
+| 全局 | `{}` | 安装默认值 |
+| 平台 | `{"endpoint":"QQ 01"}` | 指定机器人实例，不依赖是否已产生会话 |
+| 会话 | `{"contact":"…"}` | 由服务端核对当前档案和实际平台、登录账号、会话，不接受浏览器拼接的路由 |
+
+`platform_policy_save` 使用同一范围和修订号，提交已修改的 `config` 或 `primary_settings`。上级变化会使旧草稿失效。值相同但需要解除显式覆盖时，传 `inherit`，例如 `["rules.use_timing","features.learning"]`。空间发布起止时间成对保存。角色档案用 `world_save` 并设置 `profile_only=true`。
+
+### 按角色选择实例
+
+`platforms` 传空参数，返回 `platforms` 和 `roles`。实例来自宿主配置、运行实例及尚未移除的旧选择，无需会话。
+
+| 字段 | 含义 |
 | --- | --- |
-| 原生 `enabled` | 安装设置的运行开关。关闭后管理页面仍能打开。 |
-| 原生 `timezone` | 安装设置的默认时区。已配置的角色和对象时区仍按原层级使用。 |
-| 原生 `outbound_guard` | 安装设置的禁止外发。角色原本的 `world_settings.delivery` 单独保留，不能解除总限制。 |
-| 原生 `background_guard` | 安装设置的暂停额外模型调用，覆盖规划、主动文案和自动语音等额外请求。 |
-| 角色配置中的模型及模块覆盖 | 原地保留服务商引用。安装级 `models` 作为继承来源，未指定时跟随可确认的会话。宿主仍持有凭据。 |
-| 对象、授权、关系与限额 | 原表按序迁移。拒绝与同意分开，保留空数组、继承、0 和 NULL 的差异。无法确认的授权不扩大。 |
-| 绘图 | 原服务配置与受保护的密钥文件留在插件数据目录。页面仅返回是否已配置。 |
-| 新的分段和朗读规则 | 采用 `delivery_settings` 的稀疏覆盖。全局、平台实例及登录、角色、群、成员或私聊逐层解析。消息仅使用每层通用值。语音先读取通用值，再读取场景覆盖，初始关闭。 |
+| `platforms[].id`、`platform` | 适配器实例 ID 及平台类型。按实例 ID 区分同平台机器人 |
+| `account`、`online`、`configured` | 脱敏账号、在线状态、是否仍在配置中 |
+| `roles[].world`、`epoch`、`revision` | 角色、绑定版本、该角色的平台选择修订号 |
+| `adapter` | 空串可多选，非空只能选择绑定实例。服务端按库内绑定校验。启动快照对应 `worlds[].bound_adapter` |
+| `enabled` | 该角色启用的全部实例 ID。空数组关闭全部，省略整个角色则维持原状 |
 
-`services/preferences.py` 在工作线程读取旧文件、核验摘要、单独备份。安装映射版本 1 在同一事务写入 `install_preferences` 和 `config_import`。后续只读已验证的新快照，按修订写入，旧文件不会再次覆盖。安装设置与业务配置独立于 DB 迁移级别。新安装先设置模型，识别到已有有效世界或已有模型选择则跳过首次引导。更换角色浏览范围不会影响实际选路。
+`platforms_save` 只传改过的角色，返回新快照。下例给甲启用两个实例，给乙全部关闭。请使用最新读取的标识和版本。
+
+```json
+{
+  "params": {
+    "roles": [
+      { "world": "role-a", "epoch": 1, "revision": 0, "enabled": ["QQ 01", "QQ 02"] },
+      { "world": "role-b", "epoch": 3, "revision": 4, "enabled": [] }
+    ]
+  }
+}
+```
+
+角色和每行实例 ID 不可重复。已移除的实例只能取消。
+
+`services/platforms.py` 用 `snapshot` 读取，`save` 在调用方事务内写入。提交后统一调用一次 `applied` 刷新路由与缓存。
+
+### 生成与停止
+
+| 操作 | `params` | 结果 |
+| --- | --- | --- |
+| `persona_generate` | `kind` 为 `profile` 或 `books`。可选 `preference`、`provider`、`request_id` | 调用模型，返回可编辑草稿，不写入档案或世界书 |
+| `persona_cancel` | `{"id":"draft-01"}`，值取本次 `request_id` | 返回 `cancelled`。已结束、已请求停止或未匹配时为 `false` |
+
+两个请求须使用相同的 `world`、`epoch`。如需取消，生成时传唯一的非空 `request_id`（最多 120 字符）。
+
+以整理角色档案为例。向 `persona_generate` 提交下面的请求，角色和绑定版本使用实测值。
+
+```json
+{
+  "world": "role-a",
+  "epoch": 1,
+  "params": { "kind": "profile", "request_id": "draft-01" }
+}
+```
+
+生成期间需要中止时，向 `persona_cancel` 发送对应的编号。
+
+```json
+{
+  "world": "role-a",
+  "epoch": 1,
+  "params": { "id": "draft-01" }
+}
+```
+
+前端显示已用秒数。点 **停止生成** 只取消匹配请求。原生成请求被取消后返回 `{"cancelled":true}`，不保存本次结果。已提交的服务请求仍可能计费。
+
+`provider` 留空沿用任务模型与备选，指定后只重试该模型。独立导入用 `persona_book_import`，传 `confirm: true` 和 1–12 个 `items`。按规范化标题或正文去重。
+
+切换管理页角色后，取消时仍传原任务的角色和绑定版本。若发生迁移，发起新请求前请重新获取当前 `epoch`。
+
+### 向导一次保存
+
+`setup` 返回安装设置、全局修订号、预设、模型选择和记忆状态。通过 `world`、`platform_policy`、`quotas`、`output`、`platforms` 补齐详情。最后用 `setup_finish` 提交 `FinishSetup`。
+
+| 字段 | 约定 |
+| --- | --- |
+| `revision`、`global_revision` | 必填。分别核对安装设置和全局设置 |
+| `models`、`model_policy`、`auto_plan`、`yunjian_enabled` | 必填。模型映射、尝试策略、自动规划和云笺开关 |
+| `memory_scope`、`role_life_memory` | 可选。`conversation` 或 `persona`，以及角色生活事实同步 |
+| `platforms` | 与 `platforms_save` 的角色行相同。只传改动过的角色 |
+| `profiles` | 每行传 `world`、`epoch`、`revision`、`fields`。只送已改动的档案字段，可附 `books` |
+| `role_defaults` | 全局互动预设沿用原字段名 |
+| `primary_settings`、`interactions` | 全局主要用户偏好、聊天参考和世界书规则 |
+| `budgets` | 按全局、平台或会话提交每日总额 |
+| `output` | 仅全局通用消息及语音。`level=global`、`channel=all`，不指定 `contact` 或 `endpoint` |
+
+版本冲突会回滚整批更改。请重读后核对再提交。生成或试听请求无法回滚。提交后用 `applied(..., global_update=True)` 刷新全局设置。
 
 ## 事件路径与授权
 
-- 运行时从宿主人设目录创建角色。消息进入后，以当前平台实例、实际登录账号和会话生效的人设定位角色，覆盖规则优先于默认配置。已有会话按最后活动时间排序，每次通过 AstrBot 接口读取最多 48 条元数据，后续刷新继续下一页。相同来源在一页内只查询一次当前会话 ID，登录身份或宿主数据源变化后从第一页重新开始。跳过 WebChat。身份不完整时不创建可投递路由。QQ 资料请求按登录账号和群组隔离，缓存成功与失败结果，同一目标的并发请求共用一次查询。
-- 私聊与群成员分别保存关系，群内发言只使用当前成员的关系。默认按熟悉度、信任与共同经历的 45%、35%、20% 计算亲密度。自动更新需要足够证据，手动调整可设置上下限与锁。称呼锁与关系锁彼此独立。主要用户名单按会话的宿主管理员身份、手动添加和排除项解析。
-- 主动联系先判断资格，再挑选对象和时机。每个角色定期扫描近期及未来的可分享活动，提前为有实际进展价值的候选安排联系窗口。一次进展最多产生一份主动提议，已有明确关系的用户也可围绕已知兴趣开启新话题。普通私聊使用本人订阅，已启用主动联系的主要用户可直接进入评估。初识阶段优先明确约定和已参与的进展。群内仅使用已公开且仍有效的经历或该群明确关注的话题。未获群话题复核权限时不向判断模型提交群聊片段。
-- 主动接话独立授权。角色允许外发后，规则模式的观察权限默认跟随主动接话，读空气模式的观察、接话和模型语境权限默认随参与方式生效，明确的会话限制保持优先。实时观察索引通过相同的生效权限计算，历史会话元数据可在新消息到达时进入观察流程。读空气短时合并连续消息，最多保留 12 条，对当前窗口判断一次。识别定向回复、多人快速发言、争执、收尾与待续状态。新发言到达时保留短窗口内未回应的发言，等待同群在途判断完成并丢弃过期结果。群友回应角色提问时，可在短暂冷却后重新判断，超过时效或策略变更即失效。群聊主动消息在权限允许时合并同群观察记录和已提交的角色消息，按时间与输入预算裁剪。模型输出须通过枚举、引用、时效与发言权限检查。群聊判断不把消息内容写入决定记录。任务过期时即使还有剩余重试次数也会退出。
-- `jobs/leases.py` 对候选领取、最后检查、预留与结果分开处理。模型与语音请求在事务外执行。身份变化、权限撤回、过期和用户新发言会使旧任务失效。已提交但结果未知时保留防重记录。语音单独提交，文本回退不会重放已发送的片段。普通聊天前缀尽量稳定，当前时间、日程、关系与话题只进入当轮上下文。已交给其他组件实时发出的片段无法事后替换。
-- 转述仅接受当前会话中明确指定的正文。发送者、来源、目标与一次确认绑定，120 秒过期。同一角色、同一登录身份、双方权限、群管理授权、时段和频率在实际发送前再检查，任何人都不能借主要用户权限读取别的会话。
-- 表达与黑话按会话采样。未经审核的条目不会用于回答。审核和停用同步变更词库版本。缓存按角色和会话隔离，按版本失效，最多保留 128 个会话或 8192 个条目。关闭学习、撤权、迁移与旧配置恢复时清理相关暂存。
-- 世界书从人设生成时使用角色配置中的生成偏好，选取可核实的外部背景。确认后新增条目默认启用，重复项保持原状态。列表上的启停操作只更新当前条目的启用状态和版本，并使旧的派发权限快照失效。
+`runtime.py` 核对实例、登录账号、人设和角色绑定。排除 WebChat，身份不全时不建投递路由。实例关闭时停止该路由的互动与投递，保留管理功能和[必要的迁移确认](upgrade.md#跨账号映射)。
 
-## 版本、事务与扩展
+| 钩子 | 处理 |
+| --- | --- |
+| `on_waiting_llm_request` | 按设置等待并合并连续私聊短句，每句保留撤回依据 |
+| `on_llm_request` | 按身份和话题补充当轮资料，跳过有插件来源标记的独立请求。群聊只引用公开活动 |
+| `on_llm_response`、`on_decorating_result` | 清理控制标记，处理附件、分段和语音 |
+| `on_agent_done` | 标记最终答复，排除工具调用前的过渡语 |
+| `after_message_sent` | 核对发送证据。提问、暂缓和未确认完整发送都不算约定兑现 |
 
-1. 数据目录由 AstrBot 提供。SQLite 读写分离，写入通过串行工作线程。迁移文件位于 `yunqi/storage/migrations/`。016 整理人设归属与会话端点，017 记录动态发布账号和多图，018 记录语音请求，019 保存学习证据和版本，020 加入主要用户与转述，021 记录生成的日程及规划任务日期，022 加入主要用户主动联系配置，023 记录角色生活事实同步状态与版本。034 将每个角色、群聊及任务的提示词收敛至最新一条，空文本表示继承。保存使用并发写入校验，批量恢复按角色或指定群聊清空并使缓存失效。035 保存空间定时任务、读取状态和评论去重摘要。追加迁移时保留旧迁移文件和迁移记录。
-2. 后台任务先解析模型引用、用途与额度，再预留用量。每个模型的尝试数包含首次请求。计费请求按次结算。明确不可重试的错误优先切换到已设置的备选，禁止把发送或发布当作推理重试。新任务需在模型用途、输入示例、输出校验、配额、诊断和界面中保持同一标识。
-3. 扩展独立页面时，同步修改 `yunqi/web/forms.py`、对应的操作处理和前端调用。受保护写入须确认人设、会话范围与修订号。接入外部服务时，在管理页只显示配置状态与可恢复的错误，禁止返回密钥、原始上游响应和私人对话。
-4. 可选的旧关系资料读取仅访问本机数据文件。按登录账号、原私聊与人设限定来源，仅补空缺字段，导入前生成备份。整个过程不加载旧插件，不迁入消息、权限、定时任务或评分。
+### 实现约束
 
-## 开发、构建和检查
+| 模块 | 检查点 |
+| --- | --- |
+| 路由 | 每批读 48 条会话元数据，登录或数据源变化时从头读取。QQ 资料按登录和群隔离，同目标查询合并 |
+| 关系 | 私聊和群成员独立。熟悉度、信任、共同经历默认权重 45%、35%、20%。称呼与关系分别锁定 |
+| 主动联系 | 先核对资格。每次进展最多一份提议。群内只用公开经历或本群关注的话题。无复核许可不传片段 |
+| 群聊接话 | 短时合并最多 12 条，同群串行判断。丢弃过期结果，避免重复主回复。决定记录不存群消息正文 |
+| 投递 | `jobs/leases.py` 分开领取、复核、预留和结算。模型与语音在事务外调用。失效任务停止，已提交且结果不明时保留防重记录 |
+| 转述 | 来源、发送者、目标和指定正文绑定 120 秒。发送前复核同角色、同登录、双方许可、时段和频率 |
+| 学习 | 按角色和会话隔离，审核后使用。缓存按词库版本失效，最多 128 个会话或 8192 条。撤回后清理可追溯自动候选，保留人工决定 |
 
-在插件源码目录使用已装好宿主与运行依赖的 Python 环境。构建脚本另需 PyYAML，测试需 pytest。前端使用支持 Vite 8 的 Node 和 `package.json` 锁定的 pnpm。
+## 旧配置如何迁入
+
+换包时不带回旧 `_conf_schema.json`。`services/preferences.py` 校验并备份旧配置。
+
+映射版本 1 在同一事务写入 `install_preferences` 和 `config_import`，此后按修订号保存，旧文件不会再次覆盖。
+
+| 旧配置 | 新位置和含义 |
+| --- | --- |
+| `enabled`、`timezone` | 安装级运行开关与默认时区。关闭仍可管理，已有时区覆盖保留 |
+| `outbound_guard` | 禁止所有外发，角色 `world_settings.delivery` 无法解除总限制 |
+| `background_guard` | 暂停规划、主动文案、自动语音等额外模型调用 |
+| 模型与绘图 | `model_choice` 和 `template_revision` 按范围保存模型引用与任务提示词。凭据由宿主管理，绘图密钥留在插件数据目录 |
+| 对象、关系、限额与许可 | 区分继承、空列表、`0` 和 `NULL`。同意与拒绝分开保存 |
+| `delivery_settings` | 全局、平台、会话逐层覆盖。消息取各层通用值，语音再按场景覆盖，初始关闭 |
+
+可选旧关系导入只读本机文件。按登录、私聊和人设匹配，先备份再补空字段。排除旧消息、任务、权限和评分。
+
+### 数据与扩展
+
+SQLite 读写分离，写入由单工作线程串行处理。`storage/migrations/` 只追加迁移，保留旧文件和记录。
+
+| 迁移 | 关键行为 |
+| --- | --- |
+| 034 | 每个角色、群聊及任务只留最后一版提示词，空文本表示继承 |
+| 035 | 保存空间定时任务、读取状态和评论去重摘要 |
+| 036 | `platform_scope` 保留修订号，`platform_enabled` 按角色和实例记录启用项。仅首次迁移按有效路由与真实收发延续。仅有 `seen_at` 不算。全部关闭仍保留修订号 |
+| 037 | `policy_layer` 存全局、平台和会话差异。按已启用、最后使用时间确定迁移顺序。未确认的配置暂存到首次绑定，暂停中的转移档案单独复核 |
+
+- **模型**　同步示例、输出校验、配额、诊断和前端。先预留再按次结算。尝试数包含首次，永久错误切换备选。推理重试不可重放发送或发布。
+- **页面**　同步表单、处理逻辑、调用及中英文导航。写入时核对人设、范围和版本。页面不返回密钥、原始服务响应和私人对话。
+
+## 构建与检查
+
+使用已安装宿主依赖、PyYAML 和 pytest 的 Python 环境。前端使用支持 Vite 8 的 Node 和 `package.json` 指定的 pnpm。
 
 ```powershell
 Set-Location frontend
@@ -71,4 +191,9 @@ python -m pytest -q tests
 python scripts/package.py
 ```
 
-构建将覆盖插件自有的 `views/dashboard`。开发服务器只用于构建调试，正式 Bridge 交互需要宿主插件页。打包器写入源码目录同级的 `dist/`，输出安装 ZIP、源码 ZIP、本地模拟 Git 归档和 SHA-256 清单。打包前检查每个静态分块、资源路径及迁移，归档后逐项验 CRC 和源字节。每个包都要求严格小于 16,000,000 字节。市场归档采用隔离索引与 `.gitattributes` 模拟，参阅[插件发布说明](https://docs.astrbot.app/dev/star/plugin-publish.html)。发布前对独立临时目录做一次安装与卸载，使用本地接收器确认同一任务不会重复提交。请勿用真实收件人或计费请求作为默认测试。
+- `pnpm build` 覆盖插件的 `views/dashboard/`。Bridge 联调需要宿主插件页。
+- 打包器向插件同级的 `dist/` 输出安装包、源码包、本地模拟 Git 归档和 SHA-256 清单。每个包严格小于 **16,000,000 字节**。
+- 打包前检查分块、资源和迁移，归档后校验 CRC 和源字节。市场归档使用隔离索引及 `.gitattributes` 模拟。
+- 发布前在临时目录验证安装与卸载，用本地接收器检查防重。默认测试避免真实收件人和计费请求。
+
+[AstrBot 插件配置](https://docs.astrbot.app/dev/star/guides/plugin-config.html) · [独立插件页面](https://docs.astrbot.app/dev/star/guides/plugin-views/plugin-page.html) · [发布说明](https://docs.astrbot.app/dev/star/plugin-publish.html)

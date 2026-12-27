@@ -3,11 +3,12 @@
 from contextlib import closing
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Incoming, Target, uid
 from yunqi.domain.outputs import Outcome
 from yunqi.domain.policy import settings
-from yunqi.services import bindings, conversation, life, people, project_ideas
+from yunqi.services import conversation, life, people, project_ideas
 from yunqi.services.prompts import Prompts, prune_duplicates
 from yunqi.storage.database import migrate, value
 from yunqi.web import forms, operations
@@ -21,7 +22,7 @@ def scene(tmp_path):
     """Run real intake, chat preparation, injection and reply receipts in SQLite."""
     prompts = Prompts()
     with closing(migrate(tmp_path / "scene.sqlite")) as db:
-        w = bindings.create(db, BOT, "", "Asia/Shanghai", NOW)
+        w = create_active(db, BOT, "", "Asia/Shanghai", NOW)
         pid = life.project(db, w, life.Project(title="陶杯"), NOW)
 
         def ask(text, *, user="alice", group="", at=NOW, existing=(), **options):
@@ -99,6 +100,41 @@ def test_explicit_choice_requires_delivery_and_one_later_result(scene):
     assert "suggestion_result" in prompt and "杯沿透出一点青" not in prompt
     conversation.sent(db, t, "我试了你说的青白釉，边缘透着青。", at)
     assert not ask("青白釉怎么样了？", at=at + 1).echo
+
+
+def test_conversational_followup_requires_one_confirmed_choice_in_the_same_chat(scene):
+    """Recognize paraphrases without guessing a project or crediting another speaker."""
+    db, w, _, ask, finish = scene
+    t = ask("陶杯下次试试青白釉吧")
+    conversation.sent(db, t, "那我就试试青白釉。", NOW)
+    question = "我上回帮你挑的那个釉色，杯子烧出来怎么样？"
+    generic = "上次我提的那个建议，你试了吗？"
+    assert not ask(question, at=NOW + 5).echo
+    finish()
+    at = NOW + 3000
+    for text in (question, generic):
+        t = ask(text, at=at)
+        assert t.echo and t.payload["suggestion_result"]["choice"] == "青白釉"
+        assert "杯沿透出一点青" in conversation.inject(db, t, "main", "test", at)
+        stranger = ask(text, user="bob", at=at)
+        assert not stranger.echo and "calendar" not in stranger.payload
+        assert "青白釉" not in conversation.inject(db, stranger, "main", "test", at)
+        assert not ask(text, group="x", at=at).echo
+    for text in (
+        "我上回帮你挑的那个釉色，花瓶烧出来怎么样？",
+        "小张上回帮你挑的那个釉色，杯子烧出来怎么样？",
+        "我上回帮你挑的那个图案，杯子烧出来怎么样？",
+        "上次的建议书写得怎么样？",
+    ):
+        assert not ask(text, at=at).echo
+    life.project(db, w, life.Project(title="花瓶"), at)
+    t = ask("花瓶下次试试蓝釉吧", at=at + 1)
+    assert t.suggestion
+    conversation.sent(db, t, "好，我试试蓝釉。", at + 1)
+    uncertain = ask(generic, at=at + 2)
+    assert not uncertain.echo and "life" not in uncertain.payload
+    assert "青白釉" not in conversation.inject(db, uncertain, "main", "test", at + 2)
+    assert ask(question, at=at + 2).echo
 
 
 def test_no_credit_for_mere_mentions_refusals_or_reversed_results(scene):

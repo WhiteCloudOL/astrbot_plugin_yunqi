@@ -13,7 +13,7 @@ from .expression import tone_guidance
 from .settings import Count, Form, Hour, Kind, Short, Title, Words
 
 type Channel = Literal["all", "private", "group", "direct", "broadcast", "air"]
-type Level = Literal["global", "adapter", "world", "contact"]
+type Level = Literal["global", "adapter", "contact"]
 type Template = Annotated[str, StringConstraints(min_length=1, max_length=1800)]
 CHANNELS = {
     "all": "通用",

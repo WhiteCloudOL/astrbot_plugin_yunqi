@@ -29,7 +29,7 @@ from ..domain.core import (
 from ..domain.decisions import REASONS
 from ..domain.policy import settings
 from ..domain.settings import Form, Short, Stamp
-from ..services import drawing_quota, initiative, life, media, outreach, space
+from ..services import drawing_quota, initiative, life, media, outreach, platforms, space
 from ..services.bindings import binding
 from ..services.planner import IncompletePlan, Planner
 from ..services.prompts import public_voice
@@ -72,14 +72,31 @@ def enqueue(
 ) -> str:
     """Allocate one durable job per active payload without implicitly retrying failed calls."""
     binding(c, w, epoch)
+    if auto and not platforms.enabled(c, w):
+        raise Conflict("当前角色没有启用平台，已暂停自动任务。")
+    if request and not value(
+        c,
+        "SELECT 1 FROM enabled_audience WHERE world_id=? AND audience_id=? AND epoch=?",
+        (w, request["audience"], epoch),
+    ):
+        raise Conflict("发起请求的平台已关闭。")
     body = task.model_dump(exclude_none=True, exclude_defaults=True, exclude={"kind"})
     if slot:
         body["slot"] = slot
+    adapter = ""
+    if auto and (task.kind == "moment" or cover or slot):
+        scope, publisher = media.space_settings(c, w)
+        adapter = scope["adapter"]
+        body["publisher_key"] = publisher.creative.space_account
     if task.draw:
         if auto:
             body["cover"] = cover
         origin = "requested" if request else "automatic" if auto else "manual"
-        stamp = digest(media.scene(c, w, task.draw, now, origin=origin, timed=bool(slot)))
+        stamp = digest(
+            media.scene(
+                c, w, task.draw, now, origin=origin, timed=bool(slot), adapter=adapter
+            )
+        )
         if task.draw.preview_stamp and task.draw.preview_stamp != stamp:
             raise Conflict("绘图内容或参考图已更新，请重新预览。")
         body["drawing_sources"] = stamp
@@ -87,7 +104,7 @@ def enqueue(
         if not task.ref and not slot:
             raise Problem("请先选择来源活动。")
         body["ref"] = task.ref
-        media.public_source(c, w, task.ref, task.asset, now)
+        media.public_source(c, w, task.ref, task.asset, now, adapter=adapter)
     plan_day = plan_zone = ""
     if task.kind == "plan":
         _, cfg = settings(c, w)
@@ -219,6 +236,8 @@ def cycles(c: DB, w: str, now: int) -> bool:
         c, "SELECT next_at FROM cycle WHERE world_id=? AND kind='diary'", (w,)
     )
     c.execute("DELETE FROM cycle WHERE world_id=?", (w,))
+    if not platforms.enabled(c, w):
+        return False
     if stored["delivery"]:
         c.execute("INSERT INTO cycle VALUES(?,'initiative',?,0)", (w, now))
     for enabled, kind, hm in (
@@ -272,7 +291,7 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
     space.tick(c, now)
     for scope in rows(
         c,
-        """SELECT a.world_id FROM cycle a JOIN binding_head h USING(world_id)
+        """SELECT a.world_id FROM cycle a JOIN enabled_binding h USING(world_id)
              WHERE h.state='active' AND a.kind='refresh' AND a.next_at<=? ORDER BY a.next_at LIMIT 12""",
         (now,),
     ):
@@ -280,7 +299,7 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
             summary.skipped.append("not_enabled")
     for x in rows(
         c,
-        """SELECT a.*,h.epoch FROM cycle a JOIN binding_head h ON a.world_id=h.world_id
+        """SELECT a.*,h.epoch FROM cycle a JOIN enabled_binding h ON a.world_id=h.world_id
            WHERE a.next_at<=? AND a.kind!='refresh' AND h.state='active' ORDER BY a.next_at LIMIT 12""",
         (now,),
     ):
@@ -345,12 +364,24 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
         ):
             epoch = binding(c, w)["epoch"]
             drawing = False
-            space_cover = (
-                media.space_cover_allowed(c, w, event)
-                and int(digest(w, ident, "space")[:12], 16) % 100
-                < creative.space_image_probability
-                and creative_room(c, w, "moment", now, creative.space_daily, cfg.timezone)
-            )
+            cover_adapter = ""
+            if creative.space_account and event["visibility"] == "public":
+                try:
+                    scope, publisher = media.space_settings(c, w, creative.space_account)
+                except Problem:
+                    pass
+                else:
+                    policy = publisher.creative
+                    if (
+                        media.space_cover_allowed(c, w, event, cfg=publisher)
+                        and int(digest(w, ident, "space")[:12], 16) % 100
+                        < policy.space_image_probability
+                        and creative_room(
+                            c, w, "moment", now, policy.space_daily, publisher.timezone
+                        )
+                    ):
+                        cover_adapter, creative = scope["adapter"], policy
+            space_cover = bool(cover_adapter)
             if space_cover or (
                 creative.auto_draw
                 and (detail.get("image") or detail.get("importance", 0) >= 80)
@@ -373,7 +404,11 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
                                 draw=media.Drawing(
                                     title=event["milestone"][:120],
                                     scene=space.cover_scene(
-                                        c, w, now, event["facts"] or event["milestone"]
+                                        c,
+                                        w,
+                                        now,
+                                        event["facts"] or event["milestone"],
+                                        adapter=cover_adapter,
                                     )
                                     if space_cover
                                     else (event["facts"] or event["milestone"])[:3000],
@@ -451,11 +486,18 @@ def creative_reserve(c: DB, w: str, event: str, kind: str, now: int) -> None:
     )
 
 
-def offer_space(c: DB, w: str, epoch: int, event: str, now: int, asset: str = "") -> None:
+def offer_space(
+    c: DB, w: str, epoch: int, event: str, now: int, asset: str = "", *, account: str = ""
+) -> None:
     """Queue one post for an eligible public activity."""
-    _, cfg = settings(c, w)
+    try:
+        _, cfg = media.space_settings(c, w)
+    except Problem:
+        return
     policy = cfg.creative
-    if not (policy.auto_space and policy.space_account and "public_wall" in cfg.features):
+    if account and policy.space_account != account:
+        return
+    if not (policy.auto_space and "public_wall" in cfg.features):
         return
     if not creative_room(c, w, "moment", now, policy.space_daily, cfg.timezone):
         return
@@ -521,16 +563,16 @@ def report(summary: TickSummary) -> None:
 def next_wake(c: DB, now: int, models: bool) -> int:
     """Skip idle worlds instead of issuing periodic full-table scans."""
     queries = [
-        "SELECT j.next_at FROM job j JOIN binding_head h USING(world_id) WHERE j.state IN ('ready','waiting') AND h.state='active' ORDER BY j.next_at LIMIT 1",
+        "SELECT j.next_at FROM job j JOIN enabled_binding h USING(world_id) WHERE j.state IN ('ready','waiting') AND h.state='active' ORDER BY j.next_at LIMIT 1",
         "SELECT lease_until FROM job WHERE state='running' ORDER BY lease_until LIMIT 1",
-        "SELECT next_at FROM share_intent i JOIN binding_head h USING(world_id) WHERE next_at IS NOT NULL AND h.state='active' ORDER BY next_at LIMIT 1",
-        "SELECT next_tick FROM life_event JOIN binding_head h USING(world_id) WHERE next_tick IS NOT NULL AND h.state='active' ORDER BY next_tick LIMIT 1",
-        "SELECT schedule_at FROM commitment m JOIN binding_head h USING(world_id) JOIN world_settings s USING(world_id) WHERE m.state='active' AND schedule_at IS NOT NULL AND h.state='active' AND s.delivery=1 ORDER BY schedule_at LIMIT 1",
+        "SELECT next_at FROM share_intent i JOIN enabled_binding h USING(world_id) WHERE next_at IS NOT NULL AND h.state='active' ORDER BY next_at LIMIT 1",
+        "SELECT next_tick FROM life_event JOIN enabled_binding h USING(world_id) WHERE next_tick IS NOT NULL AND h.state='active' ORDER BY next_tick LIMIT 1",
+        "SELECT m.schedule_at FROM commitment m JOIN enabled_binding h USING(world_id) JOIN contact t ON t.world_id=m.world_id AND t.id=m.contact_id JOIN conversation_layers s ON s.world_id=t.world_id AND s.audience_id=t.audience_id WHERE m.state='active' AND schedule_at IS NOT NULL AND h.state='active' AND s.delivery=1 ORDER BY schedule_at LIMIT 1",
         "SELECT schedule_at FROM draft WHERE state='scheduled' ORDER BY schedule_at LIMIT 1",
     ]
     if models:
         queries.append(
-            "SELECT next_at FROM cycle JOIN binding_head USING(world_id) WHERE state='active' ORDER BY next_at LIMIT 1"
+            "SELECT next_at FROM cycle JOIN enabled_binding USING(world_id) WHERE state='active' ORDER BY next_at LIMIT 1"
         )
     times = [value(c, q) for q in queries]
     if models:
@@ -629,6 +671,15 @@ class Work:
 
         def current(c: DB):
             binding(c, w, epoch)
+            adapter = ""
+            if data.get("auto") and not platforms.enabled(c, w):
+                raise Conflict("当前角色没有启用平台，已暂停自动任务。")
+            if data.get("request") and not value(
+                c,
+                "SELECT 1 FROM enabled_audience WHERE world_id=? AND audience_id=? AND epoch=?",
+                (w, data["request"]["audience"], epoch),
+            ):
+                raise Conflict("发起请求的平台已关闭。")
             if kind == "plan" and j["plan_day"]:
                 _, cfg = settings(c, w)
                 today = (
@@ -637,27 +688,30 @@ class Work:
                 if cfg.timezone != j["plan_zone"] or j["plan_day"] < today:
                     raise Conflict("日程日期或角色时区已变化。")
             if data.get("auto"):
-                cfg = settings(c, w)[1]
-                if (kind == "moment" or data.get("cover")) and not any(
-                    Target.from_row(row).key == cfg.creative.space_account
-                    for row in media.publication_routes(c, w, epoch)
-                ):
-                    raise Problem("请选择已关联当前角色的 AiocqHttp 空间账号。", 409)
+                if kind == "moment" or data.get("cover") or data.get("slot"):
+                    scope, cfg = media.space_settings(c, w)
+                    adapter = scope["adapter"]
+                    if (
+                        data.get("publisher_key")
+                        and data["publisher_key"] != cfg.creative.space_account
+                    ):
+                        raise Conflict("空间发布账号已变更。")
+                else:
+                    _, cfg = settings(c, w)
                 if data.get("slot"):
                     space.require_slot(c, w, data["slot"], clock())
                     required = True
                 elif kind == "plan":
                     required = initiative.eligible_plan(c, w, clock())
                 elif kind == "images":
-                    required = cfg.creative.auto_draw or media.space_cover_allowed(
-                        c,
-                        w,
-                        one(
+                    required = cfg.creative.auto_draw
+                    if data.get("cover"):
+                        event = one(
                             c,
                             "SELECT * FROM life_event WHERE world_id=? AND id=?",
                             (w, data.get("draw", {}).get("event")),
-                        ),
-                    )
+                        )
+                        required = media.space_cover_allowed(c, w, event, cfg=cfg)
                 elif kind == "moment":
                     required = (
                         cfg.creative.auto_space
@@ -672,9 +726,11 @@ class Work:
                 c, "SELECT 1 FROM background_task WHERE id=? AND state='running'", (ident,)
             )
 
+            return adapter
+
         try:
-            await self.db.read(current)
-            umo = await self.rt.session(w, epoch)
+            endpoint = await self.db.read(current)
+            umo = "" if endpoint else await self.rt.session(w, epoch)
             if data.get("auto"):
                 target = await self.db.read(lambda c: Target.from_row(binding(c, w, epoch)))
                 if (
@@ -688,7 +744,7 @@ class Work:
                     raise Problem("当前人设待核实，未启动自动规划。", 409)
             if kind == "images":
                 drawing = media.Drawing.model_validate(data["draw"])
-                result = await self.rt.images.draw(j, drawing, umo)
+                result = await self.rt.images.draw(j, drawing, umo, endpoint=endpoint)
                 if (
                     data.get("auto")
                     and drawing.event
@@ -697,7 +753,7 @@ class Work:
                 ):
 
                     def follow(c: DB):
-                        cfg = settings(c, w)[1].creative
+                        cfg = settings(c, w, adapter=endpoint)[1].creative
                         cover = (
                             result["ids"][0]
                             if cfg.space_image
@@ -710,24 +766,34 @@ class Work:
                             and media.asset(c, w, cover, clock())["visibility"] != "public"
                         ):
                             cover = ""
-                        offer_space(c, w, epoch, drawing.event, clock(), cover)
+                        offer_space(
+                            c,
+                            w,
+                            epoch,
+                            drawing.event,
+                            clock(),
+                            cover,
+                            account=data.get("publisher_key", ""),
+                        )
 
                     await self.db.write(follow)
             elif kind == "moment":
                 source = await self.db.read(
                     lambda c: media.public_source(
-                        c, w, data["ref"], data.get("asset", ""), clock()
+                        c, w, data["ref"], data.get("asset", ""), clock(), adapter=endpoint
                     )
                 )
                 at = clock()
-                ctx = await self.db.read(lambda c: space.context(c, w, at))
+                ctx = await self.db.read(
+                    lambda c: space.context(c, w, at, adapter=endpoint)
+                )
                 target = await self.db.read(lambda c: Target.from_row(binding(c, w, epoch)))
                 fields = {**source["fields"], "context": ctx}
                 fields["public_voice"] += "\n" + public_voice(
                     target.persona_name, self.rt.identity.persona(target)
                 )
                 line = await self.rt.providers.run(
-                    w, kind, fields, epoch=epoch, umo=umo, check=current
+                    w, kind, fields, epoch=epoch, umo=umo, endpoint=endpoint, check=current
                 )
                 if not line["text"]:
                     raise Problem("公开素材不足，没有生成动态。")
@@ -735,10 +801,10 @@ class Work:
                 def save(c: DB):
                     current(c)
                     if media.public_source(
-                        c, w, data["ref"], data.get("asset", ""), clock()
-                    ) != source or ctx != space.context(c, w, at):
+                        c, w, data["ref"], data.get("asset", ""), clock(), adapter=endpoint
+                    ) != source or ctx != space.context(c, w, at, adapter=endpoint):
                         raise Conflict()
-                    creative = settings(c, w)[1].creative
+                    creative = settings(c, w, adapter=endpoint)[1].creative
                     draft_id = media.draft(
                         c,
                         w,
@@ -828,7 +894,14 @@ class Work:
                 ):
                     event = data.get("draw", {}).get("event")
                     if event:
-                        offer_space(c, w, epoch, event, clock())
+                        offer_space(
+                            c,
+                            w,
+                            epoch,
+                            event,
+                            clock(),
+                            account=data.get("publisher_key", ""),
+                        )
                 if kind == "plan" and committed:
                     c.execute(
                         """INSERT INTO cycle VALUES(?,'refresh',0,0)

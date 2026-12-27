@@ -36,9 +36,7 @@ const changed = computed(
   <div class="field persona-field">
     <div class="row between">
       <span>
-        <span v-if="options || kind === 'tags' || kind === 'toggle'">{{
-          title
-        }}</span>
+        <span v-if="options || kind === 'toggle'">{{ title }}</span>
         <label v-else :for="id">{{ title }}</label>
         <HelpTip v-if="help" :label="title + '说明'" :text="help" />
       </span>
@@ -66,19 +64,22 @@ const changed = computed(
     />
     <Tags
       v-else-if="kind === 'tags'"
+      :id="id"
+      :disabled="disabled"
       :label="title"
       v-model="value"
       :placeholder="placeholder"
     />
-    <textarea
+    <UiTextarea
       v-else-if="kind === 'long'"
+      :disabled="disabled"
       :id="id"
       v-model="value"
       rows="3"
       maxlength="600"
       :placeholder="placeholder"
     />
-    <input
+    <UiInput
       v-else-if="kind === 'number'"
       :id="id"
       type="number"
@@ -87,8 +88,14 @@ const changed = computed(
       :min="min ?? 0"
       :max="max ?? 100"
     />
-    <input v-else-if="kind === 'time'" :id="id" type="time" v-model="value" />
-    <input
+    <UiDate
+      v-else-if="kind === 'time'"
+      :disabled="disabled"
+      :id="id"
+      type="time"
+      v-model="value"
+    />
+    <UiInput
       v-else-if="kind !== 'toggle'"
       :id="id"
       v-model.trim="value"

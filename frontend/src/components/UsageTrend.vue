@@ -12,10 +12,10 @@ const left = 53,
   bottom = 35;
 const id = useId().replace(/:/g, "");
 const series = [
-  { key: "input", label: "实际输入", color: "#5263dc" },
-  { key: "output", label: "实际输出", color: "#059f97" },
-  { key: "cached", label: "输入缓存", color: "#a477e6" },
-  { key: "output_cached", label: "输出缓存", color: "#e19b36" },
+  { key: "input", label: "实际输入", color: "var(--plot-input)" },
+  { key: "output", label: "实际输出", color: "var(--plot-output)" },
+  { key: "cached", label: "输入缓存", color: "var(--plot-cache)" },
+  { key: "output_cached", label: "输出缓存", color: "var(--plot-history)" },
 ] as const;
 const visible = ref<string[]>(series.map((s) => s.key));
 const points = computed<Row[]>(() => {
@@ -185,7 +185,7 @@ function formatted(key: string) {
 <template>
   <div class="trend" ref="host">
     <div class="legend row wrap">
-      <button
+      <UiButton
         v-for="s in series"
         :key="s.key"
         class="legend-item"
@@ -197,7 +197,7 @@ function formatted(key: string) {
       >
         <span class="swatch" :style="{ background: s.color }" />{{ s.label }}
         <small v-if="!available.some((v) => v.key === s.key)">未上报</small>
-      </button>
+      </UiButton>
     </div>
     <div v-if="current" class="hover-summary row wrap" aria-live="polite">
       <strong>{{ current.day }}</strong><small>{{ current.calls }} 次</small>
@@ -308,6 +308,18 @@ function formatted(key: string) {
   </div>
 </template>
 <style scoped>
+.trend {
+  --plot-input: #ee548b;
+  --plot-output: #24aa8c;
+  --plot-cache: #a477d8;
+  --plot-history: #d9952a;
+}
+.dark .trend {
+  --plot-input: #ff85b3;
+  --plot-output: #60d5b5;
+  --plot-cache: #c7a4ff;
+  --plot-history: #f7c373;
+}
 .trend {
   min-width: 0;
 }

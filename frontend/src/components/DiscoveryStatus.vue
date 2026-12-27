@@ -26,19 +26,20 @@ async function refresh() {
     <header class="row between">
       <h2 class="row">
         <Radio />平台接入<HelpTip
-          text="会话按 AstrBot 当前使用的人设自动归入角色。"
+          text="连接状态由 AstrBot 提供。启用对应平台后，云栖按会话实际使用的人设接入。"
         />
       </h2>
-      <button
+      <UiButton
         class="link"
         :disabled="!!state.busy || !state.host.enabled"
         @click="refresh"
       >
         <RefreshCw />刷新
-      </button>
+      </UiButton>
     </header>
     <div class="callout warn" v-if="!state.host.enabled">
-      云栖已停用 <button class="link" @click="go('runtime')">运行设置</button>
+      云栖已停用
+      <UiButton class="link" @click="go('runtime')">运行设置</UiButton>
     </div>
     <p class="callout warn" v-else-if="closed">
       请在 AstrBot 的可用插件中启用云栖。

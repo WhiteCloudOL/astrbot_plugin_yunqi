@@ -5,8 +5,13 @@ import { Plus, X } from "@lucide/vue";
 defineProps<{ label: string }>();
 const dates = defineModel<string[]>({ required: true });
 const next = ref("");
+const invalid = ref(false);
 function addDay() {
-  if (!/^\d{4}-\d\d-\d\d$/.test(next.value) || dates.value.length >= 366)
+  if (
+    invalid.value ||
+    !/^\d{4}-\d\d-\d\d$/.test(next.value) ||
+    dates.value.length >= 366
+  )
     return;
   dates.value = [...new Set([...dates.value, next.value])].sort();
   next.value = "";
@@ -15,22 +20,25 @@ function addDay() {
 <template>
   <div class="stack tight">
     <div class="row">
-      <input
+      <UiDate
         v-model="next"
         :aria-label="label"
         type="date"
         min="0001-01-01"
         max="9999-12-31"
+        @invalid="invalid = $event"
         @keydown.enter.prevent="addDay"
       />
-      <button
+      <UiButton
         type="button"
         class="secondary"
-        :disabled="!next || dates.includes(next) || dates.length >= 366"
+        :disabled="
+          invalid || !next || dates.includes(next) || dates.length >= 366
+        "
         @click="addDay"
       >
         <Plus />添加
-      </button>
+      </UiButton>
     </div>
     <div
       v-if="dates.length"
@@ -38,7 +46,7 @@ function addDay() {
       :aria-label="label"
       role="group"
     >
-      <button
+      <UiButton
         v-for="day in dates"
         :key="day"
         type="button"
@@ -47,7 +55,7 @@ function addDay() {
         @click="dates = dates.filter((d) => d !== day)"
       >
         {{ day }} <X />
-      </button>
+      </UiButton>
     </div>
   </div>
 </template>

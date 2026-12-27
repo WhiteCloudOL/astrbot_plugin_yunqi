@@ -11,12 +11,13 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.message_components import At, Reply
+from astrbot.core.agent_input import matches_provider_wake_prefix
 from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.platform import Platform
 
 from ..domain.core import Incoming, Problem, Row, Target, clock, digest, uid
 from ..services.bindings import PERSONA, profile_target
-from . import plugin_allowed, supported_event
+from . import plugin_allowed, provider_trigger, supported_event
 
 NO_PUSH = {"weixin_official_account", "wecom_ai_bot", "webchat", PERSONA}
 QQ_OFFICIAL = {"qq_official", "qq_official_webhook"}
@@ -172,6 +173,7 @@ class Arrival:
     reply_key: str
     host_admin: bool = False
     primary_admin: bool | None = None
+    native_reply: bool = False
 
 
 class HostIdentity:
@@ -486,6 +488,16 @@ class HostIdentity:
             or event.get_extra("handlers_parsed_params")
             or prefix.startswith(("/", "!", "！", "#"))
         )
+        # An empty wake prefix or @all can start a native turn without
+        # explicitly addressing the bot. Keep observation separate from reply ownership.
+        native_reply = bool(
+            group
+            and not wake
+            and event.is_at_or_wake_command
+            and cfg.get("provider_settings", {}).get("enable", True)
+            and not getattr(event, "call_llm", False)
+            and matches_provider_wake_prefix(event, provider_trigger(cfg))
+        )
         return Arrival(
             adapter,
             platform,
@@ -529,6 +541,7 @@ class HostIdentity:
                 and isinstance(cfg.get("admins_id"), list)
                 and user in cfg.get("admins_id")
             ),
+            native_reply=native_reply,
         )
 
     async def selected(
@@ -620,8 +633,13 @@ class HostIdentity:
             self.selections.popitem(last=False)
         return target
 
-    async def recent(self) -> list[tuple[Target, str, str, str, int]]:
+    async def recent(
+        self, enabled: frozenset[str] | None = None
+    ) -> list[tuple[Target, str, str, str, int]]:
         """Read a bounded list of current, attributable host sessions.
+
+        Args:
+            enabled: Selected adapter IDs, including an explicitly empty selection.
 
         Returns:
             Current targets, origins, group or private user IDs, and last activity.
@@ -631,7 +649,10 @@ class HostIdentity:
         adapters = {
             key: (obj, login_id)
             for key, (obj, login_id) in self.accounts.items()
-            if login_id and obj.meta().name != "webchat" and _running(obj)
+            if login_id
+            and (enabled is None or key in enabled)
+            and obj.meta().name != "webchat"
+            and _running(obj)
         }
         scope = self.source, tuple(sorted((key, pair[1]) for key, pair in adapters.items()))
         if self._recent_scope != scope:
@@ -736,6 +757,7 @@ class HostIdentity:
             a.bot,
             reply_key=a.reply_key,
             host_admin=a.primary_admin,
+            native_reply=a.native_reply,
         )
 
     def targets(self) -> dict[str, Target]:

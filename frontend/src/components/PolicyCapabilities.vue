@@ -1,55 +1,135 @@
 <script setup lang="ts">
+import {
+  Heart,
+  Coffee,
+  Moon,
+  CalendarHeart,
+  CalendarCheck,
+  MessageCircleHeart,
+  MessageCircleMore,
+  Sparkles,
+  Users,
+  TextQuote,
+  MessagesSquare,
+  Eye,
+} from "@lucide/vue";
+import { hasPin, resetPins } from "../usePolicyScope";
+import ContactRule from "./ContactRule.vue";
 import DialogRow from "./DialogRow.vue";
 import { computed } from "vue";
-import { contactDefault, direct, groups, membership } from "../contactPolicy";
+import { contactDefault, direct, membership } from "../contactPolicy";
 import { permissions, kinds } from "../labels";
 import type { Row } from "../state";
 import DateField from "./DateField.vue";
-import HelpTip from "./HelpTip.vue";
-import ResetButton from "./ResetButton.vue";
-import Toggle from "./Toggle.vue";
 const props = defineProps<{
   form: Row;
+  pins?: string[];
   base: Row;
   detail?: Row;
-  level: "global" | "world" | "contact";
+  quickPrivate?: boolean;
+  level: "global" | "adapter" | "contact";
 }>();
 const rules = computed(() => props.form.rules);
-const scopes = computed(() => {
-  if (props.detail?.kind === "member")
-    return [{ title: "本群内的参与方式", keys: membership }];
-  const sections = [];
-  if (props.detail?.kind !== "group")
-    sections.push({ title: "私聊", keys: direct });
-  if (props.detail?.kind !== "private")
-    sections.push({
-      title: "群聊主动消息",
-      keys: groups.filter((k) => k === "group_open"),
-    });
-  return sections;
+const items = computed(() => {
+  if (props.quickPrivate) return ["private"];
+  if (props.detail?.kind === "member") return membership;
+  if (props.detail?.kind === "group") return ["group_open"];
+  if (props.detail?.kind === "private") return ["private"];
+  return ["private", "daily", "interest", "promise", "care", "group_open"];
 });
+const other = computed(() =>
+  props.quickPrivate || (props.detail && props.detail.kind !== "private")
+    ? []
+    : direct.filter((k) => !items.value.includes(k)),
+);
+const parent = computed(() =>
+  props.level === "global"
+    ? "默认值"
+    : props.level === "adapter"
+      ? "全局"
+      : props.detail?.kind === "member"
+        ? "本群"
+        : "平台",
+);
+const labels = {
+  private: {
+    icon: MessageCircleHeart,
+    description: "允许角色主动开启私聊，关闭后保留下方的联系偏好。",
+    tone: "berry",
+  },
+  daily: {
+    icon: Coffee,
+    description: "有新的生活经历时，挑合适的时机分享。",
+    tone: "peach",
+  },
+  interest: {
+    icon: Heart,
+    description: "从一起聊过的兴趣出发，接着聊聊新进展。",
+    tone: "lilac",
+  },
+  reconnect: {
+    icon: MessageCircleMore,
+    description: "有了合适的契机，再接上之前没聊完的话题。",
+    tone: "sky",
+  },
+  promise: {
+    icon: CalendarCheck,
+    description: "到了约好的时间，主动提醒或联系对方。",
+    tone: "mint",
+  },
+  ritual: {
+    icon: CalendarHeart,
+    description: "在设置好的周期里，延续彼此的小约定。",
+    tone: "peach",
+  },
+  care: {
+    icon: Moon,
+    description: "在合适的时间关心近况，避开勿扰时段。",
+    tone: "sky",
+  },
+  group_open: {
+    icon: Users,
+    description: "向允许的群聊分享公开近况，与主动私聊分开控制。",
+    tone: "lilac",
+  },
+  observe: {
+    icon: Eye,
+    description: "参考这位成员在本群的公开发言。",
+    tone: "berry",
+  },
+  group_reply: {
+    icon: MessagesSquare,
+    description: "群聊开启接话后，可以回应这位成员。",
+    tone: "mint",
+  },
+  air_model: {
+    icon: Sparkles,
+    description: "读空气时，允许模型参考与这位成员有关的群聊语境。",
+    tone: "sky",
+  },
+} as const;
+function info(key: string) {
+  return labels[key as keyof typeof labels];
+}
 const titles: Record<string, string> = {
-  private: "主动私聊",
+  private: props.detail ? "允许主动联系" : "私聊总开关",
+  daily: "日常分享",
+  interest: "兴趣延续",
   group_open: "群聊主动消息",
   observe: "群消息观察",
   group_reply: "主动接话",
   air_model: "群聊语境交给模型",
 };
 const notes: Record<string, string> = {
-  private: "控制此范围的主动私聊。遵循角色主动消息开关、频率和勿扰设置。",
+  private: "控制此范围的主动私聊。遵循主动消息开关、频率和勿扰设置。",
   group_open: "优先延续近期群聊话题，合适时也可以分享公开活动。",
   observe:
     "开启群聊主动接话或读空气时，未单独设置的观察权限自动跟随参与方式。可按群单独关闭。",
   group_reply:
-    "独立控制是否主动参与群聊。模型读空气模式默认启用；规则模式可单独开启。",
+    "独立控制是否主动参与群聊。模型读空气模式默认启用，规则模式可单独开启。",
   air_model:
-    "模型读空气模式默认跟随开启；相关成员的明确关闭和上级限制始终生效。规则模式可以单独设置模型是否参考当前窗口。",
+    "模型读空气模式默认跟随开启，相关成员的明确关闭和上级限制始终生效。规则模式可以单独设置模型是否参考当前窗口。",
 };
-const choices = [
-  { value: "inherit", text: "继承" },
-  { value: "allow", text: "开启" },
-  { value: "deny", text: "关闭" },
-];
 const ownLabel: Record<string, string> = {
   member: "当前成员",
   private: "本次私聊",
@@ -58,7 +138,12 @@ const ownLabel: Record<string, string> = {
 function local(k: string) {
   if (props.detail) return props.form.permissions[k]?.effect || "inherit";
   const v = rules.value.contacts[k];
-  return v === props.base.contacts[k] ? "inherit" : v ? "allow" : "deny";
+  return v === props.base.contacts[k] &&
+    !hasPin(props.pins, props.form, "rules.contacts." + k)
+    ? "inherit"
+    : v
+      ? "allow"
+      : "deny";
 }
 function inherited(k: string): boolean {
   if (props.detail?.kind === "member")
@@ -94,6 +179,8 @@ function change(k: string, setting: string) {
       };
   } else {
     const values = rules.value.contacts;
+    if (setting === "inherit")
+      resetPins(props.pins, props.form, "rules.contacts." + k);
     if (setting === "inherit" && !(k in props.base.contacts)) delete values[k];
     else
       values[k] =
@@ -101,7 +188,7 @@ function change(k: string, setting: string) {
   }
 }
 function status(k: string) {
-  if (locked(k)) return locked(k);
+  if (locked(k)) return locked(k) + "已限制";
   if (!enabled(k)) return "";
   if (k in kinds && !rules.value.types.includes(k)) return "联系类型已限制";
   if (props.detail?.kind === "member")
@@ -131,140 +218,111 @@ function help(k: string) {
 }
 </script>
 <template>
-  <section class="capabilities" v-for="part in scopes" :key="part.title">
-    <h3>{{ part.title }}</h3>
-    <div
-      class="capability"
-      v-for="k in part.keys"
-      :key="k"
-      :id="'permission-' + k"
-      tabindex="-1"
+  <section class="capabilities">
+    <template
+      v-for="(section, index) in other.length ? [items, other] : [items]"
+      :key="section[0]"
     >
-      <div class="name">
-        <b
-          >{{ titles[k] || permissions[k]
-          }}<HelpTip v-if="help(k)" :label="permissions[k]" :text="help(k)"
-        /></b>
-        <small v-if="status(k)" class="warm-text">{{ status(k) }}</small>
-        <small v-else-if="level !== 'global' && local(k) === 'inherit'">
-          {{
-            level === "world"
-              ? ["observe", "group_reply", "air_model"].includes(k) &&
-                base.contacts[k] === undefined
-                ? "参与方式"
-                : "全局"
-              : detail?.kind === "member"
-                ? "本群"
-                : ["observe", "group_reply", "air_model"].includes(k) &&
-                    base.contacts[k] === undefined
-                  ? "参与方式"
-                  : "角色"
-          }}
-          · {{ inherited(k) ? "已开启" : "已关闭" }}
-        </small>
-      </div>
-      <div class="row options">
-        <Toggle
-          v-if="level === 'global'"
-          :model-value="enabled(k)"
-          :label="titles[k] || permissions[k]"
-          @update:model-value="change(k, $event ? 'allow' : 'deny')"
-        />
-        <div
-          v-else
-          class="segmented"
-          role="group"
-          :aria-label="titles[k] || permissions[k]"
-        >
-          <button
-            v-for="option in choices"
-            :key="option.value"
-            type="button"
-            :class="{ active: local(k) === option.value }"
-            :aria-pressed="local(k) === option.value"
-            :disabled="option.value === 'allow' && !!locked(k)"
-            @click="change(k, option.value)"
-          >
-            {{ option.text }}
-          </button>
+      <div class="group">
+        <div v-if="index === 1" class="more-types">
+          <TextQuote />{{ detail ? "联系类型" : "重拾话题与定期仪式"
+          }}<span>{{ other.filter(enabled).length }} 项开启</span>
         </div>
-        <ResetButton
-          :label="titles[k] || permissions[k]"
-          :disabled="local(k) === 'inherit'"
+        <ContactRule
+          v-for="k in section"
+          :key="k"
+          :id="'permission-' + k"
+          class="capability"
+          tabindex="-1"
+          :icon="info(k).icon"
+          :tone="info(k).tone"
+          :title="titles[k] || permissions[k]"
+          :description="
+            quickPrivate
+              ? '允许角色按联系策略给这位好友发消息。'
+              : info(k).description
+          "
+          :help="help(k)"
+          :hint="status(k)"
+          :parent="parent"
+          :model-value="enabled(k)"
+          :own="local(k) !== 'inherit'"
+          :blocked="!!locked(k)"
           @reset="change(k, 'inherit')"
-        />
+          @update:model-value="change(k, $event ? 'allow' : 'deny')"
+        >
+          <DialogRow
+            v-if="detail && local(k) !== 'inherit'"
+            compact
+            class="expires"
+            title="有效期"
+            :summary="form.permissions[k].expires_at ? '已设置' : '长期'"
+            :record="form.permissions[k]"
+          >
+            <DateField
+              v-model="form.permissions[k].expires_at"
+              label="单项设置截止时间"
+            />
+          </DialogRow>
+        </ContactRule>
       </div>
-      <DialogRow
-        v-if="detail && local(k) !== 'inherit'"
-        compact
-        class="expires"
-        title="有效期"
-        :summary="form.permissions[k].expires_at ? '已设置' : '长期'"
-        :record="form.permissions[k]"
-      >
-        <DateField
-          v-model="form.permissions[k].expires_at"
-          label="单项设置截止时间"
-        />
-      </DialogRow>
-    </div>
+    </template>
   </section>
 </template>
 <style scoped>
 .capabilities {
   container-type: inline-size;
-  display: grid;
-  gap: 0;
-}
-.capabilities h3 {
-  margin: 0 0 4px;
-}
-.capability {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 5px 12px;
-  padding: 11px 0;
-  border-bottom: 1px solid var(--line);
-}
-.capability:last-child {
-  border: 0;
-}
-.name {
-  display: grid;
-  gap: 3px;
-  font-size: 14px;
-}
-.name b {
-  font-weight: 560;
-}
-.options {
-  gap: 4px;
-}
-.options .segmented {
-  margin: 0;
-  display: flex;
   min-width: 0;
 }
-.options .segmented button {
-  font-size: 13px;
-  min-width: 52px;
-  padding: 7px 10px;
+.capability + .capability,
+.group + .group {
+  border-top: 1px solid var(--line);
 }
-.expires {
-  grid-column: 1/-1;
-  font-size: 13px;
+.group .capability {
+  scroll-margin-top: calc(var(--mast-height, 74px) + 24px);
+}
+.more-types {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  list-style: none;
+  min-height: 46px;
+  padding-top: 10px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.more-types svg {
+  width: 17px;
+  height: 17px;
+  color: var(--brand);
+}
+.more-types span {
+  margin-left: auto;
   color: var(--muted);
+  font-size: 13px;
+  font-weight: 450;
 }
-@container (max-width:366px) {
-  .capability:has(.segmented) {
-    grid-template-columns: minmax(0, 1fr);
+@container (min-width:865px) {
+  .group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 28px;
+    align-items: stretch;
   }
-  .options .segmented {
-    flex: 1;
+  .more-types {
+    grid-column: 1/-1;
   }
-  .options .segmented button {
-    flex: 1;
+  .group:first-child > :nth-child(2) {
+    border: 0;
+  }
+  .group :deep(.contact-rule) {
+    grid-template-columns: 38px minmax(0, 1fr) auto auto;
+    column-gap: 9px;
+  }
+  .group :deep(.rule-icon) {
+    width: 38px;
+    height: 38px;
   }
 }
 </style>

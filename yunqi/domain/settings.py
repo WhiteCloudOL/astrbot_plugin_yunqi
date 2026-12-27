@@ -162,7 +162,7 @@ DEFAULT_STAGES = [
         end=19,
         tone="new",
         initiative="仅谈对方同意的话题",
-        disclosure="先分享具体进展，不倾诉私密烦恼",
+        disclosure="只说确定且贴题的近况，不倾诉私密烦恼",
         care="不主动追问",
         joke="少打趣",
     ),
@@ -182,7 +182,7 @@ DEFAULT_STAGES = [
         end=69,
         tone="friend",
         initiative="中",
-        disclosure="可以分享过程中的小插曲和感受",
+        disclosure="可以分享亲历的细节和感受，不编插曲",
         care="有合适的话题时轻轻关心",
         joke="轻微自嘲",
     ),
@@ -198,6 +198,13 @@ DEFAULT_STAGES = [
         joke="双方认可的玩笑",
     ),
 ]
+
+
+_PREVIOUS_DISCLOSURE = {
+    "new": "先分享具体进展，不倾诉私密烦恼",
+    "friend": "可以分享过程中的小插曲和感受",
+}
+_STAGE_DISCLOSURE = {stage.key: stage.disclosure for stage in DEFAULT_STAGES}
 
 
 class Rules(Form):
@@ -448,17 +455,27 @@ _PREVIOUS_PLAN_PREFERENCE = (
     "兼顾饮食、休息与闲暇。根据生活进展和当天情况安排不同活动，覆盖当天剩余的清醒时段，"
     "保留自然的空档，避免机械重复。"
 )
-DEFAULT_PLAN_PREFERENCE = (
+_V123_PLAN_PREFERENCE = (
     "依据角色的身份、职业或学业、生活环境、世界观和兴趣，安排有始有终、丰富而自然的一天；"
     "兼顾起居、三餐、学习或工作、家务与职责、兴趣、社交和休息，按实际情况有所侧重。"
     "延续已有进展，但不要围绕单个项目拆出重复事项。覆盖当天所有可用清醒时段，"
     "给餐饮、休息和过渡留出空间，不必为每个细小动作单独建日程。"
 )
 
-DEFAULT_BOOK_PREFERENCE = (
+DEFAULT_PLAN_PREFERENCE = (
+    "按角色的身份、世界观和生活习惯过这一天。先顾作息、饮食和当天的职责，再留些时间给兴趣、"
+    "社交或独处。延续有进展的事，也给休息和临时起意留点空隙，不必把每个细小动作拆开。"
+)
+
+_V123_BOOK_PREFERENCE = (
     "优先提取能解释角色所处世界的外部背景，包括世界观、地理与场所、组织、重要人物和关联事实、"
     "设定专有名词与规则。用独立且简明的条目表达，按具体关键词触发。"
     "只整理人设中明确写出的背景，不补造信息；角色自身的外貌、穿搭、喜好、性格和表达习惯留在角色档案。"
+)
+
+DEFAULT_BOOK_PREFERENCE = (
+    "优先整理会影响故事走向、人物关系或日常行为的外部设定。"
+    "围绕原文中的具体名称组织条目，保留必要背景，方便按话题查找。"
 )
 
 
@@ -467,10 +484,15 @@ _PREVIOUS_PROFILE_PREFERENCE = (
     "缺乏依据的字段留空，避免补造、重复或把用户资料当作角色信息。"
 )
 
-DEFAULT_PROFILE_PREFERENCE = (
+_V123_PROFILE_PREFERENCE = (
     "按人设中的明确设定整理角色身份、背景、性格、生活偏好和表达。"
     "提取可确认的就寝、起床时间及有明确周期和起止时间的固定事项。"
     "保持原有世界观与角色特点，无法确认的字段留空；避免补造、重复或把用户资料当作角色信息。"
+)
+
+DEFAULT_PROFILE_PREFERENCE = (
+    "保留角色有辨识度的经历、喜恶和说话习惯。把作息和有明确时间的固定事项单独整理，"
+    "遇到不明确或相互矛盾的设定就留空，不把用户的情况写成角色自己的。"
 )
 
 
@@ -603,15 +625,33 @@ class WorldConfig(RoleDefaults, PersonaData):
     self_prompt: str = Field(default="", max_length=3000)
     scene_presets: list[ScenePreset] = Field(default_factory=list, max_length=20)
 
+    @field_validator("stages")
+    @classmethod
+    def _stage_disclosure(cls, stages: list[Stage]) -> list[Stage]:
+        # Keep customized wording and user-defined relationship stages intact.
+        return [
+            stage.model_copy(update={"disclosure": _STAGE_DISCLOSURE[stage.key]})
+            if stage.disclosure == _PREVIOUS_DISCLOSURE.get(stage.key)
+            else stage
+            for stage in stages
+        ]
+
     @field_validator("profile_preference")
     @classmethod
     def _profile_preference(cls, text: str) -> str:
-        return DEFAULT_PROFILE_PREFERENCE if text == _PREVIOUS_PROFILE_PREFERENCE else text
+        if text in (_PREVIOUS_PROFILE_PREFERENCE, _V123_PROFILE_PREFERENCE):
+            return DEFAULT_PROFILE_PREFERENCE
+        return text
+
+    @field_validator("book_preference")
+    @classmethod
+    def _book_preference(cls, text: str) -> str:
+        return DEFAULT_BOOK_PREFERENCE if text == _V123_BOOK_PREFERENCE else text
 
     @field_validator("plan_preference")
     @classmethod
     def _plan_preference(cls, text: str) -> str:
-        if text == _PREVIOUS_PLAN_PREFERENCE:
+        if text in (_PREVIOUS_PLAN_PREFERENCE, _V123_PLAN_PREFERENCE):
             return DEFAULT_PLAN_PREFERENCE
         return text
 

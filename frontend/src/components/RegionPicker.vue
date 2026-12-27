@@ -90,7 +90,7 @@ watch(
     <template v-if="enabled">
       <p v-if="error" role="alert">
         地区列表加载失败
-        <button type="button" class="link" @click="reload()">重试</button>
+        <UiButton type="button" class="link" @click="reload()">重试</UiButton>
       </p>
       <div class="fields" v-else>
         <div class="field">

@@ -1,246 +1,343 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import {
-  api,
-  state,
-  current,
-  action,
-  sync,
-  useLoad,
-  useDraft,
-  worldTitle,
-  focus,
-} from "../state";
+  Clock3,
+  MessagesSquare,
+  AudioLines,
+  Globe,
+  Monitor,
+  MessageCircle,
+  SlidersHorizontal,
+  Tags,
+} from "@lucide/vue";
+import { api, state, action, sync, useDraft, focus, type Row } from "../state";
+import { contactDraft, contactRuleChanges, same } from "../contactPolicy";
+import { hasPin, resetPins, usePolicyScope } from "../usePolicyScope";
+import SettingScope from "./SettingScope.vue";
 import Feedback from "./Feedback.vue";
 import Sheet from "./Sheet.vue";
 import DraftActions from "./DraftActions.vue";
 import OutputLinks from "./OutputLinks.vue";
 import HelpTip from "./HelpTip.vue";
 import PolicyEditor from "./PolicyEditor.vue";
-import SearchSelect from "./SearchSelect.vue";
+import Toggle from "./Toggle.vue";
 import ResetButton from "./ResetButton.vue";
+import SourcePill from "../ui/SourcePill.vue";
 
-const level = ref<"global" | "world">(
-  state.args.level === "global" ? "global" : "world",
-);
-const global = computed(() => level.value === "global");
-const draft = useDraft();
-const editor = ref<InstanceType<typeof PolicyEditor>>();
 const {
+  level,
+  endpoint,
+  contact,
+  id,
   data: world,
+  selected,
+  pending,
+  empty,
+  target,
+  global,
+  label,
+  inherited,
+  pins,
   error,
   loading,
   reload,
-} = useLoad(() => api("world", {}, true));
-const source = computed(() =>
-  global.value ? world.value?.role_defaults : world.value?.config,
-);
-const base = computed(() => {
-  const inherited = global.value
-    ? world.value?.factory_defaults
-    : world.value?.role_defaults;
-  const selected = source.value?.base_preset || source.value?.preset;
-  const preset = world.value?.presets?.find((p: any) => p.key === selected);
-  return inherited && preset
-    ? {
-        ...inherited,
-        account_cap: preset.account_cap,
-        proactive_delivery: preset.proactive_delivery,
-        rules: {
-          ...inherited.rules,
-          ...preset.rules,
-          contacts: { ...inherited.rules.contacts, ...preset.contacts },
-        },
-      }
-    : inherited;
-});
-const revision = computed(() =>
-  global.value ? world.value?.global_revision : world.value?.revision,
-);
-const savedDelivery = computed(() =>
-  global.value
-    ? source.value?.proactive_delivery
-      ? "on"
-      : "off"
-    : source.value?.delivery_override == null
-      ? "inherit"
-      : source.value.delivery_override
-        ? "on"
-        : "off",
-);
+} = usePolicyScope({ person: true });
+const draft = useDraft();
+const editor = ref<InstanceType<typeof PolicyEditor>>();
+const detail = computed(() => world.value?.detail);
+const base = computed(() => world.value?.parent);
+const source = computed(() => world.value?.config);
+const revision = computed(() => world.value?.revision);
 const enable = ref(false);
+const caption = computed(
+  () => detail.value?.name || target.value.endpoint || "全局",
+);
 function fresh(discard = false) {
   if (!source.value) return;
+  const p = detail.value;
   draft.open(
-    "policy/" + level.value,
+    "policy/" + id.value,
     {
       revision: revision.value,
-      rules: source.value.rules,
       cap: source.value.account_cap,
-      delivery_mode: savedDelivery.value,
+      inherit: [],
+      delivery: source.value.proactive_delivery,
+      ...(p
+        ? { ...contactDraft(p), permissions: p.permissions }
+        : { rules: source.value.rules }),
     },
     discard,
   );
   if (state.args.focus) focus(state.args.focus);
 }
-watch([world, level], () => fresh());
-const defaultDelivery = computed(() =>
-  global.value ? (base.value?.proactive_delivery ? "on" : "off") : "inherit",
-);
+watch(world, () => fresh());
 const deliveryChanged = computed(
-  () => draft.form.delivery_mode !== defaultDelivery.value,
+  () =>
+    draft.form.delivery !== base.value?.proactive_delivery ||
+    hasPin(pins.value, draft.form, "proactive_delivery"),
 );
 function restorePolicy() {
   editor.value?.restore();
-  draft.form.delivery_mode = defaultDelivery.value;
+  restoreDelivery();
+}
+function restoreDelivery() {
+  draft.form.delivery = base.value.proactive_delivery;
+  resetPins(pins.value, draft.form, "proactive_delivery");
 }
 async function save(confirmed = false) {
-  const next =
-    draft.form.delivery_mode === "inherit"
-      ? !!world.value?.role_defaults?.proactive_delivery
-      : draft.form.delivery_mode === "on";
-  if (
-    !confirmed &&
-    next &&
-    !(global.value ? source.value.proactive_delivery : world.value?.delivery)
-  ) {
+  if (!source.value || !selected.value) return;
+  const next = !!draft.form.delivery;
+  if (!confirmed && next && !source.value.proactive_delivery) {
     enable.value = true;
     return;
   }
-  const updated = {
+  const config = {
     ...source.value,
-    rules: draft.form.rules,
+    proactive_delivery: next,
     account_cap: draft.form.cap,
-    ...(global.value ? { proactive_delivery: next } : {}),
   };
-  const revision = draft.form.revision;
-  await action(async () => {
-    if (global.value)
-      await api("global_save", { revision, role_defaults: updated });
-    else
-      await api("world_save", {
-        revision,
-        config: updated,
-        ...(draft.form.delivery_mode === savedDelivery.value
-          ? {}
-          : draft.form.delivery_mode === "inherit"
-            ? { delivery_inherit: true }
-            : { delivery: next, confirm: true }),
+  const p = detail.value;
+  let session: Row | undefined;
+  if (p) {
+    const changes = contactRuleChanges(draft.form, p);
+    const permissions = draft.form.permissions;
+    if (changes || !same(permissions, p.permissions))
+      session = {
+        contact: p.id,
+        revision: p.revision,
+        ...changes,
+        permissions,
+      };
+  } else config.rules = draft.form.rules;
+  await action(
+    async () => {
+      await api("platform_policy_save", {
+        ...target.value,
+        revision: draft.form.revision,
+        config,
+        inherit: draft.form.inherit,
+        session,
+        confirm: confirmed,
       });
-    enable.value = false;
-    draft.discard();
-    state.version++;
-    await sync();
-  }, "已保存主动联系与群聊参与设置");
+      enable.value = false;
+      draft.discard();
+      await sync();
+      state.version++;
+    },
+    "已保存" + label.value + "互动设置",
+  );
 }
 </script>
 <template>
-  <div class="policy-layout">
-    <aside class="card stack small-panel">
-      <h2>主动联系与群聊参与</h2>
-      <div class="segmented" role="group" aria-label="策略范围">
-        <button
-          :class="{ active: global }"
-          :aria-pressed="global"
-          :disabled="!!state.busy"
-          @click="level = 'global'"
-        >
-          全局默认
-        </button>
-        <button
-          :class="{ active: !global }"
-          :aria-pressed="!global"
-          :disabled="!!state.busy"
-          @click="level = 'world'"
-        >
-          当前角色
-        </button>
-      </div>
-      <template v-if="world">
-        <div v-if="global" class="row">
-          <strong>所有角色</strong>
-          <HelpTip
-            label="全局默认"
-            text="这里的修改会同步到仍在使用全局设置的角色。已单独修改的选项保持原值。"
-          />
-        </div>
-        <template v-else>
-          <h3>{{ worldTitle(current) }}</h3>
-          <OutputLinks level="world" channel="direct" />
-        </template>
-        <hr />
-        <div
-          id="delivery"
-          class="stack tight"
-          tabindex="-1"
-          v-if="draft.form.rules"
-        >
-          <div class="row between">
-            <b
-              >{{ global ? "主动消息默认状态" : "当前角色主动消息"
-              }}<HelpTip
-                text="控制角色是否可以主动发起私聊、群聊及参与接话。具体会话设置和联系频率继续生效。"
-            /></b>
-            <ResetButton
-              label="主动消息"
-              :disabled="!deliveryChanged"
-              @reset="draft.form.delivery_mode = defaultDelivery"
-            />
-          </div>
-          <SearchSelect
-            v-model="draft.form.delivery_mode"
-            label="主动消息状态"
-            :options="
-              global
-                ? { on: '开启', off: '关闭' }
-                : { inherit: '继承全局', on: '开启', off: '关闭' }
-            "
-          />
-          <p v-if="state.host.guard" class="warm-text">全局外发已暂停</p>
-        </div>
-      </template>
-    </aside>
-    <section class="card stack">
-      <Feedback
-        v-if="!world || !draft.form.rules || !base"
-        :loading="loading"
-        :error="error"
-        @retry="reload()"
+  <section class="card policy-console">
+    <header class="policy-head">
+      <SettingScope
+        v-model:level="level"
+        v-model:endpoint="endpoint"
+        v-model:contact="contact"
+        :caption="detail?.name"
+        :disabled="draft.dirty || !!state.busy"
+        @loading="pending = $event"
       />
-      <template v-else>
-        <PolicyEditor
-          ref="editor"
-          :key="level"
-          :form="draft.form"
-          :base="base.rules"
-          :base-cap="base.account_cap"
-          :level="level"
-        />
-        <DraftActions
-          :draft="draft"
-          :revision="revision"
-          label="保存策略"
-          :defaults-changed="!!editor?.custom || deliveryChanged"
-          @defaults="restorePolicy"
-          @save="save()"
-          @reset="fresh(true)"
-        />
-      </template>
-    </section>
-  </div>
+    </header>
+    <div v-if="!selected" class="callout" role="status">{{ empty }}</div>
+    <Feedback
+      v-else-if="!source || !draft.form.rules"
+      :loading="loading"
+      :error="error"
+      @retry="reload()"
+    />
+    <template v-else>
+      <div class="scope" id="delivery" tabindex="-1">
+        <div class="identity">
+          <component
+            :is="global ? Globe : level === 'adapter' ? Monitor : MessageCircle"
+          />
+          <div class="copy">
+            <h3>
+              {{ label }}主动消息<HelpTip
+                text="控制主动私聊、群聊分享和群内接话。发送前还会检查联系频率、勿扰时段和会话权限。"
+              />
+            </h3>
+            <p v-if="state.host.guard" class="warm-text">全局外发已暂停。</p>
+            <p v-else-if="global">
+              作为所有平台的默认值。已单独调整的选项保持不变。
+            </p>
+            <p v-else-if="level === 'adapter'">
+              应用到 {{ caption }} 的所有会话，保留会话单独设置。
+            </p>
+            <p v-else>仅影响 {{ caption }} · {{ world?.endpoint }}。</p>
+          </div>
+        </div>
+        <div class="row tight delivery-meta">
+          <SourcePill :own="deliveryChanged" :parent="inherited" />
+          <ResetButton
+            v-if="deliveryChanged"
+            label="主动消息"
+            @reset="restoreDelivery"
+          />
+          <Toggle
+            v-model="draft.form.delivery"
+            :disabled="!!state.busy"
+            label="主动消息状态"
+          />
+        </div>
+      </div>
+      <nav class="policy-shortcuts" aria-label="定位互动设置">
+        <UiButton class="link" @click="focus('voice-policy')"
+          ><AudioLines />时机与语音</UiButton
+        >
+        <UiButton class="link" @click="focus('quiet')"
+          ><Clock3 />勿扰时段</UiButton
+        >
+        <UiButton
+          v-if="!detail || detail.kind === 'group'"
+          class="link"
+          @click="focus('air')"
+          ><MessagesSquare />群聊参与</UiButton
+        >
+        <UiButton class="link" @click="focus('initiative-limits')"
+          ><SlidersHorizontal />每日上限</UiButton
+        >
+        <UiButton class="link" @click="focus('frequency')"
+          ><Clock3 />频率与间隔</UiButton
+        >
+        <UiButton class="link" @click="focus('topics')"
+          ><Tags />话题偏好</UiButton
+        >
+      </nav>
+      <PolicyEditor
+        ref="editor"
+        :key="id"
+        :form="draft.form"
+        :base="detail?.inherited || base.rules"
+        :base-cap="base.account_cap"
+        :pins="detail ? undefined : pins"
+        :level="level"
+        :detail="detail"
+      />
+      <OutputLinks
+        class="policy-links"
+        :level="level"
+        :endpoint="target.endpoint"
+        :contact="target.contact"
+        :caption="detail?.name"
+        :channel="detail?.kind === 'group' ? 'group' : 'direct'"
+      />
+      <DraftActions
+        :draft="draft"
+        :revision="revision"
+        label="保存策略"
+        :defaults-changed="!!editor?.custom || deliveryChanged"
+        @defaults="restorePolicy"
+        @save="save()"
+        @reset="fresh(true)"
+      />
+    </template>
+  </section>
   <Sheet
     v-if="enable && world"
     center
     title="开启主动消息"
-    :sub="global ? '全局默认' : worldTitle(current)"
+    :sub="caption"
     @close="enable = false"
   >
     <p>开启后，符合联系策略的会话可能在保存后收到主动消息。</p>
     <template #footer>
-      <button class="secondary" @click="enable = false">返回</button>
-      <button class="primary" :disabled="!!state.busy" @click="save(true)">
-        确认开启
-      </button>
+      <UiButton class="secondary" @click="enable = false">返回</UiButton>
+      <UiButton class="primary" :disabled="!!state.busy" @click="save(true)"
+        >确认开启</UiButton
+      >
     </template>
   </Sheet>
 </template>
+<style scoped>
+.policy-console {
+  container-type: inline-size;
+  min-width: 0;
+}
+.policy-head {
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.scope {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: var(--subtle);
+  border-radius: 16px;
+  padding: 14px 18px;
+}
+.identity {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex: 1;
+  min-width: min(254px, 100%);
+}
+.identity > svg,
+.identity :deep(.avatar) {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  color: var(--brand);
+}
+.copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.identity h3 {
+  font-size: 15px;
+}
+.identity p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.identity b {
+  color: var(--accent);
+}
+.delivery-meta {
+  margin-left: auto;
+}
+.policy-shortcuts {
+  display: flex;
+  gap: 14px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin: 12px 0 5px;
+  row-gap: 4px;
+}
+.policy-shortcuts button {
+  font-size: 13px;
+  min-height: 32px;
+}
+.policy-shortcuts svg {
+  width: 16px;
+  height: 16px;
+}
+.policy-links {
+  margin-top: 16px;
+}
+@container (max-width:520px) {
+  .scope {
+    padding: 12px;
+    gap: 8px;
+  }
+  .identity {
+    gap: 9px;
+  }
+  .policy-shortcuts {
+    justify-content: flex-start;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .policy-shortcuts button {
+    padding-inline: 3px;
+  }
+}
+</style>

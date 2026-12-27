@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MetricCard from "../ui/MetricCard.vue";
 import DialogRow from "../components/DialogRow.vue";
 import HelpTip from "../components/HelpTip.vue";
 import SearchSelect from "../components/SearchSelect.vue";
@@ -11,6 +12,13 @@ import {
   RefreshCw,
   Check,
   ClipboardCheck,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Gauge,
+  Activity,
+  Cpu,
+  ChartSpline,
+  History,
 } from "@lucide/vue";
 import {
   api,
@@ -102,17 +110,17 @@ const summary = computed(() => {
   const basic = budgets.value
     .filter(
       (q) =>
-        ["world", "global"].includes(q.dimension) &&
+        q.dimension === "global" &&
         q.period !== "call" &&
         ["total", "injection"].includes(q.metric),
     )
     .sort((a, b) => a.remaining - b.remaining)[0];
   if (!basic)
     return budgets.value.length
-      ? "总量不限 · 有 " + budgets.value.length + " 项单独限额"
-      : "不限";
+      ? "全局总量不限 · 有 " + budgets.value.length + " 项单独限额"
+      : "全局不限";
   return (
-    (basic.dimension === "world" ? "角色" : "所有角色") +
+    (basic.source || "全局") +
     " · 当前周期剩余 " +
     amount(basic.remaining) +
     " / " +
@@ -170,6 +178,13 @@ const requestStatus = (r: Row) => {
   if (/^http_[345]\d\d$/.test(r.error)) return "HTTP " + r.error.slice(5);
   return "失败";
 };
+const periods = [1, 7, 14, 30];
+const metricMarks = [
+  { color: "berry", icon: ArrowDownToLine },
+  { color: "mint", icon: ArrowUpFromLine },
+  { color: "lilac", icon: Gauge },
+  { color: "peach", icon: Activity },
+];
 const metrics = computed(() => [
   [
     "实际输入",
@@ -186,7 +201,14 @@ const metrics = computed(() => [
       : "缓存 " + amount(totals.value.output_cached),
   ],
   ["输入缓存读取率", percent(totals.value.hit_rate), "按已上报数据统计"],
-  ["调用次数", amount(totals.value.requests), ""],
+  [
+    "调用次数",
+    amount(totals.value.requests),
+    "失败 " +
+      amount(totals.value.failures) +
+      " · 已取消 " +
+      amount(totals.value.cancelled),
+  ],
 ]);
 watch(data, (x) => {
   extra.value = [];
@@ -253,59 +275,90 @@ function download() {
 }
 </script>
 <template>
-  <div class="stack">
-    <div class="toolbar">
-      <div class="segmented">
-        <button
-          v-for="(name, k) in categories"
-          :key="k"
-          :class="{ active: category === k }"
-          @click="page(k)"
-        >
-          {{ name }}
-        </button>
-      </div>
-      <div class="row wrap">
-        <button
-          class="secondary"
-          aria-haspopup="dialog"
-          @click="pending = { ...filters, target, scope }"
-        >
-          <SlidersHorizontal />筛选{{ filterCount ? " · " + filterCount : "" }}
-        </button>
-        <button v-if="filterCount" class="link" @click="reset">清空筛选</button>
-        <button
-          class="secondary"
-          @click="step = 'export'"
-          :disabled="!data || !totals.requests || loading"
-        >
-          <Download />导出
-        </button>
-        <button class="icon" aria-label="刷新统计" @click="reload(true)">
-          <RefreshCw />
-        </button>
-      </div>
-    </div>
-    <section class="card stack">
+  <div class="stack usage-layout">
+    <section class="card stack usage-filters">
       <div class="toolbar">
-        <div class="row report-date">
-          <input type="date" aria-label="开始日期" v-model="start" /><small
-            >至</small
-          ><input type="date" aria-label="截止日期" v-model="end" />
+        <div v-rail class="segmented" role="group" aria-label="用量分类">
+          <UiButton
+            v-for="(name, k) in categories"
+            :key="k"
+            :class="{ active: category === k }"
+            :aria-pressed="category === k"
+            @click="page(k)"
+          >
+            {{ name }}
+          </UiButton>
         </div>
         <div class="row wrap">
-          <button
-            class="link"
-            v-for="(name, n) in ['今天', '近 7 天', '近 30 天']"
-            :key="name"
-            @click="
-              end = day();
-              start = shift(end, -[0, 6, 29][n]);
-            "
+          <UiButton
+            class="secondary"
+            aria-haspopup="dialog"
+            @click="pending = { ...filters, target, scope }"
           >
-            {{ name }}</button><small>{{ zoneName() }}</small>
+            <SlidersHorizontal />筛选{{
+              filterCount ? " · " + filterCount : ""
+            }}
+          </UiButton>
+          <UiButton v-if="filterCount" class="link" @click="reset"
+            >清空筛选</UiButton
+          >
+          <UiButton
+            class="secondary"
+            @click="step = 'export'"
+            :disabled="!data || !totals.requests || loading"
+          >
+            <Download />导出
+          </UiButton>
+          <UiButton class="icon" aria-label="刷新统计" @click="reload(true)">
+            <RefreshCw />
+          </UiButton>
         </div>
       </div>
+      <div class="toolbar time-filter">
+        <div class="row report-date">
+          <UiDate type="date" aria-label="开始日期" v-model="start" /><small
+            >至</small
+          ><UiDate type="date" aria-label="截止日期" v-model="end" />
+        </div>
+        <div class="row wrap range-picker">
+          <div class="segmented" v-rail role="group" aria-label="统计时段">
+            <UiButton
+              v-for="n in periods"
+              :key="n"
+              :aria-pressed="end === day() && start === shift(end, 1 - n)"
+              @click="
+                end = day();
+                start = shift(end, 1 - n);
+              "
+              >{{ n === 1 ? "今天" : "近 " + n + " 天" }}</UiButton
+            >
+          </div>
+          <small>{{ zoneName() }}</small>
+        </div>
+      </div>
+      <div v-if="filterCount" class="row wrap chips">
+        <span class="badge brand" v-if="filters.module">{{
+          modules[filters.module] || filters.module
+        }}</span>
+        <span class="badge brand" v-if="filters.model">{{
+          filters.model
+        }}</span>
+        <span class="badge brand" v-if="filters.state">{{
+          status[filters.state] || filters.state
+        }}</span>
+        <span class="badge brand" v-if="filters.failure">仅失败</span>
+        <span class="badge brand" v-if="target"
+          >已限定{{
+            scope === "audience_id"
+              ? "群聊"
+              : scope === "person_id"
+                ? "用户"
+                : "会话"
+          }}</span
+        >
+      </div>
+    </section>
+    <section class="stack usage-results">
       <Feedback
         v-if="!data || error"
         :error="error"
@@ -313,182 +366,203 @@ function download() {
         @retry="reload"
       />
       <template v-else>
-        <div class="stats-strip usage-stats">
-          <div v-for="[label, num, detail] in metrics" :key="label">
-            <small>{{ label }}</small><strong>{{ num }}</strong
-            ><small v-if="detail">{{ detail }}</small>
-          </div>
+        <div class="usage-stats">
+          <MetricCard
+            v-for="([label, num, detail], i) in metrics"
+            :key="label"
+            v-bind="metricMarks[i]"
+            :label="label"
+            :value="num"
+            ><small>{{ detail }}</small></MetricCard
+          >
         </div>
-        <div class="row between wrap" v-if="category !== 'host'">
-          <span>当前限额 · {{ summary }}</span
-          ><button class="link" @click="go('limits')">
-            管理限额<ChevronRight />
-          </button>
-        </div>
-        <template v-if="totals.requests">
-          <h3 class="row">
-            Token 趋势
-            <HelpTip
-              label="用量统计范围"
-              :text="
-                category === 'host'
-                  ? '普通聊天中服务商已上报的实际用量。'
-                  : '服务商已上报的实际用量。缓存属于相应输入或输出总量。'
-              "
-            />
-          </h3>
-          <UsageTrend :rows="trend" :start="start" :end="end" />
-          <section v-if="data.services?.length" class="stack tight">
-            <div class="row between">
-              <h3>按服务与模型统计</h3>
-              <small>{{ data.services.length }} 项</small>
-            </div>
-            <div class="service-table">
-              <table>
-                <thead>
-                  <tr>
-                    <th>服务 / 模型</th>
-                    <th>调用</th>
-                    <th>实际输入</th>
-                    <th>输入缓存</th>
-                    <th>实际输出</th>
-                    <th>输出缓存</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="(item, i) in data.services" :key="i">
-                    <td>
-                      <b>{{ item.model || "未识别模型" }}</b><small>{{
-                        item.provider_id || "未识别服务"
-                      }}</small>
-                    </td>
-                    <td>{{ amount(item.calls) }}</td>
-                    <td>{{ amount(item.input) }}</td>
-                    <td>
-                      {{ item.cached == null ? "未上报" : amount(item.cached) }}
-                    </td>
-                    <td>{{ amount(item.output) }}</td>
-                    <td>
-                      {{
-                        item.output_cached == null
-                          ? "未上报"
-                          : amount(item.output_cached)
-                      }}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </section>
-          <div class="callout warn row between wrap" v-if="totals.missing">
-            <span>{{ totals.missing }} 条请求缺少用量</span
-            ><button class="link" @click="filters.state = 'unknown'">
-              查看明细<ChevronRight />
-            </button>
+        <section class="card stack usage-trend">
+          <div class="row between wrap" v-if="category !== 'host'">
+            <span>当前限额 · {{ summary }}</span
+            ><UiButton class="link" @click="go('limits')">
+              管理限额<ChevronRight />
+            </UiButton>
           </div>
-        </template>
-        <Feedback
-          v-else
-          empty="这个范围没有请求"
-          description="可切换统计类型、调整日期或清空筛选。"
-          ><button class="link" @click="go('models')">
-            查看服务商<ChevronRight /></button
-        ></Feedback>
-        <DialogRow
-          id="cache"
-          :auto-open="state.args.focus === 'cache'"
-          title="缓存、耗时与费用"
-          :summary="'缓存读取 ' + amount(totals.cached)"
-          wide
-        >
-          <div class="fields wide">
-            <div>
-              <div class="fact">
-                <span
-                  >缓存读取<HelpTip
-                    label="缓存读取率"
-                    text="读取率仅统计有缓存明细的输入。长输入从 1,024 Token 起算。" /></span
-                ><b>{{ amount(totals.cached) }}</b>
-              </div>
-              <div class="fact">
-                已知未命中<b>{{ amount(totals.uncached) }}</b>
-              </div>
-              <div class="fact">
-                含缓存明细的输入占比<b>{{ percent(totals.coverage) }}</b>
-              </div>
-              <div class="fact">
-                零命中 / 其中长输入<b
-                  >{{ amount(totals.zero_hits) }} /
-                  {{ amount(totals.long_zero) }}</b
-                >
-              </div>
-              <div class="fact">
-                未上报 / 不支持<b
-                  >{{
-                    amount(
-                      (totals.missing_cache || 0) - (totals.unsupported || 0),
-                    )
-                  }}
-                  / {{ amount(totals.unsupported) }}</b
-                >
-              </div>
+          <template v-if="totals.requests">
+            <h2 class="row">
+              <ChartSpline class="accent" />
+              Token 趋势
+              <HelpTip
+                label="用量统计范围"
+                :text="
+                  category === 'host'
+                    ? '普通聊天中服务商已上报的实际用量。'
+                    : '服务商已上报的实际用量。缓存属于相应输入或输出总量。'
+                "
+              />
+            </h2>
+            <UsageTrend :rows="trend" :start="start" :end="end" />
+            <div class="callout warn row between wrap" v-if="totals.missing">
+              <span>{{ totals.missing }} 条请求缺少用量</span
+              ><UiButton class="link" @click="filters.state = 'unknown'">
+                查看明细<ChevronRight />
+              </UiButton>
             </div>
-            <div>
-              <div class="fact">
-                推理 Token<b>{{ amount(totals.reasoning) }}</b>
-              </div>
-              <div class="fact">
-                缓存写入<b>{{ amount(totals.cache_write) }}</b>
-              </div>
-              <div class="fact">
-                <span
-                  >延迟 P95<HelpTip
-                    label="延迟 P95"
-                    text="按最近最多 1,000 条已报告样本计算。95% 的请求耗时不超过该数值。" /></span
-                ><b>{{ amount(totals.p95) }} ms</b>
-              </div>
-              <div class="fact">
-                失败请求<b>{{ amount(totals.failures) }}</b>
-              </div>
-              <div class="fact">
-                已取消<b>{{ amount(totals.cancelled) }}</b>
-              </div>
-              <div class="fact">
-                已定价 {{ totals.priced }} 次<b>{{ cost(totals.cost) }}</b>
-              </div>
-            </div>
-          </div>
-          <h3>
-            提示词发生变化的位置<HelpTip
-              label="前缀变化统计范围"
-              text="对比当前角色最近 15 分钟内获授权的普通聊天。按模型和会话分别统计，独立于日期筛选。"
-            />
-          </h3>
-          <div class="fields" v-if="Object.keys(data.prefix || {}).length">
-            <div class="fact" v-for="(title, key) in changes" :key="key">
-              {{ title }}<b>{{ data.prefix[key] || 0 }} 次</b>
-            </div>
-          </div>
-          <p v-else class="muted">
-            暂无可比的相邻请求。<button
-              class="link"
-              @click="go('privacy', { focus: 'feature-fingerprints' })"
+          </template>
+          <Feedback
+            v-else
+            empty="这个范围没有请求"
+            description="可切换统计类型、调整日期或清空筛选。"
+            ><UiButton class="link" @click="go('models')">
+              查看服务商<ChevronRight /></UiButton
+          ></Feedback>
+        </section>
+        <section class="card stack model-list">
+          <div class="row between wrap">
+            <h2 id="service-usage-title" tabindex="-1" class="row">
+              <Cpu />按服务与模型统计
+            </h2>
+            <small v-if="data.services?.length"
+              >{{ data.services.length }} 项 · Token</small
             >
-              前缀变化诊断<ChevronRight />
-            </button>
+          </div>
+          <p v-if="!data.services?.length" class="muted">
+            这个范围内暂无模型调用，产生用量后会按服务和模型汇总。
           </p>
-        </DialogRow>
+          <div v-else class="service-grid">
+            <article
+              v-for="(item, i) in data.services"
+              :key="i"
+              class="service"
+            >
+              <header class="row between">
+                <div class="grow">
+                  <h3>{{ item.model || "未识别模型" }}</h3>
+                  <small>{{ item.provider_id || "未识别服务" }}</small>
+                </div>
+                <span class="badge">{{ amount(item.calls) }} 次调用</span>
+              </header>
+              <dl>
+                <div>
+                  <dt>实际输入</dt>
+                  <dd>{{ amount(item.input) }}</dd>
+                </div>
+                <div>
+                  <dt>实际输出</dt>
+                  <dd>{{ amount(item.output) }}</dd>
+                </div>
+                <div>
+                  <dt>输入缓存</dt>
+                  <dd>
+                    {{ item.cached == null ? "未上报" : amount(item.cached) }}
+                  </dd>
+                </div>
+                <div>
+                  <dt>输出缓存</dt>
+                  <dd>
+                    {{
+                      item.output_cached == null
+                        ? "未上报"
+                        : amount(item.output_cached)
+                    }}
+                  </dd>
+                </div>
+              </dl>
+            </article>
+          </div>
+        </section>
+        <section class="card cache-meta">
+          <DialogRow
+            id="cache"
+            :auto-open="state.args.focus === 'cache'"
+            title="缓存、耗时与费用"
+            :summary="'缓存读取 ' + amount(totals.cached)"
+            wide
+          >
+            <div class="fields wide">
+              <div>
+                <div class="fact">
+                  <span
+                    >缓存读取<HelpTip
+                      label="缓存读取率"
+                      text="读取率仅统计有缓存明细的输入。长输入从 1,024 Token 起算。" /></span
+                  ><b>{{ amount(totals.cached) }}</b>
+                </div>
+                <div class="fact">
+                  已知未命中<b>{{ amount(totals.uncached) }}</b>
+                </div>
+                <div class="fact">
+                  含缓存明细的输入占比<b>{{ percent(totals.coverage) }}</b>
+                </div>
+                <div class="fact">
+                  零命中 / 其中长输入<b
+                    >{{ amount(totals.zero_hits) }} /
+                    {{ amount(totals.long_zero) }}</b
+                  >
+                </div>
+                <div class="fact">
+                  未上报 / 不支持<b
+                    >{{
+                      amount(
+                        (totals.missing_cache || 0) - (totals.unsupported || 0),
+                      )
+                    }}
+                    / {{ amount(totals.unsupported) }}</b
+                  >
+                </div>
+              </div>
+              <div>
+                <div class="fact">
+                  推理 Token<b>{{ amount(totals.reasoning) }}</b>
+                </div>
+                <div class="fact">
+                  缓存写入<b>{{ amount(totals.cache_write) }}</b>
+                </div>
+                <div class="fact">
+                  <span
+                    >延迟 P95<HelpTip
+                      label="延迟 P95"
+                      text="按最近最多 1,000 条已报告样本计算。95% 的请求耗时不超过该数值。" /></span
+                  ><b>{{ amount(totals.p95) }} ms</b>
+                </div>
+                <div class="fact">
+                  失败请求<b>{{ amount(totals.failures) }}</b>
+                </div>
+                <div class="fact">
+                  已取消<b>{{ amount(totals.cancelled) }}</b>
+                </div>
+                <div class="fact">
+                  已定价 {{ totals.priced }} 次<b>{{ cost(totals.cost) }}</b>
+                </div>
+              </div>
+            </div>
+            <h2>
+              提示词发生变化的位置<HelpTip
+                label="前缀变化统计范围"
+                text="对比当前角色最近 15 分钟内获授权的普通聊天。按模型和会话分别统计，独立于日期筛选。"
+              />
+            </h2>
+            <div class="fields" v-if="Object.keys(data.prefix || {}).length">
+              <div class="fact" v-for="(title, key) in changes" :key="key">
+                {{ title }}<b>{{ data.prefix[key] || 0 }} 次</b>
+              </div>
+            </div>
+            <p v-else class="muted">
+              暂无可比的相邻请求。<UiButton
+                class="link"
+                @click="go('privacy', { focus: 'feature-fingerprints' })"
+              >
+                前缀变化诊断<ChevronRight />
+              </UiButton>
+            </p>
+          </DialogRow>
+        </section>
       </template>
     </section>
     <section v-if="rows.length" class="card stack">
       <div class="row between">
-        <h2>请求明细</h2>
-        <button class="link" @click="go('limits')">
+        <h2 class="row"><History />请求明细</h2>
+        <UiButton class="link" @click="go('limits')">
           查看限额<ChevronRight />
-        </button>
+        </UiButton>
       </div>
       <div class="compact-list">
-        <button
+        <UiButton
           v-for="r in rows"
           :key="r.id"
           class="row full usage-row"
@@ -511,14 +585,29 @@ function download() {
             </p>
           </div>
           <span
-            :class="['badge', tint(r.error === 'cancelled' ? 'cancelled' : r.error ? 'failed' : r.state)]"
+            :class="[
+              'badge',
+              tint(
+                r.error === 'cancelled'
+                  ? 'cancelled'
+                  : r.error
+                    ? 'failed'
+                    : r.state,
+              ),
+            ]"
             :title="r.error ? errors[r.error] : undefined"
-          >{{ requestStatus(r) }}</span>
-        </button>
+            >{{ requestStatus(r) }}</span
+          >
+        </UiButton>
       </div>
-      <button v-if="cursor" class="soft" @click="more" :disabled="!!state.busy">
+      <UiButton
+        v-if="cursor"
+        class="soft"
+        @click="more"
+        :disabled="!!state.busy"
+      >
         加载更多
-      </button>
+      </UiButton>
     </section>
   </div>
   <Sheet v-if="pending" center title="筛选用量" @close="pending = undefined">
@@ -530,7 +619,7 @@ function download() {
           :options="{ '': '全部模块', ...modules }"
       /></label>
       <label class="field"
-        >模型名称<input
+        >模型名称<UiInput
           v-model.trim="pending.model"
           maxlength="120"
           placeholder="输入完整模型名称"
@@ -577,20 +666,23 @@ function download() {
       /></label>
       <div class="row between">
         <label class="check"
-          ><input type="checkbox" v-model="pending.failure" />仅失败请求</label
+          ><UiInput
+            type="checkbox"
+            v-model="pending.failure"
+          />仅失败请求</label
         >
       </div>
     </div>
     <template #footer>
-      <button
+      <UiButton
         class="link"
         @click="pending = { ...emptyFilters, target: '', scope: 'contact_id' }"
       >
         清空条件
-      </button>
+      </UiButton>
       <span class="grow" />
-      <button class="secondary" @click="pending = undefined">取消</button>
-      <button class="primary" @click="applyFilters">应用筛选</button>
+      <UiButton class="secondary" @click="pending = undefined">取消</UiButton>
+      <UiButton class="primary" @click="applyFilters">应用筛选</UiButton>
     </template>
   </Sheet>
   <Sheet
@@ -620,7 +712,10 @@ function download() {
         </p>
         <small>编号 {{ chosen.id }}</small>
       </div>
-      <p :class="['callout', chosen.error === 'cancelled' ? '' : 'bad']" v-if="chosen.error">
+      <p
+        :class="['callout', chosen.error === 'cancelled' ? '' : 'bad']"
+        v-if="chosen.error"
+      >
         {{
           errors[chosen.error] ||
           (/^http_[345]\d\d$/.test(chosen.error)
@@ -646,23 +741,26 @@ function download() {
           请以服务商账单为准。结算后不能再次修改。确认未计费时才可释放预留。
         </p>
         <label class="check"
-          ><input
+          ><UiInput
             type="checkbox"
             v-model="actual.release"
           />已核实未计费，释放本次预留</label
         >
         <div class="fields" v-if="!actual.release">
           <label class="field"
-            >输入总量<input v-model.number="actual.input" type="number" min="0"
+            >输入总量<UiInput
+              v-model.number="actual.input"
+              type="number"
+              min="0"
           /></label>
           <label class="field"
-            >已知输出<input
+            >已知输出<UiInput
               v-model.number="actual.output"
               type="number"
               min="0"
           /></label>
           <label class="field"
-            >其中缓存读取<input
+            >其中缓存读取<UiInput
               v-model.number="actual.cached"
               type="number"
               min="0"
@@ -672,28 +770,28 @@ function download() {
       </template>
     </template>
     <template #footer>
-      <button
+      <UiButton
         class="secondary"
         @click="step === 'reconcile' ? (step = 'detail') : (step = '')"
       >
         返回
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-if="step === 'export'"
         class="primary"
         :disabled="!!state.busy"
         @click="download"
       >
         确认导出
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-else-if="step === 'detail' && chosen?.state === 'unknown'"
         class="primary"
         @click="step = 'reconcile'"
       >
         <ClipboardCheck />人工对账
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-else-if="step === 'reconcile'"
         class="primary"
         @click="save"
@@ -705,56 +803,173 @@ function download() {
         "
       >
         <Check />确认结算
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>
 <style scoped>
+.usage-layout {
+  container: report / inline-size;
+}
+.usage-layout,
+.usage-results {
+  gap: var(--gap);
+}
+.usage-filters {
+  padding-block: 18px;
+  gap: 15px;
+}
+.usage-filters .segmented {
+  min-width: 0;
+}
+.usage-filters .segmented button {
+  font-size: 13px;
+  padding-inline: 13px;
+}
+.usage-filters .secondary {
+  min-height: 36px;
+  padding: 7px 13px;
+}
+.usage-filters .chips span {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .report-date {
   max-width: 100%;
-  gap: 8px;
+  gap: 9px;
 }
-.report-date input {
-  width: 151px;
+.report-date .ui-date {
+  width: 156px;
   flex: 1;
-  max-width: 100%;
 }
-.service-table {
-  overflow-x: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+.usage-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(12px, 1.6cqi, 20px);
 }
-.service-table table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.service-table th,
-.service-table td {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-}
-.service-table th {
-  color: var(--muted);
-  font-size: 0.8rem;
-  font-weight: 500;
+.usage-trend > .row:first-child:not(h2) {
+  padding: 8px 14px;
   background: var(--subtle);
+  border-radius: 15px;
+  font-size: 13px;
 }
-.service-table th:first-child,
-.service-table td:first-child {
-  text-align: left;
+.usage-trend .link {
+  min-height: 26px;
 }
-.service-table td:first-child small {
-  display: block;
-  margin-top: 4px;
-  max-width: 260px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.usage-layout h2 svg {
+  width: 19px;
+  height: 19px;
+  color: var(--brand);
 }
-.service-table tr:last-child td {
-  border-bottom: none;
+.service-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+  gap: 12px;
+}
+.service {
+  background: var(--subtle);
+  border-radius: 16px;
+  padding: 16px 18px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 154px;
+}
+.service .badge {
+  font-weight: 600;
+  color: var(--brand);
+  background: var(--surface);
+  max-width: 42%;
+  white-space: normal;
+}
+.service h3 {
+  font-size: 15px;
+}
+.service dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(107px, 45%), 1fr));
+  margin: 14px 0 0;
+  gap: 10px;
+}
+.service dd {
+  font-size: 16px;
+  font-weight: 620;
+  margin: 1px 0 0;
+}
+.service dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+.cache-meta {
+  padding-block: 10px;
+}
+@container report (width < 906px) {
+  .usage-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container report (width < 690px) {
+  .usage-filters {
+    padding: 14px;
+    gap: 10px;
+  }
+  .usage-filters .segmented {
+    width: 100%;
+    display: flex;
+  }
+  .usage-filters .segmented button {
+    padding-inline: 5px;
+    font-size: 12px;
+  }
+  .usage-filters .toolbar {
+    gap: 10px;
+  }
+  .usage-filters .toolbar > .row,
+  .report-date {
+    width: 100%;
+  }
+  .usage-filters .toolbar .row {
+    justify-content: flex-end;
+  }
+  .range-picker {
+    flex-direction: row;
+    align-items: center;
+  }
+  .range-picker small {
+    width: 100%;
+  }
+  .report-date .ui-date {
+    min-width: 0;
+  }
+  .usage-trend > .row:first-child:not(h2) {
+    gap: 6px;
+    align-items: center;
+  }
+  .report-date :deep(input.ui-input[type="text"]) {
+    padding-inline: 8px 27px;
+    font-size: 12px;
+  }
+  .usage-filters .toolbar .secondary {
+    font-size: 13px;
+    padding-inline: 10px;
+  }
+  .service {
+    padding: 13px;
+  }
+}
+@container report (width < 340px) {
+  .usage-filters .segmented button {
+    font-size: 11px;
+    padding-inline: 3px;
+  }
+  .report-date {
+    flex-wrap: wrap;
+  }
+  .report-date .ui-date {
+    flex-basis: 100%;
+  }
+  .report-date small {
+    display: none;
+  }
 }
 .usage-row {
   text-align: left;
@@ -765,22 +980,7 @@ function download() {
 .usage-row p {
   font-size: 13px;
 }
-.usage-stats strong {
-  font-size: clamp(16px, 1.7vw, 24px);
-}
 @media (max-width: 580px) {
-  .usage-stats {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 15px;
-  }
-  .usage-stats > div:nth-child(odd) {
-    border: 0;
-  }
-  .report-date input {
-    padding-inline: 5px;
-    font-size: 13px;
-  }
   .usage-row {
     font-size: 13px;
     gap: 8px;

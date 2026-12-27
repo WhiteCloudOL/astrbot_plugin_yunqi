@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { ChevronRight, MessageCircle, MessagesSquare } from "@lucide/vue";
+import { platformNames } from "../platforms";
 import { usePlatformAvatar } from "../directory";
 import { current, go, type Row } from "../state";
 import Avatar from "./Avatar.vue";
@@ -13,11 +14,9 @@ const channel = computed(() =>
     (c) => c.adapter === props.item.label && c.online,
   ),
 );
-const types: Record<string, string> = {
-  aiocqhttp: "QQ · OneBot",
-  qq_official: "QQ 官方机器人",
-  qq_official_webhook: "QQ 官方机器人",
-};
+const enabled = computed(() =>
+  current.value?.enabled_platforms?.includes(props.item.label),
+);
 const errors: Record<string, string> = {
   identity: "消息未匹配当前登录账号",
   persona: "当前会话未指定有效人设",
@@ -34,25 +33,42 @@ const errors: Record<string, string> = {
     <div class="platform-details">
       <strong class="truncate">{{ title }}</strong>
       <small class="truncate"
-        >{{ types[item.name] || item.name
+        >{{ platformNames[item.name] || item.name
         }}{{ platform.nickname ? " · " + item.label : "" }}</small
       >
     </div>
-    <div class="connection">
-      <span :class="['signal', { online: item.account }]">{{
-        item.account ? "已连接" : "未连接"
-      }}</span><HelpTip
-        v-if="item.last && errors[item.last]"
-        :text="errors[item.last]"
-      />
+    <div class="role-connection">
+      <div class="connection">
+        <span :class="['signal', { online: item.account }]">{{
+          item.account ? "已连接" : "未连接"
+        }}</span><HelpTip
+          v-if="item.last && errors[item.last]"
+          :text="errors[item.last]"
+        />
+      </div>
+      <small
+        v-if="current?.bound_adapter && current.bound_adapter !== item.label"
+        >其他实例</small
+      >
+      <UiButton
+        class="instance-state"
+        v-else-if="current && ['active', 'paused'].includes(current.state)"
+        :class="{ enabled }"
+        @click="go('platforms')"
+        :aria-label="
+          (enabled ? '角色已开启' : '角色未开启') + ' · 管理平台 ' + item.label
+        "
+      >
+        {{ enabled ? "角色已开启" : "角色未开启" }}
+      </UiButton>
     </div>
-    <button
+    <UiButton
       v-if="channel"
       class="link"
       @click="go('people', { adapter: item.label })"
     >
       {{ channel.sessions }} 个会话<ChevronRight />
-    </button>
+    </UiButton>
     <small v-else>无会话</small>
   </div>
 </template>
@@ -88,6 +104,28 @@ const errors: Record<string, string> = {
 .platform-item .link {
   font-size: 0.9rem;
 }
+.role-connection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.instance-state {
+  font-size: 12px;
+  padding: 4px 9px;
+  border-radius: 99px;
+  background: var(--subtle);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.instance-state.enabled {
+  background: var(--mint);
+  color: var(--ok);
+}
+.instance-state:hover {
+  background: var(--soft);
+  color: var(--accent);
+}
 .signal,
 .connection {
   display: inline-flex;
@@ -107,12 +145,14 @@ const errors: Record<string, string> = {
 .signal.online {
   color: var(--ok);
 }
-@container platform (max-width:455px) {
+@container platform (max-width:574px) {
   .platform-item {
     grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 6px 10px;
   }
-  .connection {
+  .role-connection {
+    flex-direction: column;
+    justify-self: end;
     grid-column: 3;
     grid-row: 1;
   }

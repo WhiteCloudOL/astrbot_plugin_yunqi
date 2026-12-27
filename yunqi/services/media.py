@@ -179,24 +179,58 @@ def store_image(
     return info
 
 
-def allowed(c: DB, w: str, purpose: str) -> WorldConfig:
-    """Apply top-level privacy controls before returning a role's validated settings."""
-    _, cfg = settings(c, w)
+def allowed(
+    c: DB, w: str, purpose: str, *, adapter: str = "", cfg: WorldConfig | None = None
+) -> WorldConfig:
+    """Check the operation against the verified route or its resolved conversation policy."""
+    if cfg is None:
+        _, cfg = settings(c, w, adapter=adapter)
     if purpose == "draw":
         return cfg
     if purpose in cfg.denied or purpose in unpack(
         value(c, "SELECT permits FROM control WHERE id=1")
     ).get("deny", []):
-        raise Problem("该操作被全局或角色限制禁止。", 403)
+        raise Problem("当前设置范围不允许此操作。", 403)
     return cfg
 
 
-def space_cover_allowed(c: DB, w: str, event: Row | None) -> bool:
+def space_settings(c: DB, w: str, account: str | None = None) -> tuple[Row, WorldConfig]:
+    """Resolve the posting account before reading its inherited platform preferences.
+
+    Args:
+        c: Current transaction.
+        w: Role owning the publication.
+        account: Explicit draft account, or the role's selected login if omitted.
+
+    Returns:
+        Runtime state and the configuration of the account's actual adapter.
+
+    Raises:
+        Problem: No active publishing route matches the account.
+    """
+    if account is None:
+        account = value(
+            c,
+            "SELECT json_extract(settings,'$.creative.space_account') FROM world_settings WHERE world_id=?",
+            (w,),
+        )
+    if account:
+        for route in publication_routes(c, w, None):
+            if Target.from_row(route).key == account:
+                return settings(c, w, adapter=route["adapter"])
+    raise Problem("请选择已关联当前角色的 AiocqHttp 空间账号。", 409)
+
+
+def space_cover_allowed(
+    c: DB, w: str, event: Row | None, *, cfg: WorldConfig | None = None
+) -> bool:
     """Check whether an independent space publication can use a generated cover."""
     if not event or event["status"] != "finished" or event["visibility"] != "public":
         return False
     try:
-        cfg = allowed(c, w, "publish")
+        if cfg is None:
+            _, cfg = space_settings(c, w)
+        allowed(c, w, "publish", cfg=cfg)
     except Problem:
         return False
     policy = cfg.creative
@@ -247,6 +281,7 @@ def save_asset(
     file: Row | None = None,
     source: str = "upload",
     scene: Row | None = None,
+    adapter: str = "",
 ) -> str:
     """Changing asset metadata revokes all outstanding approvals for its previous revision."""
     if a.contact and a.visibility in ("public", "character"):
@@ -264,11 +299,11 @@ def save_asset(
         ):
             raise Problem("可见范围超过来源活动。")
     if a.visibility == "public":
-        allowed(c, w, "publish")
+        allowed(c, w, "publish", adapter=adapter)
         if SENSITIVE.search(a.title + a.description):
             raise Problem("公开素材不能包含敏感资料。")
     if a.reference:
-        allowed(c, w, "reference")
+        allowed(c, w, "reference", adapter=adapter, cfg=ctx.config if a.contact else None)
     meta = {"description": a.description, "reference": a.reference, "favorite": a.favorite}
     if a.id:
         old = asset(c, w, a.id, now)
@@ -473,20 +508,29 @@ def _mentions_role(c: DB, w: str, cfg: WorldConfig, d: Drawing, origin: str) -> 
 
 
 def scene(
-    c: DB, w: str, d: Drawing, now: int, *, origin: str = "manual", timed: bool = False
+    c: DB,
+    w: str,
+    d: Drawing,
+    now: int,
+    *,
+    origin: str = "manual",
+    timed: bool = False,
+    adapter: str = "",
 ) -> Row:
     """Build a reproducible image brief from explicitly approved sources."""
     from ..adapters.images import config as drawing_config
 
-    cfg = allowed(c, w, "draw")
     if d.contact:
         ctx = access(c, w, d.contact, now)
         for purpose in ("record", "reference"):
             ctx.require(purpose)
+        cfg = ctx.config
+    else:
+        _, cfg = settings(c, w, adapter=adapter)
     if d.mask and not d.references:
         raise Problem("局部改图需要底图。")
     if d.references:
-        allowed(c, w, "reference")
+        allowed(c, w, "reference", cfg=cfg)
     event = None
     event_detail = {}
     if d.event:
@@ -500,7 +544,10 @@ def scene(
         origin == "automatic"
         and event
         and event["visibility"] == "public"
-        and (autonomous_art_allowed(c, w, event) or space_cover_allowed(c, w, event))
+        and (
+            autonomous_art_allowed(c, w, event)
+            or (adapter and space_cover_allowed(c, w, event))
+        )
     )
     max_refs = 4 if drawing_config(c, w)[1].multi else 1
     if len(d.references) > max_refs:
@@ -547,7 +594,7 @@ def scene(
         if len(matches) == 1:
             preset = matches[0]
     try:
-        allowed(c, w, "reference")
+        allowed(c, w, "reference", cfg=cfg)
         can_reference = True
     except Problem:
         can_reference = False
@@ -636,6 +683,7 @@ def public_source(
     *,
     extra_assets: Sequence[str] = (),
     qzone: bool = False,
+    adapter: str = "",
 ) -> Row:
     """Validate all public sources in one snapshot without joining personal data.
 
@@ -647,12 +695,13 @@ def public_source(
         now: Current Unix time.
         extra_assets: Ordered works following the cover.
         qzone: Enforce the combined normalized PNG budget for SnowLuma.
+        adapter: Verified platform of the publication, if applicable.
 
     Returns:
         Public model fields, source revisions and internal file references.
         Only the fields mapping is intended for language models.
     """
-    cfg = allowed(c, w, "publish")
+    cfg = allowed(c, w, "publish", adapter=adapter)
     voice = persona_context(
         cfg, limit=320, public=True, include={"voice", "personality", "social_style"}
     )
@@ -709,25 +758,25 @@ def public_source(
     }
 
 
-def publication_routes(c: DB, w: str, epoch: int) -> list[Row]:
+def publication_routes(c: DB, w: str, epoch: int | None) -> list[Row]:
     """Collect recent real sessions for each posting account in a binding epoch.
 
     Args:
         c: Current database snapshot.
         w: Role owning the draft.
-        epoch: Explicit binding revision to verify.
+        epoch: Binding revision to verify, or None to use the current revision.
 
     Returns:
         Internal login coordinates and up to eight recent origins per account.
     """
-    binding(c, w, epoch)
+    epoch = binding(c, w, epoch)["epoch"]
     return rows(
         c,
         """WITH choices AS (
         SELECT b.*,r.umo,coalesce(a.group_id,'') AS group_id,
                row_number() OVER(PARTITION BY b.platform,b.adapter,b.bot_account
                ORDER BY r.seen_at DESC,r.umo) AS priority
-        FROM routed_audience b JOIN route r USING(world_id,epoch,audience_id)
+        FROM enabled_audience b JOIN route r USING(world_id,epoch,audience_id)
         JOIN audience_endpoint e USING(world_id,audience_id)
         JOIN audience a ON a.world_id=b.world_id AND a.id=b.audience_id
         WHERE b.world_id=? AND b.epoch=? AND b.state='active'
@@ -837,6 +886,9 @@ def publication_material(
         now,
         extra_assets=[image["asset_id"] for image in extras],
         qzone=target == "qzone",
+        adapter=space_settings(c, w, row["publisher_key"])[0]["adapter"]
+        if target == "qzone"
+        else "",
     )
     for index, image in enumerate(extras, 2):
         if image["position"] != index:
@@ -857,16 +909,10 @@ def draft(c: DB, w: str, m: Moment, now: int) -> str:
     if m.visibility not in VISIBILITY[m.target]:
         raise Problem("所选平台不支持这个可见范围。")
     publisher_key = ""
+    adapter = ""
     if m.target != "wall":
-        b = binding(c, w)
-        accounts = {
-            Target.from_row(r).key
-            for r in publication_routes(c, w, b["epoch"])
-            if r["platform"] == "aiocqhttp"
-        }
         publisher_key = m.publisher_key
-        if not publisher_key or publisher_key not in accounts:
-            raise Problem("请选择当前角色的发布账号。")
+        adapter = space_settings(c, w, publisher_key)[0]["adapter"]
     if m.extra_assets and (
         m.target != "qzone"
         or not m.asset
@@ -885,6 +931,7 @@ def draft(c: DB, w: str, m: Moment, now: int) -> str:
             now,
             extra_assets=m.extra_assets,
             qzone=m.target == "qzone",
+            adapter=adapter,
         )
         extras = [(img["id"], img["revision"]) for img in source["files"][1:]]
     else:
@@ -1011,6 +1058,9 @@ def change_moment(
             (w, ident, revision, epoch),
         )
         if external:
+            from .creative import permitted_space
+
+            permitted_space(c, w, row, now)
             source = publication_material(c, w, row, now)
             if (approved["asset_version"], approved["event_version"]) != (
                 source["asset"],

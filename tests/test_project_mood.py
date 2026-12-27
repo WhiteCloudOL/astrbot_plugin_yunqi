@@ -5,12 +5,13 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Incoming, Target, pack, uid, zone
 from yunqi.domain.outputs import Outcome
 from yunqi.domain.policy import access
 from yunqi.jobs import leases
-from yunqi.services import air, bindings, conversation, life, people, project_mood
+from yunqi.services import air, conversation, life, people, project_mood
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, migrate
 
@@ -70,7 +71,7 @@ def _steps(
 
 def test_recent_completion_yields_to_explicit_mood_and_expires(tmp_path):
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
         first, second = _steps(c, w, recovery="complete")
         cue = project_mood.hint(c, w, NOW, public=True, event_id=second)
         assert "低落" in cue and "完成" in cue and "开心" in cue
@@ -100,14 +101,14 @@ def test_recent_completion_yields_to_explicit_mood_and_expires(tmp_path):
 )
 def test_a_delay_or_unrelated_result_does_not_imply_recovery(tmp_path, overrides):
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
         _steps(c, w, **overrides)
         assert not project_mood.hint(c, w, NOW, public=False)
 
 
 def test_group_cannot_use_character_setback_and_private_permission_is_live(tmp_path):
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
         _steps(c, w, visibility="character")
         private = people.ingest(
             c, Incoming(TARGET, "instance:FriendMessage:a", "a", "", "", "", uid(), NOW)
@@ -126,7 +127,7 @@ def test_group_cannot_use_character_setback_and_private_permission_is_live(tmp_p
 
 def test_chat_reserves_project_tone_for_the_role_and_rechecks_at_injection(tmp_path):
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
         _steps(c, w)
         prompts = Prompts()
         for text, expected in [
@@ -137,6 +138,7 @@ def test_chat_reserves_project_tone_for_the_role_and_rechecks_at_injection(tmp_p
             ("你好", False),
             ("群友小张今天心情怎么样", False),
             ("小张最近心情好吗？", False),
+            ("小张这几天情绪怎么样？", False),
             ("你现在心情好吗？", True),
         ]:
             msg = Incoming(
@@ -144,6 +146,11 @@ def test_chat_reserves_project_tone_for_the_role_and_rechecks_at_injection(tmp_p
             )
             turn = conversation.prepare(c, people.ingest(c, msg), msg, prompts)
             assert bool(turn.payload.get("project_mood")) is expected, text
+            if "小张" in text:
+                assert not {"calendar", "state", "role_preferences"}.intersection(
+                    turn.payload
+                )
+                assert all("分享分寸" not in line for line in turn.payload["style"])
             if "脚本" in text:
                 assert turn.stage == "task" and "calendar" not in turn.payload
         life.note(
@@ -164,7 +171,7 @@ async def test_air_rechecks_prior_step_before_using_a_queued_tone(tmp_path, monk
     try:
 
         def seed(c):
-            w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
+            w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 86400)
             c.execute(
                 "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
                 (pack({"rules": {"air": "natural"}}), w),

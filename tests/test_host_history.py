@@ -31,6 +31,18 @@ def test_recent_dialogue_uses_selected_scope_and_only_plain_authorized_messages(
                 },
                 {"message": {"role": "user", "content": "密码不要分享"}},
                 {
+                    "status": "cancelled",
+                    "message": {"role": "assistant", "content": "未投递"},
+                },
+                {"message": {"role": "user", "content": "插入资料", "_no_save": True}},
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "调用前言",
+                        "tool_calls": [{}],
+                    }
+                },
+                {
                     "message": {
                         "role": "assistant",
                         "content": [{"type": "think", "text": "private"}],
@@ -189,6 +201,9 @@ def test_proactive_delivery_appends_confirmed_assistant_content_once(tmp_path):
                 }
             ]
             assert (await db.conversation_store.read(unrelated)).messages == []
+            await new(origin, persona_id="role")
+            assert not await service.append_proactive(destination, "changed", "旧会话")
+            assert (await db.conversation_store.read(cid)).messages == snapshot.messages
             assert await service.proactive_destination(group, "role") is not None
             group_destination = await service.proactive_destination(group, "role")
             assert not group_destination.cid

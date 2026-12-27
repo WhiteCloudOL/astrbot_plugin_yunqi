@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..domain.core import Problem, Row, digest, normalize, uid, unpack
 from ..domain.decisions import Decision, assess, job_row, prior_progress
 from ..domain.policy import access, address
-from ..services import bindings
+from ..services import bindings, platforms
 from ..services.outreach import (
     close_occurrence,
     interrupt_replies,
@@ -36,7 +36,10 @@ def recover(c: DB, now: int) -> None:
     """Recover only unsubmitted independent jobs. Old transient rights cannot survive restart."""
     for item in rows(c, "SELECT world_id,job_id FROM outbox WHERE phase='intent'"):
         finish(c, item["world_id"], item["job_id"], "unknown", now)
-    for item in rows(c, "SELECT world_id FROM world_settings WHERE delivery=0"):
+    for item in rows(
+        c,
+        "SELECT world_id FROM world_settings WHERE world_id NOT IN (SELECT world_id FROM dispatch_enabled)",
+    ):
         stop_delivery(c, item["world_id"], now)
     c.execute("""UPDATE job SET state='reconfirm',worker_id=NULL,lease_until=NULL,revision=revision+1
       WHERE origin='yunjian' AND state IN ('ready','waiting','running','prepared')""")
@@ -61,6 +64,10 @@ def recover(c: DB, now: int) -> None:
     c.execute(
         "UPDATE draft SET state='unknown',revision=revision+1 WHERE state='publishing'"
     )
+    # A schema upgrade can close instances for the first time. Reconcile their
+    # outstanding work before a new selection can make any of it eligible.
+    for item in rows(c, "SELECT world_id FROM world_settings"):
+        platforms.retire(c, item["world_id"], now)
     c.execute("""INSERT INTO daily_usage SELECT world_id,local_day,category,module,model,count(*),0,0,0,0,count(*)
          FROM usage_request WHERE state='reserved' AND local_day IS NOT NULL
          GROUP BY world_id,local_day,category,module,model
@@ -86,7 +93,7 @@ def due(c: DB, now: int) -> list[tuple[str, str]]:
         JOIN candidate k ON k.world_id=j.world_id AND k.job_id=j.id
         JOIN job_binding b ON j.world_id=b.world_id AND j.id=b.job_id
         JOIN binding_head h ON b.world_id=h.world_id AND h.epoch=b.epoch
-        LEFT JOIN audience_endpoint d ON d.world_id=j.world_id AND d.audience_id=j.audience_id
+        JOIN enabled_audience d ON d.world_id=j.world_id AND d.audience_id=j.audience_id
         WHERE j.state IN ('ready','waiting') AND j.next_at<=? AND h.state='active'
         AND d.platform IS NOT 'webchat'
         AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.world_id=j.world_id AND o.job_id=j.id)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from calendar import monthrange
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from pydantic import model_validator
 
 from ..domain.core import (
+    FOREVER,
     Conflict,
     Problem,
     Row,
@@ -19,8 +21,8 @@ from ..domain.core import (
     unpack,
     zone,
 )
-from ..domain.decisions import OPEN, PRIORITY, Decision, job_row
-from ..domain.policy import SUPPORTED_CONTACTS, access
+from ..domain.decisions import OPEN, PRIORITY, Decision, assess, job_row
+from ..domain.policy import ENABLED_CONTACTS, access
 from ..domain.settings import Form, Kind, Line, Short, Stamp, Title
 from ..storage.database import DB, audit, changed, need, one, rows, value
 from .bindings import binding
@@ -109,29 +111,42 @@ def retire_followups(c: DB, now: int, world: str = "", jid: str = "") -> None:
         log(c, w, key, "reconfirm", now)
 
 
-def stop_delivery(c: DB, w: str, now: int) -> None:
+def stop_delivery(c: DB, w: str, now: int, *, closed_only: bool = False) -> None:
     """Close unsubmitted work without changing irreversible delivery records.
 
     Args:
         c: Transaction disabling this role or recovering its closed queue.
         w: Role whose outbound setting is off.
         now: Current UTC seconds.
+        closed_only: Limit changes to disabled conversations on a mixed platform.
     """
-    retire_followups(c, now, w)
+    if closed_only:
+        for job in rows(
+            c,
+            """SELECT j.id FROM job j JOIN conversation_layers l USING(world_id,audience_id)
+                      WHERE j.world_id=? AND j.origin='yunjian' AND l.delivery=0
+                        AND j.state IN ('ready','waiting','running')""",
+            (w,),
+        ):
+            retire_followups(c, now, w, job["id"])
+    else:
+        retire_followups(c, now, w)
     # Keep single-use authorization separate from ordinary arrangements.
     for item in rows(
         c,
         """UPDATE job SET state='cancelled',worker_id=NULL,lease_until=NULL,revision=revision+1
            WHERE world_id=? AND origin!='yunjian' AND state IN ('ready','waiting','running','prepared')
            AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.world_id=job.world_id AND o.job_id=job.id)
+           AND (?=0 OR EXISTS(SELECT 1 FROM conversation_layers l WHERE l.world_id=job.world_id
+                    AND l.audience_id=job.audience_id AND l.delivery=0))
            RETURNING id""",
-        (w,),
+        (w, closed_only),
     ):
         log(c, w, item["id"], "delivery_off", now)
     c.execute(
         """UPDATE share_intent SET decision='drop',reason='delivery_off',next_at=NULL
-           WHERE world_id=? AND next_at IS NOT NULL""",
-        (w,),
+           WHERE world_id=? AND next_at IS NOT NULL AND ?=0""",
+        (w, closed_only),
     )
     # A recurring consent remains revocable while the role is off. Only its
     # future calendar rule survives; no candidate from this period is reused.
@@ -139,9 +154,11 @@ def stop_delivery(c: DB, w: str, now: int) -> None:
         """UPDATE commitment SET state='cancelled',schedule_at=NULL,revision=revision+1
            WHERE world_id=? AND state IN ('active','proposed')
            AND NOT (kind='ritual' AND state='active' AND schedule_at IS NOT NULL)
+           AND (?=0 OR EXISTS(SELECT 1 FROM contact t JOIN conversation_layers l USING(world_id,audience_id)
+              WHERE t.world_id=commitment.world_id AND t.id=commitment.contact_id AND l.delivery=0))
            AND NOT EXISTS(SELECT 1 FROM candidate k JOIN outbox o USING(world_id,job_id)
              WHERE k.world_id=commitment.world_id AND k.commitment_id=commitment.id AND o.phase='intent')""",
-        (w,),
+        (w, closed_only),
     )
 
 
@@ -191,6 +208,8 @@ def create_job(
     """Create exactly one candidate per audience and business milestone, independently of copy."""
     b = binding(c, w)
     ctx = access(c, w, plan.contact, now)
+    if not ctx.contact["platform_enabled"]:
+        raise Problem("请先在设置中启用该会话对应的平台。", 409)
     if not ctx.settings["delivery"]:
         raise Problem("主动消息已关闭，请先在联系策略中开启。", 409)
     t = ctx.contact
@@ -337,28 +356,112 @@ def create_job(
 
 def next_occurrence(plan: Plan, now: int, tz: str) -> int | None:
     """Advance by local calendar dates, skipping missed days and nonexistent local times."""
-    if plan.repeat == "once":
+    if plan.repeat == "once" or now >= FOREVER:
         return None
     z = zone(tz)
-    first = datetime.fromtimestamp(plan.start, z)
-    today = datetime.fromtimestamp(max(plan.start, now), z).date()
-    for i in range(370):
-        day = today + timedelta(days=i)
+    # Windows' timestamp conversion stops before the scheduler's maximum date.
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    first = (epoch + timedelta(seconds=plan.start)).astimezone(z)
+    today = (epoch + timedelta(seconds=max(plan.start, now))).astimezone(z).date()
+    if plan.repeat == "yearly":
+        # February 29 may be eight years away across a non-leap century.
+        dates = (
+            first.date().replace(year=year)
+            for year in range(today.year, min(today.year + 9, datetime.max.year + 1))
+            if first.day <= monthrange(year, first.month)[1]
+        )
+    else:
+        span = min(370, (datetime.max.date() - today).days + 1)
+        dates = (today + timedelta(days=i) for i in range(span))
+    for day in dates:
         if plan.repeat == "weekly" and day.weekday() != first.weekday():
             continue
         if plan.repeat == "workday" and day.weekday() > 4:
             continue
-        if plan.repeat == "yearly" and (day.month, day.day) != (first.month, first.day):
-            continue
         date = datetime.combine(day, first.time(), z)
         stamp = int(date.timestamp())
+        if stamp + plan.end - plan.start > FOREVER:
+            return None
         if (
             stamp <= max(now, plan.start)
-            or datetime.fromtimestamp(stamp, z).time() != first.time()
+            or (epoch + timedelta(seconds=stamp)).astimezone(z).time() != first.time()
         ):
             continue
         return None if plan.until and stamp > plan.until else stamp
     return None
+
+
+def _same_arrangement(
+    c: DB,
+    w: str,
+    contact: str,
+    kind: str,
+    topic: str,
+    start: int,
+    event: str | None,
+    *,
+    editing: Row | None = None,
+) -> str:
+    """Check the current slot and, when moving a job, its immutable submission key."""
+    if event:
+        return ""
+    exclude = editing["id"] if editing else ""
+    normalized = normalize(topic)
+    for other in rows(
+        c,
+        """SELECT job_id,topic FROM candidate WHERE world_id=? AND contact_id=?
+            AND kind=? AND starts_at=? AND job_id<>? AND event_id IS NULL
+            AND commitment_id IS NOT NULL""",
+        (w, contact, kind, start, exclude),
+    ):
+        if normalize(other["topic"]) == normalized:
+            return other["job_id"]
+    if editing:
+        key = digest("arrangement", contact, kind, normalized, start)
+        return (
+            value(
+                c,
+                """SELECT id FROM job WHERE world_id=? AND audience_id=?
+            AND dedup_key=? AND id!=?""",
+                (w, editing["audience_id"], digest("subscription", key, kind), exclude),
+            )
+            or ""
+        )
+    return ""
+
+
+def advance_check(c: DB, j: Row, now: int, *, available: bool = True) -> Row:
+    """Preview the same current-slot checks that run when confirming an advance.
+
+    Args:
+        c: Consistent read snapshot or write transaction.
+        j: Current candidate and job projection.
+        now: Proposed start in UTC seconds.
+        available: Whether the host capability check passed.
+
+    Returns:
+        A dashboard decision with the first reason the move is blocked.
+    """
+    gate = assess(c, {**j, "starts_at": now}, now, available=available)
+    if (
+        gate.allowed
+        and j["commitment_id"]
+        and _same_arrangement(
+            c,
+            j["world_id"],
+            j["contact_id"],
+            j["kind"],
+            j["topic"],
+            now,
+            j["event_id"],
+            editing=j,
+        )
+    ):
+        return {
+            **Decision("already_planned", source="联系安排").view(),
+            "message": "同一时刻已有相同主题的安排。",
+        }
+    return gate.view()
 
 
 def arrange(
@@ -368,6 +471,8 @@ def arrange(
     if plan.kind == "group_reply":
         raise Problem("群内接话必须来自当前群话题。")
     ctx = access(c, w, plan.contact, now)
+    if not ctx.contact["platform_enabled"]:
+        raise Problem("请先在设置中启用该会话对应的平台。", 409)
     if not ctx.settings["delivery"]:
         raise Problem("主动消息已关闭，请先在联系策略中开启。", 409)
     if plan.end <= now:
@@ -388,9 +493,18 @@ def arrange(
         f"""SELECT j.id,j.state,j.expires_at,j.origin,k.commitment_id,m.details,m.state AS approval
          FROM candidate k JOIN job j ON k.world_id=j.world_id AND k.job_id=j.id
          LEFT JOIN commitment m ON m.world_id=k.world_id AND m.id=k.commitment_id
-         WHERE j.world_id=? AND k.contact_id=? AND (j.dedup_key=? OR (k.event_id=? AND ?!='')) AND {RESERVED}
+         WHERE j.world_id=? AND k.contact_id=? AND (j.dedup_key=? OR (k.event_id=? AND ?!='') OR j.id=?) AND {RESERVED}
          LIMIT 1""",
-        (w, plan.contact, digest("subscription", key, plan.kind), plan.event, plan.event),
+        (
+            w,
+            plan.contact,
+            digest("subscription", key, plan.kind),
+            plan.event,
+            plan.event,
+            _same_arrangement(
+                c, w, plan.contact, plan.kind, plan.topic, plan.start, plan.event
+            ),
+        ),
     )
     if existing:
         if (
@@ -445,9 +559,17 @@ def _following(c: DB, r: Row, now: int, *, resume: bool = False) -> None:
     start = r["schedule_at"]
     if (resume and start <= now) or start + p.end - p.start <= now:
         start = next_occurrence(p, now, details["zone"])
-    nxt = next_occurrence(p, start, details["zone"]) if start else None
-    if start:
+    nxt = None
+    state = "paused"
+    while start:
+        nxt = next_occurrence(p, start, details["zone"])
         occurrence = p.model_copy(update={"start": start, "end": start + p.end - p.start})
+        # One-offs can be created or edited before the next ritual is visible.
+        # Keep the following free slot visible for review and cancellation.
+        if _same_arrangement(c, r["world_id"], p.contact, p.kind, p.topic, start, p.event):
+            state = "skipped"
+            start = nxt
+            continue
         try:
             create_job(
                 c,
@@ -459,11 +581,14 @@ def _following(c: DB, r: Row, now: int, *, resume: bool = False) -> None:
                 commitment=r["id"],
                 reason="promised",
             )
+            state = "active"
         except Problem:
-            start = nxt = None
+            state = "paused"
+            nxt = None
+        break
     c.execute(
         "UPDATE commitment SET schedule_at=?,state=?,revision=revision+1 WHERE world_id=? AND id=?",
-        (nxt, "active" if start else "paused", r["world_id"], r["id"]),
+        (nxt, state, r["world_id"], r["id"]),
     )
 
 
@@ -498,7 +623,9 @@ def close_occurrence(c: DB, j: Row, state: str, now: int) -> None:
         and state not in ("cancelled", "revoked", "unknown")
     ):
         if value(
-            c, "SELECT delivery FROM world_settings WHERE world_id=?", (j["world_id"],)
+            c,
+            "SELECT delivery FROM conversation_layers WHERE world_id=? AND audience_id=?",
+            (j["world_id"], j["audience_id"]),
         ):
             _following(c, r, now)
         return
@@ -520,8 +647,8 @@ def rituals(c: DB, now: int, *, resume_world: str = "") -> None:
     for r in rows(
         c,
         f"""SELECT m.* FROM commitment m JOIN binding_head h ON h.world_id=m.world_id
-          JOIN world_settings s ON s.world_id=m.world_id AND s.delivery=1
-          JOIN {SUPPORTED_CONTACTS} t ON t.world_id=m.world_id AND t.id=m.contact_id
+          JOIN {ENABLED_CONTACTS} t ON t.world_id=m.world_id AND t.id=m.contact_id
+          JOIN conversation_layers s ON s.world_id=t.world_id AND s.audience_id=t.audience_id AND s.delivery=1
           WHERE m.state='active' AND m.schedule_at IS NOT NULL AND {due} AND h.state='active'
           AND NOT EXISTS(SELECT 1 FROM candidate k JOIN outbox o USING(world_id,job_id)
             WHERE k.world_id=m.world_id AND k.commitment_id=m.id AND o.phase='intent')
@@ -580,10 +707,14 @@ def change(
     start: int = 0,
     end: int = 0,
     asset: str = "",
+    kind: Kind | None = None,
+    topic: str = "",
+    approved_text: str = "",
+    confirm: bool = False,
     actor: str = "admin",
     owner: str = "",
 ) -> None:
-    """Apply cancellation, one-time skip, same-purpose rescheduling or material selection."""
+    """Edit a live arrangement or requeue one occurrence without sending it."""
     j = job_row(c, w, jid)
     if owner and j["contact_id"] != owner:
         raise Problem("只能修改本会话内自己的约定。", 403)
@@ -610,29 +741,93 @@ def change(
                 (SELECT job_id FROM candidate WHERE world_id=? AND commitment_id=?) AND state IN ('ready','running','waiting')""",
                 (w, w, j["commitment_id"]),
             )
-    elif action in ("reschedule", "asset"):
-        if not value(c, "SELECT delivery FROM world_settings WHERE world_id=?", (w,)):
+    elif action in ("reschedule", "asset", "edit", "advance"):
+        if not value(
+            c,
+            "SELECT delivery FROM conversation_layers WHERE world_id=? AND audience_id=?",
+            (w, j["audience_id"]),
+        ):
             raise Problem("主动消息已关闭，请先在联系策略中开启。", 409)
         if j["expires_at"] <= now:
             raise Problem("联系窗口已结束，不能再变更这项安排。")
+        if j["state"] == "running" or j["reason"] == "chat_takeover":
+            raise Conflict("这条安排正在处理，请稍后刷新。")
         if j["origin"] == "yunjian" or j["kind"] == "group_reply":
             raise Problem("该安排只能取消，请由本人在原会话重新发起。")
-        if action == "reschedule":
-            if start < now - 60 or end <= max(now, start) or end - start > 366 * 86400:
+        if action == "advance":
+            if not confirm or actor != "admin" or j["starts_at"] <= now:
+                raise Conflict("请先确认仍未到时的安排。")
+            gate = advance_check(c, j, now)
+            if not gate["allowed"]:
+                raise Conflict("暂时不能提前排入队列。" + gate["message"])
+            # Advance only this occurrence. Retain its business key, original
+            # end and the recurrence template. Dispatch still checks all gates.
+            c.execute(
+                "UPDATE candidate SET starts_at=? WHERE world_id=? AND job_id=?",
+                (now, w, jid),
+            )
+        elif action in ("reschedule", "edit"):
+            moved = start != j["starts_at"] or end != j["expires_at"]
+            if (
+                (start != j["starts_at"] and start < now - 60)
+                or end <= max(now, start)
+                or (moved and end - start > 366 * 86400)
+            ):
                 raise Problem("请检查联系时段。")
+            if action == "edit" and (not j["commitment_id"] or actor != "admin"):
+                raise Problem("只能编辑管理员新建的安排。", 403)
             if j["commitment_id"]:
                 item = need(
                     c,
-                    "SELECT details FROM commitment WHERE world_id=? AND id=?",
+                    "SELECT details,state,schedule_at FROM commitment WHERE world_id=? AND id=?",
                     (w, j["commitment_id"]),
                 )
+                if item["state"] != "active":
+                    raise Conflict("当前约定已改变，请刷新后查看。")
                 info = unpack(item["details"])
-                info["plan"].update(start=start, end=end)
+                if action == "edit":
+                    if info.get("source") != "admin" or not topic.strip() or not kind:
+                        raise Problem(
+                            "只能编辑已确认的管理安排，请填写联系类型和主题。", 403
+                        )
+                    if kind != j["kind"] and (
+                        kind.startswith("group")
+                        or j["kind"].startswith("group")
+                        or info["plan"]["repeat"] != "once"
+                    ):
+                        raise Problem("群消息与重复安排需保留原联系类型。")
+                    ctx = access(c, w, j["contact_id"], now)
+                    ctx.require("record")
+                    ctx.require("reference")
+                    ctx.require(kind)
+                    if ctx.contact["kind"] == "private":
+                        ctx.require("private")
+                    info["plan"].update(topic=topic, approved_text=approved_text, kind=kind)
+                # The current occurrence can have an earlier start than its
+                # recurrence template after a one-off advance.
+                if moved or info["plan"]["repeat"] == "once":
+                    info["plan"].update(start=start, end=end)
                 plan = Plan.model_validate(info["plan"])
+                if _same_arrangement(
+                    c, w, plan.contact, plan.kind, plan.topic, start, plan.event, editing=j
+                ):
+                    raise Conflict("同一时刻已有相同主题的安排。")
+                if action == "edit":
+                    details = unpack(j["details"])
+                    details["approved_text"] = plan.approved_text
+                    c.execute(
+                        """UPDATE candidate SET topic=?,kind=?,priority=?,details=?
+                           WHERE world_id=? AND job_id=?""",
+                        (plan.topic, plan.kind, PRIORITY[plan.kind], pack(details), w, jid),
+                    )
                 c.execute(
-                    "UPDATE commitment SET state='active',schedule_at=?,details=?,revision=revision+1 WHERE world_id=? AND id=?",
+                    "UPDATE commitment SET topic=?,kind=?,schedule_at=?,details=?,revision=revision+1 WHERE world_id=? AND id=?",
                     (
-                        next_occurrence(plan, start, info["zone"]),
+                        plan.topic,
+                        plan.kind,
+                        next_occurrence(plan, start, info["zone"])
+                        if moved
+                        else item["schedule_at"],
                         pack(info),
                         w,
                         j["commitment_id"],
@@ -641,10 +836,6 @@ def change(
             c.execute(
                 "UPDATE candidate SET starts_at=? WHERE world_id=? AND job_id=?",
                 (start, w, jid),
-            )
-            c.execute(
-                "UPDATE job SET expires_at=?,next_at=? WHERE world_id=? AND id=?",
-                (end, now, w, jid),
             )
         else:
             a = need(c, "SELECT * FROM asset WHERE world_id=? AND id=?", (w, asset))
@@ -657,15 +848,19 @@ def change(
                 "UPDATE candidate SET asset_id=? WHERE world_id=? AND job_id=?",
                 (asset, w, jid),
             )
+        if action in ("advance", "asset"):
+            start = now if action == "advance" else j["starts_at"]
+            end = j["expires_at"]
         c.execute(
-            "UPDATE job SET state='ready',next_at=min(?,expires_at-1),worker_id=NULL,lease_until=NULL,revision=revision+1 WHERE world_id=? AND id=?",
-            (now, w, jid),
+            """UPDATE job SET state='ready',next_at=?,expires_at=?,worker_id=NULL,
+                   lease_until=NULL,revision=revision+1 WHERE world_id=? AND id=?""",
+            (max(now, start), end, w, jid),
         )
         log(
             c,
             w,
             jid,
-            "rescheduled" if action == "reschedule" else "content_changed",
+            "rescheduled" if action in ("reschedule", "advance") else "content_changed",
             now,
             force=True,
         )

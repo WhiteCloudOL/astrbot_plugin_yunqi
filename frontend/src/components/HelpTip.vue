@@ -43,7 +43,7 @@ function place() {
   panel.style.maxWidth = Math.max(1, Math.min(width, 330)) + "px";
   panel.style.maxHeight = Math.max(1, before, after) + "px";
   const x = box.left + (box.width - panel.offsetWidth) / 2;
-  const above = after < panel.offsetHeight && before > after;
+  const above = before >= panel.offsetHeight || before > after;
   const y = above ? box.top - panel.offsetHeight - 7 : box.bottom + 7;
   panel.style.left =
     Math.max(left, Math.min(left + width - panel.offsetWidth, x)) + "px";
@@ -100,6 +100,11 @@ async function show() {
   tip.value.showPopover?.();
   place();
 }
+function hover(event: PointerEvent) {
+  if (event.pointerType === "touch" || open.value) return;
+  window.clearTimeout(timer);
+  timer = window.setTimeout(() => void show(), 160);
+}
 function toggle() {
   if (pinned) return hide();
   pinned = true;
@@ -114,21 +119,21 @@ function leave() {
 onBeforeUnmount(hide);
 </script>
 <template>
-  <button
+  <UiButton
     type="button"
     class="help-trigger"
     ref="trigger"
     :aria-label="label || '查看帮助'"
     :aria-expanded="open"
     :aria-describedby="open ? id : undefined"
-    @pointerenter="$event.pointerType !== 'touch' && show()"
+    @pointerenter="hover"
     @pointerleave="leave"
     @focus="trigger?.matches(':focus-visible') && show()"
     @blur="leave"
     @click.stop.prevent="toggle"
   >
     <CircleHelp aria-hidden="true" />
-  </button>
+  </UiButton>
   <Teleport v-if="open && portal" :to="portal">
     <div
       ref="tip"

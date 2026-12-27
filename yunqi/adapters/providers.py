@@ -14,11 +14,13 @@ from astrbot.api import logger
 
 from ..diagnostics import aggregate
 from ..domain.core import Problem, Row, clock, digest
-from ..domain.outputs import SCHEMAS, parse
+from ..domain.outputs import parse
 from ..domain.policy import access, settings
+from ..domain.scopes import platform_key
 from ..domain.settings import ModelRule, WorldConfig
 from ..services import clean_output, retries, usage
 from ..services.bindings import binding
+from ..services.model_scope import KINDS, SLOTS, cascade, generation_version
 from ..services.prompts import Prompts, estimate
 from ..storage.database import DB, Database, value
 
@@ -47,30 +49,6 @@ def breeze_api(context: Any) -> Any:
     return None
 
 
-KINDS = {
-    "text": "get_all_providers",
-    "embedding": "get_all_embedding_providers",
-    "rerank": "get_all_rerank_providers",
-    "tts": "get_all_tts_providers",
-    "stt": "get_all_stt_providers",
-}
-SLOTS = {*SCHEMAS, *KINDS, "background"}
-BACKGROUND = {
-    "background",
-    "plan",
-    "reschedule",
-    "project",
-    "feeling",
-    "diary",
-    "moment",
-    "space_comment",
-    "image_brief",
-    "persona_profile",
-    "persona_books",
-    "contact_profile",
-}
-
-
 def matches(entry: Row, slot: str) -> bool:
     """Require a registered provider of the right kind, including explicit vision support."""
     return (
@@ -78,16 +56,6 @@ def matches(entry: Row, slot: str) -> bool:
         and entry["kind"] == (slot if slot in KINDS else "text")
         and (slot != "vision" or entry["vision"])
     )
-
-
-def cascade(slot: str) -> list[str]:
-    """Use one override order for generation and for previewing unsaved choices."""
-    order = [slot]
-    if slot in BACKGROUND and slot != "background":
-        order.append("background")
-    if slot not in KINDS:
-        order.append("text")
-    return order
 
 
 class Providers:
@@ -138,9 +106,9 @@ class Providers:
         return result
 
     def configured(self, cfg: WorldConfig, slot: str) -> tuple[str, str]:
-        """Resolve per-world choices before installation defaults, without a fallback by cost."""
+        """Resolve platform and contact choices before installation defaults, without a fallback by cost."""
         order = cascade(slot)
-        for name, table in (("角色", cfg.models), ("全局", self.defaults())):
+        for name, table in (("当前范围", cfg.models), ("全局", self.defaults())):
             for key in order:
                 if selected := table.get(key):
                     return selected, name + (
@@ -203,7 +171,7 @@ class Providers:
         """Resolve each field independently across the task and its parent settings.
 
         Args:
-            cfg: Role settings, including sparse overrides.
+            cfg: Request settings resolved for this platform and conversation.
             slot: Model purpose or the separate drawing service.
 
         Returns:
@@ -287,6 +255,7 @@ class Providers:
         *,
         umo: str = "",
         override: str = "",
+        pinned: bool = False,
         report: Row | None = None,
     ) -> T:
         """Run metered requests only on the primary and the explicit compatible alternative.
@@ -296,16 +265,24 @@ class Providers:
             slot: Model purpose for policy resolution.
             operation: One metered inference with fresh local checks.
             umo: Verified session.
-            override: Primary service for a trial.
+            override: Ad hoc provider ID for a trial or a manual generation.
+            pinned: Keep this request on the selected provider, including retries.
             report: Optional selection and attempt details.
 
         Returns:
             First successfully validated response.
         """
         policy = self.policy(cfg, slot)
-        selected = await self.select(cfg, slot, umo, override=override)
+        if override and pinned:
+            # A temporary pick cannot silently route the persona to a different provider,
+            # even if the selected service disappears between opening the form and saving.
+            selected = await self._resolve(cfg, slot, umo, override=override)
+            selected["source"] = "本次指定"
+            fallback = ""
+        else:
+            selected = await self.select(cfg, slot, umo, override=override)
+            fallback = policy.fallback
         primary = selected["id"]
-        fallback = policy.fallback
         candidates = {primary: selected}
         if fallback and fallback != primary:
             try:
@@ -356,10 +333,15 @@ class Providers:
                 "feeling",
                 "persona_profile",
                 "persona_books",
+                "background",
+                "moment",
+                "space_comment",
+                "image_brief",
             )
             if not umo and kind in ("tts", "stt", "text") and not role_task:
                 raise Problem(
-                    "无法确定唯一会话，请在模型与用量中指定角色默认或后台服务商。", 503
+                    "无法确定唯一会话，请选择会话或先在「模型与用量」指定对应的服务商。",
+                    503,
                 )
             try:
                 async with asyncio.timeout(3):
@@ -407,12 +389,28 @@ class Providers:
                 raise clean_output.ModelFailure("timeout")
             call = replace(call, started=clock())
 
-            def start(c: DB):
+            ident = ""
+
+            def start(c: DB) -> None:
+                nonlocal ident
                 if before:
                     before(c)
-                return usage.reserve(c, call)
+                ident = usage.reserve(c, call)
 
-            ident = await self.db.write(start)
+            try:
+                await self.db.write(start)
+            except asyncio.CancelledError:
+                # The SQL lane drains its transaction before propagating cancellation.
+                # No provider was called yet, so an accepted hold can be released.
+                if ident:
+                    await self.db.write(
+                        lambda c: (
+                            usage.settle(c, ident, None, 0, "cancelled", release=True)
+                            if value(c, "SELECT 1 FROM usage_request WHERE id=?", (ident,))
+                            else None
+                        )
+                    )
+                raise
             since = time.monotonic()
             result = None
             error = ""
@@ -472,6 +470,7 @@ class Providers:
         data: Row,
         *,
         contact: str = "",
+        endpoint: str = "",
         umo: str = "",
         epoch: int = 0,
         trace: str = "",
@@ -499,12 +498,21 @@ class Providers:
 
         def prepare(c: DB):
             b = binding(c, w, epoch or None)
-            stored, cfg = settings(c, w)
-            ctx = access(c, w, contact, clock()) if contact else None
-            scope = (
-                ctx.contact["audience_id"] if ctx and ctx.contact["kind"] == "group" else ""
-            )
-            active = self.prompts.active(c, w, scope)
+            if contact:
+                ctx = access(c, w, contact, clock())
+                stored, cfg = ctx.settings, ctx.config
+                if endpoint and ctx.contact["adapter"] != endpoint:
+                    raise Problem("目标会话不在所选平台。")
+                active = self.prompts.active(c, w, contact)
+            else:
+                ctx = None
+                stored, cfg = settings(
+                    c, "" if trial and not endpoint else w, adapter=endpoint
+                )
+                source = endpoint or stored.get("adapter", "")
+                active = self.prompts.active(
+                    c, w, ["global", platform_key(source)] if source else ""
+                )
             if trial and instruction is not None:
                 active[slot] = (instruction, 0)
             request = self.prompts.compile(slot, data, active, persona=persona)
@@ -521,20 +529,15 @@ class Providers:
                 cfg,
                 request,
                 ctx.version if ctx else 0,
-                (
-                    stored["security_version"],
-                    value(c, "SELECT revision FROM control WHERE id=1"),
-                ),
+                endpoint or stored.get("adapter", ""),
+                generation_version(c, w),
             )
 
-        b, cfg, req, version, security = await self.db.read(prepare)
+        b, cfg, req, version, route, security = await self.db.read(prepare)
 
         def before(c: DB):
             binding(c, w, b["epoch"])
-            if (
-                settings(c, w)[0]["security_version"],
-                value(c, "SELECT revision FROM control WHERE id=1"),
-            ) != security:
+            if generation_version(c, w) != security:
                 raise Problem("设置已变化，请重新发起。", 409)
             if contact:
                 ctx = access(c, w, contact, clock())
@@ -588,6 +591,7 @@ class Providers:
                 "trial" if trial else "plugin",
                 req.version,
                 trace,
+                endpoint=route,
             )
 
             async def invoke():
@@ -641,7 +645,7 @@ class Providers:
                         raise clean_output.ModelFailure("format") from None
                 # A valid empty text is an intentional abstention for a proactive
                 # line. Retrying it could turn a deliberate skip into a message.
-                if slot in ("moment", "memory_followup") and not parsed["text"].strip():
+                if slot == "moment" and not parsed["text"].strip():
                     raise clean_output.ModelFailure("empty")
 
             await self.metered(
@@ -655,12 +659,16 @@ class Providers:
             )
             return parsed
 
+        pinned = bool(
+            provider_id and not trial and slot in ("persona_profile", "persona_books")
+        )
         return await self.request(
             cfg,
             policy_slot if trial and policy_slot else slot,
             attempt,
             umo=umo,
-            override=provider_id if trial else "",
+            override=provider_id if trial or pinned else "",
+            pinned=pinned,
             report=report,
         )
 
@@ -673,6 +681,8 @@ class Providers:
         contact: str,
         epoch: int,
         policy: int,
+        *,
+        check: Callable[[DB], None] | None = None,
     ) -> list[str]:
         """Use the host embedding provider and optional reranker only for approved world-book entries."""
         if (
@@ -686,6 +696,8 @@ class Providers:
             return []
 
         def before(c: DB):
+            if check:
+                check(c)
             binding(c, w, epoch)
             ctx = access(c, w, contact, clock())
             ctx.require("semantic")

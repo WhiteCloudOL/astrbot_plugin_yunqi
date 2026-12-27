@@ -4,6 +4,7 @@ import { RefreshCw, MessageCircle, Search } from "@lucide/vue";
 import { api, when, useLoad, type Row } from "../state";
 import { publisherOption } from "../publication";
 import PublisherAccountSelect from "./PublisherAccountSelect.vue";
+import Avatar from "./Avatar.vue";
 import Sheet from "./Sheet.vue";
 import Feedback from "./Feedback.vue";
 const props = defineProps<{
@@ -85,10 +86,14 @@ function search() {
 }
 </script>
 <template>
-  <section class="card stack">
-    <div v-if="!accounts.length" class="callout">
-      当前角色没有可用的 AiocqHttp 账号。连接 SnowLuma
-      后，请先在该账号完成一次对话。
+  <section class="card stack space-feed">
+    <div v-if="!accounts.length" class="empty-feed">
+      <MessageCircle />
+      <h3>还没有可用的空间账号</h3>
+      <p>
+        这个角色尚未关联 AiocqHttp 账号。连接 SnowLuma
+        后，先在对应账号完成一次对话。
+      </p>
     </div>
     <template v-else>
       <div class="toolbar">
@@ -100,17 +105,24 @@ function search() {
           />
         </div>
         <form v-if="scope === 'qq'" class="row" @submit.prevent="search">
-          <input
+          <UiInput
             v-model.trim="input"
             aria-label="QQ 号"
             placeholder="输入 QQ 号"
             inputmode="numeric"
             maxlength="12"
-          /><button class="primary" :disabled="!valid"><Search />查看</button>
+          /><UiButton type="submit" class="primary" :disabled="!valid"
+            ><Search />查看</UiButton
+          >
         </form>
-        <button class="secondary" v-else :disabled="loading" @click="reload()">
+        <UiButton
+          class="secondary"
+          v-else
+          :disabled="loading"
+          @click="reload()"
+        >
           <RefreshCw />刷新
-        </button>
+        </UiButton>
       </div>
       <p class="muted" v-if="!canRead">
         输入要查看的 QQ 号，仅显示当前账号可访问的动态。
@@ -124,32 +136,41 @@ function search() {
           @retry="reload()"
         />
         <template v-else>
-          <p v-if="!data?.items?.length" class="muted">
-            本页没有可查看的说说。
-          </p>
+          <div v-if="!data?.items?.length" class="empty-feed">
+            <MessageCircle />
+            <h3>这一页没有可查看的动态</h3>
+            <p v-if="scope === 'qq'">可以换个 QQ 号，看看其他好友的近况。</p>
+          </div>
           <article
             v-for="post in data?.items"
             :key="post.owner + ':' + post.tid"
             class="entry"
           >
-            <div class="row between wrap">
-              <strong>{{ post.name }}</strong><small>{{
-                when(post.time)
-              }}</small>
+            <div class="row">
+              <Avatar :label="String(post.name || '友')" />
+              <div class="author">
+                <strong>{{ post.name || "未署名" }}</strong><small>{{
+                  when(post.time)
+                }}</small>
+              </div>
             </div>
             <p>{{ post.text || "图片动态" }}</p>
-            <div class="pics" v-if="post.images.length">
+            <div
+              class="pics"
+              :class="{ single: post.images.length === 1 }"
+              v-if="post.images.length"
+            >
               <img
                 v-for="(src, index) in post.images"
                 :key="index"
                 :src="src"
                 referrerpolicy="no-referrer"
                 loading="lazy"
-                alt="动态配图"
+                :alt="'动态配图 ' + (Number(index) + 1)"
               />
             </div>
-            <button
-              class="link"
+            <UiButton
+              class="soft"
               @click="
                 commentPage = 1;
                 selected = post;
@@ -158,24 +179,24 @@ function search() {
               <MessageCircle />查看评论{{
                 post.comments === null ? "" : " · " + post.comments
               }}
-            </button>
+            </UiButton>
           </article>
         </template>
         <div class="row between" v-if="page > 1 || data?.more">
-          <button
+          <UiButton
             class="secondary"
             :disabled="loading || page <= 1"
             @click="page--"
           >
-            上一页</button
+            上一页</UiButton
           ><small>第 {{ page }} 页</small>
-          <button
+          <UiButton
             class="secondary"
             :disabled="loading || !data?.more || page >= 50"
             @click="page++"
           >
             下一页
-          </button>
+          </UiButton>
         </div>
       </template>
     </template>
@@ -198,14 +219,17 @@ function search() {
         暂无可见评论。
       </p>
       <article
-        class="entry"
+        class="entry comment"
         v-for="item in detail.data.value?.items"
         :key="item.id"
       >
-        <div class="row between wrap">
-          <strong>{{ item.name || item.author }}</strong><small>{{
-            when(item.time)
-          }}</small>
+        <div class="row">
+          <Avatar :label="String(item.name || item.author || '友')" />
+          <div class="author">
+            <strong>{{ item.name || item.author || "未署名" }}</strong><small>{{
+              when(item.time)
+            }}</small>
+          </div>
         </div>
         <p>{{ item.text }}</p>
         <div class="reply" v-for="child in item.replies" :key="child.id">
@@ -216,33 +240,93 @@ function search() {
         v-if="commentPage > 1 || detail.data.value?.more"
         class="row between"
       >
-        <button
+        <UiButton
           class="secondary"
           :disabled="commentPage <= 1"
           @click="commentPage--"
         >
           上一页
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           class="secondary"
           :disabled="!detail.data.value?.more || commentPage >= 50"
           @click="commentPage++"
         >
           下一页
-        </button>
+        </UiButton>
       </div>
     </template>
   </Sheet>
 </template>
 <style scoped>
+.space-feed .toolbar {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.space-feed .toolbar form {
+  min-width: min(260px, 100%);
+  flex: 1;
+  max-width: 400px;
+}
+.space-feed .toolbar form button {
+  flex: none;
+}
+.empty-feed {
+  display: grid;
+  justify-items: center;
+  gap: 11px;
+  text-align: center;
+  padding: 32px 15px;
+}
+.empty-feed svg {
+  width: 54px;
+  height: 54px;
+  padding: 14px;
+  border-radius: 19px;
+  color: var(--brand);
+  background: var(--soft);
+}
+.empty-feed h3 {
+  font-size: 17px;
+}
+.empty-feed p {
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.75;
+  max-width: 32em;
+}
+.author {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.author small {
+  font-size: 12px;
+}
+.entry p {
+  font-size: 15px;
+  line-height: 1.75;
+}
+.entry button.soft {
+  font-size: 13px;
+  min-height: 34px;
+  border-radius: 999px;
+}
+.comment {
+  gap: 9px;
+}
+
 .selector {
   width: min(100%, 350px);
 }
 .entry {
   display: grid;
   gap: 12px;
-  padding: 18px 0;
-  border-top: 1px solid var(--line);
+  padding: 7px 0;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   overflow-wrap: anywhere;
 }
 .entry p,
@@ -254,10 +338,33 @@ function search() {
 .entry button {
   justify-self: start;
 }
-.reply {
-  padding: 6px 12px;
-  border-left: 3px solid var(--line);
+.entry + .entry {
+  padding-top: 21px;
+  border-top: 1px solid var(--line);
 }
+.reply {
+  padding: 10px 14px;
+  border-left: 3px solid var(--berry);
+  border-radius: 4px 13px 13px 4px;
+  background: var(--subtle);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.reply b {
+  margin-right: 6px;
+  color: var(--brand);
+}
+.pics.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+.pics.single img {
+  aspect-ratio: auto;
+  max-height: 390px;
+  max-width: 100%;
+  width: auto;
+  object-fit: contain;
+}
+
 .pics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

@@ -2,14 +2,27 @@
 import HelpTip from "../components/HelpTip.vue";
 import SearchSelect from "../components/SearchSelect.vue";
 import ModelName from "../components/ModelName.vue";
-import AudiencePicker from "../components/AudiencePicker.vue";
-import { ref, computed } from "vue";
-import { Plus, Trash2, ChevronRight } from "@lucide/vue";
+import SettingScope from "../components/SettingScope.vue";
+import DailyQuota from "../components/DailyQuota.vue";
+import { dailyQuota, validBudget } from "../dailyQuota";
+import { useModelScope } from "../modelScope";
+import { ref, computed, watch } from "vue";
+import SettingsHeading from "../components/SettingsHeading.vue";
+import Filter from "../components/Filter.vue";
+import {
+  Plus,
+  Trash2,
+  ChevronRight,
+  Gauge,
+  CirclePause,
+  Infinity as Unlimited,
+  Goal,
+  CalendarDays,
+} from "@lucide/vue";
 import {
   state,
-  current,
+  ready,
   zone,
-  worldTitle,
   day,
   useLoad,
   action,
@@ -25,16 +38,25 @@ import Feedback from "../components/Feedback.vue";
 import Sheet from "../components/Sheet.vue";
 import InheritedField from "../components/InheritedField.vue";
 
-const dimensions: Record<string, string> = {
-  global: "所有角色总额",
-  world: "当前角色",
-  module: "任务模块",
-  model: "模型",
-  person: "个人账号",
-  contact: "单一会话对象",
-  group: "整个群组",
-  member: "单个群成员",
-};
+const {
+  level,
+  levels,
+  endpoint,
+  contact,
+  selected,
+  params,
+  prompt,
+  scopeName,
+} = useModelScope();
+const dimensions = computed<Record<string, string>>(() => {
+  const choices: Record<string, string> = {
+    global: scopeName.value + "总额",
+    module: "任务模块",
+    model: "模型",
+  };
+  if (data.value?.person) choices.person = "个人账号";
+  return choices;
+});
 const metrics: Record<string, string> = {
   total: "输入与输出合计",
   uncached: "未命中输入",
@@ -53,8 +75,50 @@ const modes: Record<string, string> = {
   strict: "硬上限",
   notify: "仅提示",
 };
-const { data, error, loading, reload } = useLoad(() => api("quotas", {}, true));
-const models = useLoad(() => api("models", {}, true));
+const { data, error, loading, reload } = useLoad(
+  async () =>
+    selected.value
+      ? api("quotas", params.value, true)
+      : { select: true, items: [] },
+  () => params.value,
+);
+const models = useLoad(() => api("model_scope", { level: "global" }, true));
+const daily = ref<Row>();
+const stored = computed(() =>
+  data.value?.key ? dailyQuota(data.value) : null,
+);
+const dirty = computed(
+  () =>
+    !!daily.value &&
+    !!stored.value &&
+    (daily.value.cap !== stored.value.cap ||
+      (daily.value.cap !== null && daily.value.mode !== stored.value.mode)),
+);
+watch(
+  stored,
+  (next, previous) => {
+    if (!next) daily.value = undefined;
+    else if (
+      !daily.value ||
+      !previous ||
+      (daily.value.cap === previous.cap && daily.value.mode === previous.mode)
+    )
+      daily.value = { ...next };
+  },
+  { immediate: true },
+);
+function saveDaily() {
+  if (!daily.value || !validBudget(daily.value) || !dirty.value) return;
+  action(
+    async () => {
+      await api("quota_save", { ...params.value, ...daily.value });
+      daily.value = undefined;
+      await sync();
+      state.version++;
+    },
+    "已保存" + scopeName.value + "每日上限",
+  );
+}
 const item = ref<Row>(),
   f = ref<Row>({}),
   step = ref("");
@@ -63,23 +127,57 @@ const form = computed(() => f.value);
 const label = (r: Row) =>
   r.dimension === "module"
     ? modules[r.selector] || r.selector
-    : r.dimension === "world"
-      ? worldTitle(current.value)
+    : r.dimension === "global" || r.dimension === "person"
+      ? ""
       : r.label;
-const kind = computed(
+const query = ref("");
+const visible = computed(() => {
+  const term = query.value.trim().toLowerCase();
+  return (data.value?.items || [])
+    .filter(
+      (r: Row) =>
+        !term ||
+        [
+          dimensions.value[r.dimension],
+          r.source,
+          label(r),
+          periods[r.period],
+          modes[r.mode],
+          metrics[r.metric],
+        ].some((t) =>
+          String(t || "")
+            .toLowerCase()
+            .includes(term),
+        ),
+    )
+    .sort((a: Row, b: Row) => Number(a.inherited) - Number(b.inherited));
+});
+function fraction(r: Row) {
+  return r.cap
+    ? Math.min(100, Math.round(((r.used + r.reserved) * 1000) / r.cap) / 10)
+    : 0;
+}
+const validCap = computed(
   () =>
-    (({ contact: "target", group: "group", member: "member" }) as Row)[
-      form.value.dimension
-    ] || "",
+    Number.isInteger(form.value.cap) &&
+    (form.value.cap > 0 ||
+      (form.value.cap === 0 && form.value.mode === "notify")) &&
+    form.value.cap <= 1e13,
 );
-const idField = computed(
+const badDays = computed(
   () =>
-    (({ group: "audience", person: "person" }) as Row)[form.value.dimension] ||
-    "id",
+    form.value.period === "cycle" &&
+    (!Number.isInteger(form.value.period_days) ||
+      form.value.period_days < 1 ||
+      form.value.period_days > 3660 ||
+      !form.value.anchor),
+);
+const zoned = computed(() =>
+  ["day", "month", "cycle"].includes(form.value.period),
 );
 function edit(r?: Row) {
   const blank = {
-    dimension: "world",
+    dimension: "global",
     selector: "",
     metric: "total",
     cap: null,
@@ -91,7 +189,12 @@ function edit(r?: Row) {
   };
   item.value = r;
   f.value = r ? pick(r, ["id", "revision", ...Object.keys(blank)]) : blank;
-  budget.value = r?.cap === 0 ? "pause" : r?.cap == null ? "unlimited" : "cap";
+  budget.value =
+    r?.cap === 0 && r?.mode !== "notify"
+      ? "pause"
+      : r?.cap == null
+        ? "unlimited"
+        : "cap";
   step.value = "edit";
 }
 function change() {
@@ -105,7 +208,7 @@ const n = computed(() =>
       : form.value.cap,
 );
 function save() {
-  if (step.value === "edit" && form.value.dimension === "global") {
+  if (step.value === "edit" && level.value === "global") {
     step.value = "confirm";
     return;
   }
@@ -115,8 +218,33 @@ function save() {
       await api(
         remove ? "quota_remove" : "quota_save",
         remove
-          ? pick(item.value!, ["id", "revision", "selector", "dimension"])
-          : { ...form.value, cap: n.value },
+          ? {
+              ...params.value,
+              ...pick(item.value!, ["id", "revision", "selector", "dimension"]),
+            }
+          : {
+              ...params.value,
+              ...form.value,
+              cap: n.value,
+              mode:
+                budget.value === "pause" && form.value.mode === "notify"
+                  ? "estimate"
+                  : form.value.mode,
+              ...(form.value.period !== "cycle"
+                ? {
+                    period_days:
+                      Number.isInteger(form.value.period_days) &&
+                      form.value.period_days >= 1 &&
+                      form.value.period_days <= 3660
+                        ? form.value.period_days
+                        : 30,
+                    anchor: form.value.anchor || day(),
+                  }
+                : {}),
+              ...(!zoned.value && !form.value.timezone?.trim()
+                ? { timezone: zone.value }
+                : {}),
+            },
       );
       await sync();
       step.value = "";
@@ -127,67 +255,214 @@ function save() {
 }
 const invalid = computed(
   () =>
-    (budget.value === "cap" && !(form.value.cap > 0)) ||
-    (!["global", "world"].includes(form.value.dimension) &&
+    (budget.value === "cap" && !validCap.value) ||
+    badDays.value ||
+    (zoned.value && !form.value.timezone?.trim()) ||
+    (["module", "model"].includes(form.value.dimension) &&
       !form.value.selector),
 );
 </script>
 <template>
-  <section class="card stack limited">
-    <div class="toolbar">
-      <h2>
-        用量限额<HelpTip
-          label="限额生效范围"
-          text="默认不限量。测试与自动任务共用额度，须同时满足所有生效规则。普通聊天单独计量。"
+  <div class="stack budgets">
+    <section class="card stack">
+      <SettingScope
+        v-model:level="level"
+        v-model:endpoint="endpoint"
+        v-model:contact="contact"
+        kind=""
+        :levels="levels"
+        :disabled="dirty || !!state.busy || !!step"
+      />
+      <SettingsHeading
+        :icon="Gauge"
+        title="用量限额"
+        hint="每个任务需要同时满足所有适用的规则"
+      >
+        <template #help>
+          <HelpTip
+            label="限额生效范围"
+            text="默认不限量。测试与自动任务共用额度，须同时满足所有生效规则。普通聊天单独计量。"
+          />
+        </template>
+        <UiButton
+          class="primary"
+          :disabled="!data?.key || dirty || !!state.busy"
+          :id="data?.key ? 'add-quota' : undefined"
+          @click="edit()"
+          ><Plus />添加限额</UiButton
+        >
+      </SettingsHeading>
+      <DailyQuota
+        id="daily-quota"
+        tabindex="-1"
+        v-if="daily && data?.key && stored"
+        :key="data.key"
+        class="softbox"
+        :scope="scopeName"
+        v-model="daily"
+      >
+        <div v-if="dirty" class="row between wrap">
+          <small v-if="stored.revision !== daily.revision" class="danger-text"
+            >这项限额已在其他地方更新，请重新载入。</small
+          >
+          <small v-else>{{
+            level === "global" ? "会影响所有平台和会话" : "上级限额仍同时生效"
+          }}</small>
+          <div class="row">
+            <UiButton
+              class="secondary"
+              :disabled="!!state.busy"
+              @click="daily = { ...stored }"
+              >撤销</UiButton
+            >
+            <UiButton
+              class="primary"
+              :disabled="
+                !!state.busy ||
+                !validBudget(daily) ||
+                daily.revision !== stored.revision
+              "
+              @click="saveDaily"
+              >保存每日总额</UiButton
+            >
+          </div>
+        </div>
+      </DailyQuota>
+      <div v-if="data?.items.length" class="summary">
+        <Filter
+          v-if="data.items.length > 3 || query"
+          v-model="query"
+          placeholder="查找对象、模块或周期…"
         />
-      </h2>
-      <button class="primary" @click="edit()"><Plus />添加限额</button>
-    </div>
-    <Feedback
-      v-if="!data?.items.length"
-      :loading="loading"
-      :error="error"
-      @retry="reload"
-      empty="尚未设置限额"
-      description="可为角色、模块、模型、个人或群组单独设置。"
-    />
-    <div v-else class="compact-list">
-      <button
-        class="row full quota"
-        v-for="r in data.items"
+        <small v-else
+          >共 {{ data.items.length }} 条规则 · 用量含已预留的额度</small
+        >
+        <UiButton
+          v-if="ready"
+          class="link"
+          @click="go('usage', { unknown: true })"
+          >查看未结算请求<ChevronRight
+        /></UiButton>
+      </div>
+    </section>
+    <section class="card" v-if="!selected">
+      <Feedback
+        :empty="prompt"
+        description="选好范围后可查看已经生效的规则。"
+      />
+    </section>
+    <section class="card" v-else-if="!data?.items.length || !visible.length">
+      <Feedback
+        :loading="loading"
+        :error="error"
+        @retry="reload()"
+        :empty="query ? '未找到匹配的规则' : '尚未设置限额'"
+        :description="
+          query
+            ? '试试其他名称或周期。'
+            : '可直接调整上方每日总额，或为模块、模型和不同周期添加限额。'
+        "
+      />
+    </section>
+    <div v-else class="rules">
+      <UiButton
+        class="card quota"
+        v-for="r in visible"
         :key="r.id"
+        :class="{
+          warn: r.warning,
+          paused: r.cap === 0 && r.mode !== 'notify',
+          inherited: r.inherited,
+        }"
+        :disabled="r.inherited || dirty || !!state.busy"
         @click="edit(r)"
       >
-        <div class="grow">
-          <h3>{{ dimensions[r.dimension] }} {{ label(r) }}</h3>
-          <p>
-            {{ metrics[r.metric] }} · {{ periods[r.period] }} ·
-            {{ modes[r.mode] }}
-          </p>
-          <p v-if="r.period !== 'call'" class="fine">
-            已用 {{ amount(r.used) }} · 预留 {{ amount(r.reserved) }}
-            {{ r.cap === null ? "" : " · 剩余 " + amount(r.remaining) }}
-          </p>
-          <progress
-            v-if="r.cap && r.period !== 'call'"
-            :value="r.used + r.reserved"
-            :max="r.cap"
-          />
-        </div>
-        <span
-          :class="[
-            'badge',
-            r.cap === 0 ? 'danger' : r.warning ? 'warm' : 'brand',
-          ]"
-          >{{ r.cap === null ? "不限" : r.cap === 0 ? "暂停" : amount(r.cap)
-          }}{{ r.warning ? " · ≥" + r.warning + "%" : "" }}</span
-        ><ChevronRight />
-      </button>
+        <span class="summary row">
+          <span class="quota-title"
+            ><b
+              >{{ r.inherited ? r.source + " · " : ""
+              }}{{
+                r.dimension === "global"
+                  ? r.inherited
+                    ? "总额"
+                    : scopeName + "总额"
+                  : dimensions[r.dimension]
+              }}</b
+            >
+            {{ label(r) }}</span
+          >
+          <span class="period"><CalendarDays />{{ periods[r.period] }}</span
+          ><small v-if="r.inherited">上级规则</small><ChevronRight v-else />
+        </span>
+        <span class="reading">
+          <span class="donut">
+            <svg
+              v-if="r.cap && r.period !== 'call'"
+              viewBox="0 0 100 100"
+              aria-hidden="true"
+            >
+              <circle
+                cx="50"
+                cy="50"
+                r="44"
+                fill="none"
+                stroke="var(--line)"
+                stroke-width="8"
+              />
+              <circle
+                cx="50"
+                cy="50"
+                r="44"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="8"
+                stroke-linecap="round"
+                pathLength="100"
+                :stroke-dasharray="fraction(r) + ' 100'"
+              />
+            </svg>
+            <b v-if="r.cap && r.period !== 'call'">{{ fraction(r) }}%</b>
+            <CirclePause v-else-if="r.cap === 0 && r.mode !== 'notify'" />
+            <Unlimited v-else-if="r.cap === null" />
+            <Goal v-else />
+          </span>
+          <span class="limit">
+            <small>{{ metrics[r.metric] }} · {{ modes[r.mode] }}</small>
+            <b
+              >{{
+                r.cap === null
+                  ? "不限"
+                  : r.cap === 0 && r.mode !== "notify"
+                    ? "暂停"
+                    : amount(r.cap)
+              }}
+              <small v-if="r.cap">Token</small></b
+            >
+            <small v-if="r.warning" class="warn-text"
+              >用量已达上限的 {{ r.warning }}%</small
+            >
+          </span>
+        </span>
+        <span class="meter" v-if="r.period !== 'call'">
+          <span
+            ><small>已用</small><b>{{ amount(r.used) }}</b></span
+          >
+          <span
+            ><small>预留</small><b>{{ amount(r.reserved) }}</b></span
+          >
+          <span v-if="r.cap !== null"
+            ><small>剩余</small><b>{{ amount(r.remaining) }}</b></span
+          >
+        </span>
+      </UiButton>
     </div>
-    <button class="link" @click="go('usage', { unknown: true })">
-      查看未结算请求<ChevronRight />
-    </button>
-  </section>
+    <UiButton
+      class="link"
+      v-if="ready && selected && !data?.items.length"
+      @click="go('usage', { unknown: true })"
+      >查看未结算请求<ChevronRight
+    /></UiButton>
+  </div>
   <Sheet
     v-if="step"
     :title="
@@ -204,23 +479,27 @@ const invalid = computed(
     <p v-if="step === 'remove'" class="callout warn">
       移除「{{ dimensions[item!.dimension] }}
       {{ label(item!) }}」的当前规则，其他适用的限额继续生效。{{
-        item!.dimension === "global" ? "此修改会影响所有角色。" : ""
+        level === "global" ? "此修改会影响所有平台和会话。" : ""
       }}
     </p>
     <p v-else-if="step === 'confirm'" class="callout warn">
-      此限制会影响所有角色。{{ periods[form.period] }} ·
+      此限制会影响所有平台和会话。{{ periods[form.period] }} ·
       {{ metrics[form.metric] }} ·
       {{
-        n === null ? "不设限" : n === 0 ? "暂停调用" : amount(n) + " Token"
+        n === null
+          ? "不设限"
+          : n === 0 && budget === "pause"
+            ? "暂停调用"
+            : amount(n) + " Token"
       }}。
     </p>
     <template v-else>
       <label class="field"
-        >作用范围<SearchSelect
+        >限制对象<SearchSelect
           v-model="form.dimension"
           @change="change"
           :disabled="!!item"
-          label="作用范围"
+          label="限制对象"
           :options="dimensions"
       /></label>
       <div v-if="item && label(item)" class="softbox">{{ label(item) }}</div>
@@ -246,24 +525,9 @@ const invalid = computed(
             :catalog="models.data.value"
           />
         </label>
-        <div
-          v-else-if="!['world', 'global'].includes(form.dimension)"
-          class="field"
-        >
-          <span
-            >适用对象<HelpTip
-              v-if="form.dimension === 'person'"
-              label="账号限额范围"
-              text="同一角色下，该账号的私聊和群聊共用这项限额。"
-          /></span>
-          <AudiencePicker
-            :key="form.dimension"
-            v-model="form.selector"
-            :kind="kind"
-            :field="idField"
-            :filter="(r) => form.dimension !== 'person' || !!r.person"
-          />
-        </div>
+        <p v-else-if="form.dimension === 'person'" class="softbox">
+          同一平台登录账号下，该用户的私聊与群内互动共用这项限额。
+        </p>
       </template>
       <div class="fields">
         <label class="field"
@@ -281,27 +545,28 @@ const invalid = computed(
       </div>
       <div class="fields" v-if="form.period === 'cycle'">
         <label class="field"
-          >起始日期<input type="date" v-model="form.anchor" /></label
+          >起始日期<UiDate type="date" v-model="form.anchor" /></label
         ><label class="field"
-          >每隔天数<input
+          >每隔天数<UiInput
             type="number"
             min="1"
             max="3660"
             v-model.number="form.period_days"
         /></label>
       </div>
-      <label
-        class="field"
-        v-if="['day', 'month', 'cycle'].includes(form.period)"
-        >结算时区<input v-model.trim="form.timezone" maxlength="120"
+      <label class="field" v-if="zoned"
+        >结算时区<UiInput required v-model.trim="form.timezone" maxlength="120"
       /></label>
+      <small v-if="badDays" role="alert" class="danger-text"
+        >请选择起始日期并输入 1 至 3660 之间的整数天数。</small
+      >
       <InheritedField
         v-if="item"
         title="已保存限额"
         :effective="
           item.cap === null
             ? '不限'
-            : item.cap === 0
+            : item.cap === 0 && item.mode !== 'notify'
               ? '暂停'
               : amount(item.cap) + ' Token'
         "
@@ -310,8 +575,8 @@ const invalid = computed(
       />
       <div class="field">
         额度
-        <div class="segmented">
-          <button
+        <div v-rail class="segmented">
+          <UiButton
             v-for="(name, k) in {
               unlimited: '不限',
               pause: '暂停',
@@ -319,20 +584,42 @@ const invalid = computed(
             }"
             :key="k"
             :class="{ active: budget === k }"
+            :aria-pressed="budget === k"
             @click="budget = k"
           >
             {{ name }}
-          </button>
+          </UiButton>
         </div>
       </div>
       <template v-if="budget === 'cap'">
         <label class="field"
-          >Token 上限<input
+          >Token 上限<UiInput
             v-model.number="form.cap"
             type="number"
             min="1"
             max="10000000000000"
+            :aria-invalid="form.cap != null && !validCap"
+            required
         /></label>
+        <div class="quick-cap" role="group" aria-label="常用额度">
+          <UiButton
+            v-for="limit in form.period === 'call'
+              ? [1000, 2000, 4000, 8000]
+              : [10000, 100000, 500000, 1000000]"
+            :key="limit"
+            :aria-pressed="form.cap === limit"
+            @click="form.cap = limit"
+            >{{
+              limit >= 10000 ? limit / 10000 + " 万" : amount(limit)
+            }}</UiButton
+          >
+        </div>
+        <small
+          class="danger-text"
+          role="alert"
+          v-if="form.cap != null && !validCap"
+          >请输入有效整数。设为零暂停时，请选择「暂停」。</small
+        >
         <label class="field"
           ><span
             >达到上限时<HelpTip
@@ -351,44 +638,217 @@ const invalid = computed(
       </p>
     </template>
     <template #footer>
-      <button
+      <UiButton
         class="link danger-text"
         v-if="item && step === 'edit'"
         @click="step = 'remove'"
       >
-        <Trash2 />移除限额</button
+        <Trash2 />移除限额</UiButton
       ><span class="grow" />
-      <button
+      <UiButton
         class="secondary"
         @click="step === 'edit' ? (step = '') : (step = 'edit')"
       >
         返回
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         :class="step === 'remove' ? 'destructive' : 'primary'"
         :disabled="!!state.busy || (step !== 'remove' && invalid)"
+        v-check-dates
         @click="save"
       >
         {{ step === "remove" ? "确认移除" : "保存限额" }}
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>
 <style scoped>
+.budgets {
+  container: budgets/inline-size;
+}
+.summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.summary .filter {
+  flex: 1 1 260px;
+  max-width: min(320px, 100%);
+}
+.rules {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 386px), 1fr));
+  gap: var(--gap);
+}
 .quota {
+  display: flex;
+  align-items: stretch;
+  flex-direction: column;
+  gap: 20px;
+  justify-content: start;
   text-align: left;
-  justify-content: flex-start;
-  padding: 20px 0;
-  font-size: 14px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+  --meter: var(--brand);
 }
-.quota progress {
-  margin-top: 9px;
+.quota:nth-child(even) {
+  --meter: var(--lilac);
+}
+.quota.warn {
+  --meter: var(--orange);
+}
+.quota.paused {
+  --meter: var(--red);
+}
+.quota.inherited:disabled {
+  opacity: 1;
+  cursor: default;
+  background: var(--subtle);
+}
+.quota:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--berry);
+}
+.quota .summary {
+  flex-wrap: nowrap;
+}
+.quota-title {
+  font-size: 16px;
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+}
+.quota .period {
+  display: inline-flex;
+  align-items: center;
+  color: var(--meter);
+  background: var(--subtle);
+  font-size: 13px;
+  white-space: nowrap;
+  gap: 5px;
+  border-radius: 999px;
+  padding: 6px 10px;
+}
+.period svg,
+.summary > svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.reading {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+.donut {
+  display: grid;
+  place-items: center;
+  width: 88px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--subtle);
+  position: relative;
+  color: var(--meter);
+  flex: none;
+  font-size: 16px;
+}
+.donut svg:not(.lucide) {
   width: 100%;
-  max-width: 265px;
-  height: 6px;
-  accent-color: var(--solid);
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  rotate: -90deg;
 }
-.quota:hover h3 {
-  color: var(--accent);
+.donut svg.lucide {
+  width: 28px;
+  height: 28px;
+}
+.limit {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.limit b {
+  font-size: clamp(21px, 2vw, 29px);
+  line-height: 1.22;
+  color: var(--ink);
+}
+.limit small,
+.meter small {
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 480;
+}
+.limit .warn-text {
+  color: var(--orange);
+}
+.meter {
+  display: flex;
+  align-items: stretch;
+  gap: 9px;
+  margin-top: auto;
+}
+.meter > span {
+  background: var(--subtle);
+  border-radius: 13px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.meter b {
+  font-size: 15px;
+  color: var(--ink);
+}
+.meter > span:last-child b {
+  color: var(--meter);
+}
+.quick-cap {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+.quick-cap button {
+  background: var(--subtle);
+  color: var(--muted);
+  border-radius: 999px;
+  min-height: 36px;
+  font-size: 13px;
+}
+.quick-cap button:is(:hover, [aria-pressed="true"]) {
+  background: var(--tint);
+  color: var(--brand);
+  font-weight: 620;
+}
+@container budgets (max-width:435px) {
+  .summary {
+    gap: 5px;
+  }
+  .quota-title {
+    font-size: 15px;
+  }
+  .quota {
+    gap: 15px;
+  }
+  .donut {
+    width: 70px;
+    font-size: 14px;
+  }
+  .reading {
+    gap: 13px;
+  }
+  .meter {
+    gap: 5px;
+  }
+  .meter > span {
+    padding: 8px;
+  }
+  .meter b {
+    font-size: 13px;
+  }
 }
 </style>

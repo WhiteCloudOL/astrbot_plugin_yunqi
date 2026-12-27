@@ -19,7 +19,9 @@ function dismiss() {
       <AlertCircle v-if="state.alert" />
       <Check v-else />
       <span>{{ state.alert || state.toast }}</span>
-      <button class="icon" aria-label="关闭提示" @click="dismiss"><X /></button>
+      <UiButton class="icon" aria-label="关闭提示" @click="dismiss"
+        ><X
+      /></UiButton>
     </div>
   </Transition>
 </template>

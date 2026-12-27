@@ -9,16 +9,18 @@ from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..domain.core import Scope, digest
+from ..domain.core import Problem, Scope, digest
 from ..domain.policy import access
 from ..storage.database import Database
+from .bindings import binding
 
 
 @dataclass
 class _Batch:
+    latest: Scope
     first: float
     last: float
-    lines: list[tuple[str, str]] = field(default_factory=list)
+    lines: list[tuple[str, str]] = field(default_factory=list, repr=False)
     complete: asyncio.Event = field(default_factory=asyncio.Event)
     accepted: bool = False
 
@@ -29,7 +31,7 @@ class Turns:
     def __init__(self):
         self.active = False
         self._key = secrets.token_hex(24)
-        self._waiting: dict[tuple, _Batch] = {}
+        self._waiting: dict[str, _Batch] = {}
         self._last: OrderedDict[tuple, tuple[float, tuple[str, ...]]] = OrderedDict()
         self._changes: deque[tuple[float, str, str]] = deque(maxlen=512)
 
@@ -42,45 +44,64 @@ class Turns:
         self._changes.clear()
         self._key = secrets.token_hex(24)
 
+    def interrupt(self, umo: str) -> None:
+        """Release pending fragments before a command, withdrawal or unrelated turn."""
+        if batch := self._waiting.pop(umo, None):
+            batch.complete.set()
+
     async def join(
         self, db: Database, s: Scope, message_id: str, text: str
-    ) -> tuple[str, ...] | None:
-        """Return earlier lines to the last fragment, or None only to superseded fragments."""
-        key = (s.world, s.epoch, s.umo, s.subject, s.policy)
+    ) -> tuple[tuple[str, str], ...] | None:
+        """Keep source keys with earlier lines. Return None only for superseded turns."""
         now = time.monotonic()
-        batch = self._waiting.get(key)
+        batch = self._waiting.get(s.umo)
+        if batch is not None:
+            prior = batch.latest
+            if (
+                (prior.world, prior.epoch, prior.subject, prior.policy)
+                != (s.world, s.epoch, s.subject, s.policy)
+                or s.generation != prior.generation + 1
+                or now >= min(batch.last + 0.65, batch.first + 1.5)
+                or len(batch.lines) >= 6
+                or any(key == message_id for key, _ in batch.lines)
+            ):
+                self.interrupt(s.umo)
+                batch = None
         if batch is None:
             if len(self._waiting) >= 128:
                 return ()
-            batch = _Batch(now, now)
-            self._waiting[key] = batch
-        if len(batch.lines) >= 6 or now - batch.first >= 1.5 or batch.complete.is_set():
-            return ()
+            batch = _Batch(s, now, now)
+            self._waiting[s.umo] = batch
+        batch.latest = s
         batch.last = now
         batch.lines.append((message_id, text))
+
+        def valid(c):
+            try:
+                binding(c, s.world, s.epoch)
+                ctx = access(c, s.world, s.subject, int(time.time()))
+            except Problem:
+                return False
+            return (
+                ctx.version == s.policy
+                and ctx.contact["generation"] == s.generation
+                and ctx.contact["person_id"] == s.person
+                and "merge" in ctx.config.features
+                and all(ctx.allows(k) for k in ("merge", "record", "reference", "reply"))
+            )
+
         try:
             while not batch.complete.is_set():
                 delay = min(batch.last + 0.65, batch.first + 1.5) - time.monotonic()
                 if delay <= 0:
-                    if self._waiting.get(key) is batch:
-                        self._waiting.pop(key)
-                        if len(batch.lines) > 1:
-
-                            def valid(c):
-                                ctx = access(c, s.world, s.subject, int(time.time()))
-                                return (
-                                    ctx.version == s.policy
-                                    and "merge" in ctx.config.features
-                                    and all(
-                                        ctx.allows(k)
-                                        for k in ("merge", "record", "reference", "reply")
-                                    )
-                                )
-
-                            batch.accepted = await db.read(valid)
-                        batch.complete.set()
-                    else:
+                    # Only the final host request can commit a merge. Keep it
+                    # discoverable until the asynchronous policy check returns.
+                    if batch.latest is not s:
                         await batch.complete.wait()
+                    else:
+                        if len(batch.lines) > 1 and await db.read(valid):
+                            batch.accepted = self._waiting.get(s.umo) is batch
+                        break
                 else:
                     try:
                         await asyncio.wait_for(batch.complete.wait(), delay)
@@ -88,14 +109,12 @@ class Turns:
                         continue
             if not batch.accepted:
                 return ()
-            if batch.lines[-1][0] != message_id:
+            if batch.latest is not s:
                 return None
-            return tuple(line for _, line in batch.lines[:-1])
+            return tuple(batch.lines[:-1])
         finally:
-            if not batch.complete.is_set():
-                if self._waiting.get(key) is batch:
-                    self._waiting.pop(key)
-                batch.complete.set()
+            if self._waiting.get(s.umo) is batch:
+                self.interrupt(s.umo)
 
     def observe(self, s: Scope, model: str, req: Any) -> None:
         """Compare the first changing request block. Never retain input text, names or tool arguments."""

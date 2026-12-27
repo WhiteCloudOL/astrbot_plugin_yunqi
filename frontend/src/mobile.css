@@ -1,40 +1,4 @@
 @media (max-width: 1120px) {
-  .workspace {
-    --side: 78px;
-  }
-  .sidenav {
-    padding-inline: 12px;
-  }
-  .sidenav
-    :is(
-      .brandmark strong,
-      .brandmark span,
-      nav span,
-      nav small,
-      .sidefoot span,
-      .switch > span:nth-child(2),
-      .switch > .lucide,
-      .sidefoot svg
-    ) {
-    display: none;
-  }
-  .sidenav :is(.brandmark, .switch, nav button, .sidefoot) {
-    padding-inline: 0;
-    justify-content: center;
-    margin-inline: 0;
-  }
-  .switch {
-    border: 0;
-    background: none;
-    padding-block: 0;
-  }
-  .top :is(.collapse, .pipe) {
-    display: none;
-  }
-  .top {
-    min-height: 82px;
-    padding: 18px 0 24px;
-  }
   .story li {
     gap: 11px;
   }
@@ -62,29 +26,6 @@
   }
 }
 @media (max-width: 960px) {
-  .frame {
-    padding-inline: 20px;
-  }
-  .hero .illustration {
-    width: 43%;
-    right: 1%;
-  }
-  .hero-body {
-    width: 59%;
-  }
-  .hero h2 {
-    font-size: 21px;
-  }
-  .hero p {
-    font-size: 14px;
-  }
-  .hero-image {
-    width: 39%;
-    right: 2%;
-  }
-  .hero-button {
-    gap: 8px;
-  }
   .split {
     grid-template-columns: minmax(251px, 0.95fr) minmax(0, 1.6fr);
   }
@@ -223,68 +164,8 @@
   .desktop {
     display: none !important;
   }
-  .frame {
-    padding: 0 clamp(13px, 4.1vw, 24px) calc(97px + env(safe-area-inset-bottom));
-  }
   .mobile {
     display: flex;
-  }
-  .top {
-    padding: 15px 2px 21px;
-    min-height: 75px;
-    gap: 12px;
-  }
-  .top .row {
-    gap: 10px;
-  }
-  .mobile-role {
-    flex: 1;
-    min-width: 0;
-    justify-content: flex-start;
-    text-align: left;
-  }
-  .mobile-role .avatar {
-    width: 34px;
-    height: 34px;
-  }
-  .mobile-role strong {
-    font-size: 17px;
-  }
-  .mobile-role small {
-    font-size: 13px;
-    white-space: nowrap;
-    max-width: 30%;
-    text-overflow: ellipsis;
-    overflow: hidden;
-  }
-  .mobile-role > svg {
-    width: 14px;
-    color: var(--muted);
-  }
-  .searchbtn {
-    min-width: 0;
-    width: 38px;
-    height: 38px;
-    min-height: 38px;
-    border: 0;
-    padding: 0;
-    border-radius: 11px;
-    background: none;
-  }
-  .top .tools {
-    gap: 7px;
-    margin-right: -5px;
-  }
-  .tools :is(.icon, .searchbtn) {
-    color: var(--ink);
-  }
-  .tools svg.lucide {
-    width: 21px;
-    height: 21px;
-  }
-  .searchbtn span,
-  .searchbtn kbd {
-    display: none;
   }
   .bottom {
     position: fixed;
@@ -317,90 +198,10 @@
   .bottom .active svg {
     stroke-width: 2.3;
   }
-  .heading {
-    margin: 0 2px 20px;
-    gap: 5px;
-  }
-  h1 {
-    font-size: 27px;
-  }
-  .heading .date {
-    font-size: 13px;
-    margin-top: 6px;
-  }
-  .heading .secondary {
-    padding: 9px 12px;
-    min-height: 41px;
-    font-size: 14px;
-    gap: 7px;
-  }
-  .heading .buttons {
-    flex: none;
-  }
-  .heading .secondary svg {
-    width: 16px;
-    height: 16px;
-    stroke-width: 2.2;
-  }
-  .heading .create-plan {
-    padding-inline: 11px;
-  }
-  .heading .create-plan span {
-    display: none;
-  }
   .split {
     display: flex;
     flex-direction: column;
     align-items: stretch;
-  }
-  .hero {
-    width: 100%;
-    height: auto;
-    min-height: 161px;
-    padding: 20px 18px 14px;
-  }
-  .eyebrow {
-    font-size: 12px;
-    gap: 4px;
-  }
-  .eyebrow .dot {
-    display: none;
-  }
-  .hero .illustration {
-    width: 44%;
-    right: 1%;
-    max-width: 252px;
-  }
-  .hero-image {
-    width: 37%;
-    right: 3%;
-    border-radius: 13px;
-  }
-  .hero h2 {
-    font-size: clamp(19px, 4.75vw, 23px);
-    margin: 14px 0 5px;
-  }
-  .hero p {
-    font-size: 13px;
-    min-height: 20px;
-    line-height: 1.65;
-    -webkit-line-clamp: 2;
-  }
-  .hero-button {
-    padding: 0;
-    min-height: 34px;
-    gap: 8px;
-    margin-top: 14px;
-    background: none;
-    color: var(--accent);
-    font-size: 14px;
-    border: none;
-  }
-  .hero-button:hover {
-    box-shadow: none;
-  }
-  .hero-button svg {
-    width: 17px;
   }
   h2 {
     font-size: 18px;
@@ -502,21 +303,21 @@
   .sheet.center .surface {
     max-height: 92dvh;
   }
-  .sheet header,
+  .sheet > :where(.surface) > header,
   .sheet .sheet-body,
-  .sheet footer {
+  .sheet > :where(.surface) > footer {
     padding-inline: 19px;
   }
-  .sheet header {
+  .sheet > :where(.surface) > header {
     padding-block: 14px;
   }
-  .sheet footer {
+  .sheet > :where(.surface) > footer {
     flex-wrap: wrap;
     gap: 8px;
   }
-  .sheet footer .primary,
-  .sheet footer .secondary,
-  .sheet footer .destructive {
+  .sheet > :where(.surface) > footer .primary,
+  .sheet > :where(.surface) > footer .secondary,
+  .sheet > :where(.surface) > footer .destructive {
     flex-grow: 1;
   }
   .sheet .sheet-body {
@@ -566,10 +367,7 @@
   .small-panel .link {
     justify-content: flex-start;
   }
-  .tabs {
-    margin-right: calc(-1 * clamp(13px, 4.1vw, 24px));
-    padding-right: 18px;
-  }
+
   .toolbar > .filter {
     min-width: 100%;
     order: -1;
@@ -630,21 +428,8 @@
   }
 }
 @media (max-width: 370px) {
-  .heading .date {
-    font-size: 12px;
-  }
   h1 {
     font-size: 24px;
-  }
-  .heading .secondary {
-    font-size: 13px;
-    padding-inline: 9px;
-  }
-  .heading .buttons {
-    gap: 7px;
-  }
-  .heading .date {
-    white-space: normal;
   }
   .fields {
     grid-template-columns: minmax(0, 1fr);
@@ -752,15 +537,14 @@
 }
 
 @media (max-width: 760px) {
-  .heading .secondary,
   .tabs button,
   .outreach .detail-footer button,
   .outreach .detail-footer .primary,
   .outreach .detail-footer .secondary,
   .hero-button,
-  .sheet footer button,
+  .sheet > :where(.surface) > footer button,
   .topbar .icon,
-  .sheet header .icon,
+  .sheet > :where(.surface) > header .icon,
   .field input:not([type="checkbox"]),
   .field .selectlike,
   .field textarea,
@@ -813,5 +597,35 @@
   }
   .stats-strip {
     padding-block: 16px;
+  }
+}
+
+@media (max-width: 760px) {
+  html:has(.save-dock.dirty:not(.inline)) {
+    scroll-padding-bottom: calc(160px + env(safe-area-inset-bottom));
+  }
+  .page-tools > .tabs {
+    margin: 0;
+    gap: 3px;
+  }
+  .tabs button {
+    padding: 8px 12px;
+  }
+  .bottom.ui-rail[data-marked]::before {
+    border-radius: 22px;
+  }
+  .bottom button {
+    padding-inline: 2px;
+    border-radius: 22px;
+    white-space: nowrap;
+    font-size: clamp(11px, 3.04vw, 13px);
+  }
+}
+@media (max-width: 360px) {
+  .bottom button {
+    font-size: 10.5px;
+  }
+  .bottom button:nth-child(3) {
+    flex: 1.15;
   }
 }

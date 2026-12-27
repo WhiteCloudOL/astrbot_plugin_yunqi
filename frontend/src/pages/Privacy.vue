@@ -1,18 +1,29 @@
 <script setup lang="ts">
+import SettingScope from "../components/SettingScope.vue";
+import SourcePill from "../ui/SourcePill.vue";
+import { hasPin, resetPins, usePolicyScope } from "../usePolicyScope";
 import HelpTip from "../components/HelpTip.vue";
 import { computed, ref, watch } from "vue";
-import { ShieldCheck, ChevronRight } from "@lucide/vue";
+import SettingsHeading from "../components/SettingsHeading.vue";
+import Filter from "../components/Filter.vue";
+import {
+  ShieldCheck,
+  ChevronRight,
+  CalendarHeart,
+  MessagesSquare,
+  BookHeart,
+  Palette,
+  SearchX,
+  Sparkles,
+} from "@lucide/vue";
 import {
   state,
   go,
   api,
   action,
   sync,
-  worldTitle,
-  current,
   ready,
   useDraft,
-  useLoad,
   focus,
   type Row,
 } from "../state";
@@ -24,25 +35,28 @@ import DraftActions from "../components/DraftActions.vue";
 import Toggle from "../components/Toggle.vue";
 import Sheet from "../components/Sheet.vue";
 import Tags from "../components/Tags.vue";
-const props = defineProps<{ presetOnly?: boolean }>();
-const global =
-  props.presetOnly ||
-  !ready.value ||
-  state.args.level === "global" ||
-  (state.args.level !== "world" && !state.args.focus);
-const { data, error, loading, reload } = useLoad(async () =>
-  ready.value
-    ? api("world", {}, true)
-    : { ...(await api("setup", {}, true)), denied: state.host.denied || [] },
-);
+const {
+  level,
+  endpoint,
+  contact,
+  global,
+  pending,
+  target,
+  selected,
+  id,
+  data,
+  loading,
+  error,
+  reload,
+  label,
+  inherited,
+  pins,
+  empty,
+} = usePolicyScope();
 const draft = useDraft();
 const c = computed<Row>(() => draft.form.config);
-const source = computed(() =>
-  global ? data.value?.role_defaults : data.value?.config,
-);
-const defaults = computed(() =>
-  global ? data.value?.factory_defaults : data.value?.role_defaults,
-);
+const source = computed(() => data.value?.config);
+const defaults = computed(() => data.value?.parent);
 const selectedPreset = computed(
   () =>
     data.value?.presets?.find(
@@ -69,7 +83,6 @@ const defaultFeatures = computed<string[]>(() => {
   const managed: string[] = data.value?.preset_features || [];
   return [...inherited.filter((k) => !managed.includes(k)), ...preset.features];
 });
-const recommended = computed(() => selectedPreset.value || defaults.value);
 const featuresChanged = computed(() =>
   Object.keys(features).some(
     (k) => c.value?.features?.includes(k) !== defaultFeatures.value.includes(k),
@@ -80,7 +93,7 @@ function restoreFeatures() {
   const recommendation = selectedPreset.value || defaults.value;
   c.value.creative.auto_draw = recommendation.creative.auto_draw;
   c.value.creative.auto_space = recommendation.creative.auto_space;
-  if (global && selectedPreset.value) draft.form.auto_plan = true;
+  if (global.value && selectedPreset.value) draft.form.auto_plan = true;
   c.value.preset = "custom";
 }
 const presetChanged = computed(() => {
@@ -91,64 +104,55 @@ const presetChanged = computed(() => {
     (featuresChanged.value ||
       c.value.creative.auto_draw !== p.creative.auto_draw ||
       c.value.creative.auto_space !== p.creative.auto_space ||
-      (global && !!selectedPreset.value && !draft.form.auto_plan))
+      (global.value && !!selectedPreset.value && !draft.form.auto_plan))
   );
 });
-const revision = computed(() =>
-  global ? data.value?.global_revision : data.value?.revision,
-);
+const revision = computed(() => data.value?.revision);
 function reset(fresh = true) {
-  if (!data.value) return;
+  if (!source.value) return;
   draft.open(
-    props.presetOnly
-      ? "privacy/presets"
-      : global
-        ? "privacy/defaults"
-        : "world/privacy",
+    "features/" + id.value,
     {
       revision: revision.value,
       config: source.value,
-      ...(global
+      inherit: [],
+      ...(global.value
         ? { auto_plan: state.host.preferences?.auto_plan ?? true }
-        : { delivery_inherit: false }),
+        : {}),
     },
     fresh,
   );
   if (state.args.focus) focus(state.args.focus);
 }
 watch(data, (v) => {
-  if (v) reset(!!props.presetOnly);
+  if (v?.config) reset(false);
 });
 async function save() {
+  if (!source.value || !selected.value) return false;
   return action(
     async () => {
-      if (global)
-        await api("global_save", {
-          revision: draft.form.revision,
-          role_defaults: c.value,
-          auto_plan: draft.form.auto_plan,
-        });
-      else
-        await api("world_save", {
-          ...draft.form,
-          confirm: true,
-          ...(!draft.form.delivery_inherit &&
-          c.value.proactive_delivery !== source.value.proactive_delivery
-            ? { delivery: c.value.proactive_delivery }
-            : {}),
-        });
+      const auto_plan =
+        draft.form.auto_plan !== draft.original.auto_plan
+          ? draft.form.auto_plan
+          : undefined;
+      await api("platform_policy_save", {
+        ...target.value,
+        revision: draft.form.revision,
+        config: c.value,
+        inherit: draft.form.inherit,
+        auto_plan,
+        confirm: true,
+      });
       draft.discard();
       await sync();
       state.version++;
     },
-    global ? "已更新全局默认设置" : "已保存角色能力",
+    "已保存" + label.value + "功能设置",
   );
 }
-function setConfig(next: Row) {
+function setConfig(next: Row, autoPlan?: boolean) {
   draft.form.config = next;
-  if (global && next.preset !== "custom") draft.form.auto_plan = true;
-  if (!global) draft.form.delivery_inherit = false;
-  if (props.presetOnly && draft.dirty) mode.value = "features";
+  if (global.value && autoPlan != null) draft.form.auto_plan = autoPlan;
 }
 const notes: Record<string, string> = {
   merge:
@@ -169,46 +173,183 @@ const notes: Record<string, string> = {
   memory:
     "在私聊与群聊中使用云笺授权的相关记忆，支持本人私聊的一次待办跟进。未安装时自动跳过。",
 };
+const context = {
+  chat_life_context: "参考日程与生活状态",
+  chat_preference_context: "参考兴趣与喜好",
+  persona_hint: "优化角色表达",
+};
 const groups = [
-  ["生活与项目", ["planner", "diary", "project", "feeling"]],
-  [
-    "交流增强",
-    [
-      "analysis",
-      "learning",
-      "semantic",
-      "vision",
-      "voice",
-      "merge",
-      "fingerprints",
-    ],
-  ],
-  ["连接和发布", ["memory", "public_wall"]],
+  {
+    title: "对话上下文",
+    icon: Sparkles,
+    tone: "lilac",
+    keys: ["chat_life_context", "chat_preference_context", "persona_hint"],
+  },
+  {
+    title: "日常生活",
+    icon: CalendarHeart,
+    keys: ["planner", "diary", "project", "feeling"],
+  },
+  {
+    title: "交流与表达",
+    icon: MessagesSquare,
+    tone: "mint",
+    keys: ["merge", "analysis", "learning", "fingerprints"],
+  },
+  {
+    title: "理解与记忆",
+    icon: BookHeart,
+    tone: "lilac",
+    keys: ["memory", "semantic", "vision", "voice"],
+  },
+  {
+    title: "创作与发布",
+    icon: Palette,
+    tone: "peach",
+    keys: ["public_wall", "auto_draw", "auto_space"],
+  },
 ] as const;
+const names: Record<string, string> = {
+  ...features,
+  ...context,
+  auto_draw: "自主绘图",
+  auto_space: "自主发表空间",
+};
+const hints: Record<string, string> = {
+  chat_life_context: "结合时间与日程聊天，群聊只参考公开活动",
+  chat_preference_context: "自然带入角色的兴趣、喜好与生活习惯",
+  persona_hint: "结合性格、语气和场景示例调整表达",
+  planner: "按角色所在时区安排一天",
+  diary: "把已完成的事记进日记",
+  project: "为感兴趣的项目找下一步",
+  feeling: "从最近的活动中更新感受",
+  merge: "稍等片刻，一次回复连续的短句",
+  analysis: "整理对话里的约定、喜好和进展",
+  learning: "提取候选词句，供你审核",
+  fingerprints: "短暂对比相邻的模型请求",
+  memory: "在聊天时使用相关的云笺记忆",
+  semantic: "按意思查找相关的世界书条目",
+  vision: "优先使用现成的图片描述",
+  voice: "适合时用语音主动联系",
+  public_wall: "发布已审核并排期的动态",
+  auto_draw: "在生活中自主生成作品",
+  auto_space: "需要已配置的发布账号",
+};
+const query = ref("");
+const visible = computed(() => {
+  const text = query.value.trim().toLowerCase();
+  return groups
+    .map((g) => ({
+      ...g,
+      keys: g.keys.filter((k) =>
+        [g.title, names[k], hints[k], k].some((v) =>
+          v.toLowerCase().includes(text),
+        ),
+      ),
+    }))
+    .filter((g) => g.keys.length);
+});
+const creative = (key: string) => key === "auto_draw" || key === "auto_space";
+const enabled = (key: string) =>
+  key in context
+    ? !!c.value[key]
+    : creative(key)
+      ? !!c.value.creative[key]
+      : c.value.features.includes(key);
+const baseline = (key: string) =>
+  key in context
+    ? !!defaults.value[key]
+    : creative(key)
+      ? !!defaults.value.creative[key]
+      : defaults.value.features.includes(key);
+function featurePath(key: string) {
+  return key in context
+    ? key
+    : (creative(key) ? "creative." : "features.") + key;
+}
+function own(key: string) {
+  return (
+    enabled(key) !== baseline(key) ||
+    hasPin(pins.value, draft.form, featurePath(key))
+  );
+}
+function restore(key: string) {
+  const value = baseline(key);
+  if (enabled(key) !== value) update(key, value);
+  resetPins(pins.value, draft.form, featurePath(key));
+}
+function update(key: string, value: boolean) {
+  if (key in context) {
+    c.value[key] = value;
+    return;
+  }
+  if (!creative(key)) {
+    if (enabled(key) !== value) toggle(key);
+    return;
+  }
+  c.value.creative[key] = value;
+  c.value.preset = "custom";
+  if (key === "auto_space" && value && !enabled("public_wall"))
+    c.value.features.push("public_wall");
+}
 const memoryLocked = computed(() => !state.host.preferences?.yunjian_enabled);
 const selection = ref<string[]>([]),
   mode = ref("");
 function dismiss() {
-  if (props.presetOnly && mode.value === "features") reset();
   mode.value = "";
+}
+function removesDerived(next: string[], prior: string[]) {
+  return next.some(
+    (key) =>
+      ["learn", "record", "reference", "analysis", "relation"].includes(key) &&
+      !prior?.includes(key),
+  );
+}
+const withdrawing = computed(() =>
+  mode.value === "features"
+    ? removesDerived(c.value.denied, source.value.denied)
+    : removesDerived(
+        selection.value,
+        mode.value === "local" ? c.value.denied : data.value?.denied,
+      ),
+);
+function listed(key: "denied" | "bots") {
+  return (
+    hasPin(pins.value, draft.form, key) ||
+    JSON.stringify(c.value[key]) !== JSON.stringify(defaults.value[key])
+  );
+}
+function resetList(key: "denied" | "bots") {
+  c.value[key] = [...defaults.value[key]];
+  resetPins(pins.value, draft.form, key);
 }
 const changed = computed(
   () =>
     JSON.stringify(selection.value) !==
-    JSON.stringify(mode.value === "role" ? c.value.denied : data.value?.denied),
+    JSON.stringify(
+      mode.value === "local" ? c.value.denied : data.value?.denied,
+    ),
 );
 function toggle(k: string) {
   const base = selectedPreset.value?.key;
   if (c.value.features.includes(k))
     c.value.features = c.value.features.filter((x: string) => x !== k);
-  else c.value.features.push(k);
+  else {
+    // Preserve the original order when a switch is restored.
+    const order: string[] = source.value.features;
+    const next = [...c.value.features, k];
+    c.value.features = [
+      ...order.filter((item) => next.includes(item)),
+      ...next.filter((item) => !order.includes(item)),
+    ];
+  }
   if (data.value?.preset_features.includes(k)) {
     if (base) c.value.base_preset = base;
     c.value.preset = "custom";
   }
 }
 function confirm() {
-  if (mode.value === "role") {
+  if (mode.value === "local") {
     c.value.denied = [...selection.value];
     mode.value = "";
   } else if (mode.value === "global") mode.value = "check";
@@ -227,8 +368,9 @@ async function submit() {
   const before = source.value;
   if (
     mode.value !== "features" &&
-    (global ||
+    (global.value ||
       c.value.features.some((x: string) => !before.features.includes(x)) ||
+      removesDerived(c.value.denied, before.denied) ||
       before.preset !== c.value.preset)
   ) {
     mode.value = "features";
@@ -238,194 +380,166 @@ async function submit() {
 }
 </script>
 <template>
-  <Feedback
-    v-if="!data || !c"
-    :loading="loading"
-    :error="error"
-    @retry="reload"
-  />
-  <div v-else class="stack">
-    <div v-if="!presetOnly" class="row wrap between">
-      <div class="segmented scope-tabs">
-        <button
-          :class="{ active: global }"
-          @click="!global && go('privacy', { level: 'global' })"
-        >
-          全局默认
-        </button>
-        <button
-          v-if="ready"
-          :class="{ active: !global }"
-          @click="global && go('privacy', { level: 'world' })"
-        >
-          当前角色 · {{ worldTitle(current) }}
-        </button>
-      </div>
-      <button
-        v-if="ready"
-        class="secondary"
-        @click="go('policy', { level: global ? 'global' : 'world' })"
-      >
-        <b>主动联系与群聊参与设置</b><ChevronRight />
-      </button>
+  <div class="stack">
+    <div class="card ability-tools">
+      <SettingScope
+        v-model:level="level"
+        v-model:endpoint="endpoint"
+        v-model:contact="contact"
+        :disabled="draft.dirty || !!state.busy"
+        @loading="pending = $event"
+      />
+      <Filter v-model="query" placeholder="查找功能开关…" />
     </div>
-    <RolePresets
-      v-if="presetOnly || !global"
-      :config="c"
-      :source="source"
-      :defaults="defaults"
-      :data="data"
-      :global="global"
-      :auto-plan="
-        global ? draft.form.auto_plan : state.host.preferences?.auto_plan
-      "
-      @apply="setConfig"
+    <div v-if="!selected" class="callout" role="status">{{ empty }}</div>
+    <Feedback
+      v-else-if="!source || !c"
+      :loading="loading"
+      :error="error"
+      @retry="reload()"
     />
-    <div v-if="!presetOnly" class="duo">
-      <section class="card stack">
-        <header class="row between wrap">
-          <h2>角色能力</h2>
-        </header>
-        <p class="callout warn" v-if="state.host.model_guard">
-          额外模型调用已暂停。
-          <button
-            class="link"
-            @click="go('runtime', { focus: 'runtime-background_guard' })"
+    <template v-else-if="data">
+      <RolePresets
+        :pins="pins"
+        :form="draft.form"
+        v-show="!query.trim()"
+        :key="id"
+        :session="level === 'contact'"
+        :config="c"
+        :source="source"
+        :defaults="defaults"
+        :data="data"
+        :global="global"
+        :auto-plan="
+          global ? draft.form.auto_plan : state.host.preferences?.auto_plan
+        "
+        @apply="setConfig"
+      />
+
+      <div v-if="state.host.model_guard" class="callout warn">
+        额外模型调用已暂停。
+        <UiButton
+          class="link"
+          @click="go('runtime', { focus: 'runtime-background_guard' })"
+          >运行设置<ChevronRight
+        /></UiButton>
+      </div>
+      <div class="ability-board">
+        <section class="card ability-set" v-for="g in visible" :key="g.title">
+          <SettingsHeading
+            :icon="g.icon"
+            :tone="'tone' in g ? g.tone : undefined"
+            :title="g.title"
           >
-            运行设置<ChevronRight />
-          </button>
-        </p>
-        <section v-for="[label, keys] in groups" :key="label">
-          <h3>{{ label }}</h3>
+            <div v-if="global && g.title === '日常生活'" class="row tight">
+              <small>日程总开关</small>
+              <ResetButton
+                v-if="!draft.form.auto_plan"
+                label="自动生成日程"
+                @reset="draft.form.auto_plan = true"
+              />
+              <Toggle
+                v-model="draft.form.auto_plan"
+                label="自动生成日程总开关"
+                @update:model-value="c.preset = 'custom'"
+              />
+            </div>
+            <small v-else
+              >已开 {{ g.keys.filter(enabled).length }} /
+              {{ g.keys.length }}</small
+            >
+          </SettingsHeading>
           <div
-            class="perm"
-            v-for="k in keys"
+            class="ability-row"
+            v-for="k in g.keys"
             :key="k"
             :id="'feature-' + k"
             tabindex="-1"
           >
-            <div class="grow">
-              <b>{{ features[k] }}</b>
-              <HelpTip
-                v-if="notes[k]"
-                :text="notes[k]"
-                :label="features[k] + '帮助'"
+            <div class="info">
+              <div class="row tight wrap">
+                <b>{{ names[k] }}</b>
+                <SourcePill v-if="!global" :own="own(k)" :parent="inherited" />
+                <HelpTip
+                  :label="names[k] + '帮助'"
+                  :text="
+                    notes[k] ||
+                    hints[k] ||
+                    '需要已配置、可用的绘图服务或空间发布账号，运行限制与发布权限继续生效。'
+                  "
+                />
+                <UiButton
+                  v-if="k === 'memory'"
+                  class="link"
+                  @click="go('memory', { focus: 'memory-switch' })"
+                  >{{ memoryLocked ? "去开启" : "联动设置" }}<ChevronRight
+                /></UiButton>
+              </div>
+              <small
+                v-if="
+                  k === 'planner' &&
+                  !(global
+                    ? draft.form.auto_plan
+                    : state.host.preferences?.auto_plan)
+                "
+                class="warm-text"
+                >日程总开关已关闭，当前设置暂不生效</small
+              >
+              <small v-else>{{ hints[k] }}</small>
+            </div>
+            <div class="row tight">
+              <ResetButton
+                v-if="own(k)"
+                :label="names[k]"
+                :title="
+                  names[k] +
+                  ' · 恢复' +
+                  (global ? '默认值' : inherited + '设置')
+                "
+                @reset="restore(k)"
+              />
+              <Toggle
+                :model-value="enabled(k)"
+                :label="names[k]"
+                @update:model-value="update(k, $event)"
               />
             </div>
-            <button
-              v-if="k === 'memory'"
-              class="link"
-              @click="go('memory', { focus: 'memory-switch' })"
-            >
-              {{ memoryLocked ? "去开启" : "联动设置" }}<ChevronRight />
-            </button>
-            <Toggle
-              :model-value="c.features.includes(k)"
-              :label="features[k]"
-              @update:model-value="toggle(k)"
-            />
-            <ResetButton
-              :label="features[k]"
-              :disabled="c.features.includes(k) === defaultFeatures.includes(k)"
-              @reset="toggle(k)"
-            />
           </div>
+          <UiButton
+            v-if="ready && g.title === '创作与发布'"
+            class="link creative-link"
+            @click="go('drawing')"
+            >前往绘图服务<ChevronRight
+          /></UiButton>
         </section>
-        <section>
-          <h3>生活与创作</h3>
-          <div v-if="global" class="perm">
-            <div class="grow"><b>自动生成日程</b></div>
-            <Toggle
-              v-model="draft.form.auto_plan"
-              label="自动生成日程"
-              @update:model-value="c.preset = 'custom'"
-            />
-            <ResetButton
-              label="自动生成日程"
-              :disabled="draft.form.auto_plan"
-              @reset="draft.form.auto_plan = true"
-            />
-          </div>
-          <div
-            class="perm"
-            v-for="(label, key) in {
-              auto_draw: '自主绘图',
-              auto_space: '自主发表空间',
-            }"
-            :key="key"
+        <section class="card empty" v-if="!visible.length">
+          <SearchX />没有匹配的功能开关
+          <UiButton class="link" @click="query = ''">查看全部</UiButton>
+        </section>
+      </div>
+      <section class="card stack rules" id="restrictions" tabindex="-1">
+        <SettingsHeading :icon="ShieldCheck" title="全局限制" tone="sky">
+          <template #help
+            ><HelpTip
+              label="全局限制范围"
+              text="全局限制对所有平台和会话优先生效。"
+          /></template>
+          <UiButton
+            v-if="ready"
+            class="link"
+            @click="go('policy', { level, ...target })"
           >
-            <div class="grow">
-              <b>{{ label }}</b><HelpTip
-                text="需要已配置、可用的绘图服务或空间发布账号，运行限制与发布权限继续生效。"
-              />
-            </div>
-            <Toggle
-              v-model="c.creative[key]"
-              :label="label"
-              @update:model-value="
-                c.preset = 'custom';
-                key === 'auto_space' &&
-                  $event &&
-                  !c.features.includes('public_wall') &&
-                  c.features.push('public_wall');
-              "
-            />
-            <ResetButton
-              :label="label"
-              :disabled="c.creative[key] === recommended.creative[key]"
-              @reset="
-                c.creative[key] = recommended.creative[key];
-                c.preset = 'custom';
-                key === 'auto_space' &&
-                  c.creative[key] &&
-                  !c.features.includes('public_wall') &&
-                  c.features.push('public_wall');
-              "
-            />
+            主动联系与群聊参与设置<ChevronRight />
+          </UiButton>
+        </SettingsHeading>
+        <div class="checks">
+          <div>
+            <small>云栖服务</small
+            ><b>{{ state.host.enabled ? "运行中" : "已在运行设置中暂停" }}</b>
           </div>
-        </section>
-        <button
-          v-if="!global"
-          class="secondary"
-          @click="
-            selection = [...c.denied];
-            mode = 'role';
-          "
-        >
-          当前角色限制 · {{ c.denied.length }} 项<ChevronRight />
-        </button>
-        <label v-if="!global" class="field"
-          >忽略的机器人账号<Tags
-            v-model="c.bots"
-            placeholder="平台账号，用顿号分隔"
-        /></label>
-        <DraftActions
-          :draft="draft"
-          :revision="revision"
-          :defaults-changed="presetChanged"
-          :default-label="
-            selectedPreset ? selectedPreset.title + '预设' : '角色能力'
-          "
-          @defaults="restoreFeatures"
-          @save="submit"
-          @reset="reset()"
-        />
-      </section>
-      <aside class="card stack">
-        <h2 class="row">
-          <ShieldCheck />全局限制<HelpTip
-            label="全局限制范围"
-            text="全局限制对所有角色和会话优先生效。"
-          />
-        </h2>
-        <div>
-          <div class="fact">
-            云栖服务<b>{{
-              state.host.enabled ? "运行中" : "已在运行设置中暂停"
-            }}</b>
-          </div>
-          <div class="fact">
-            主动消息<b>{{
+          <div>
+            <small>主动消息</small
+            ><b>{{
               state.host.guard
                 ? "全局暂停"
                 : c.proactive_delivery
@@ -433,64 +547,114 @@ async function submit() {
                   : "默认关闭"
             }}</b>
           </div>
-          <div class="fact">
-            额外模型调用<b>{{
+          <div>
+            <small>额外模型调用</small
+            ><b>{{
               state.host.model_guard ? "全局禁止" : "受用途与额度控制"
             }}</b>
           </div>
         </div>
-        <p>
-          {{
-            data.denied.some((k: string) => permissions[k])
-              ? "全局禁用 · " +
-                data.denied
-                  .filter((k: string) => permissions[k])
-                  .map((k: string) => permissions[k])
-                  .join("、")
-              : "全局禁用项 · 无"
-          }}
-        </p>
-        <button
-          class="secondary"
-          @click="
-            selection = [...data.denied];
-            mode = 'global';
-          "
-        >
-          管理全局限制
-        </button>
-        <button
-          v-if="ready"
-          class="link"
-          @click="go('people', { tab: 'access' })"
-        >
-          用户与群聊权限<ChevronRight />
-        </button>
-      </aside>
-    </div>
+        <div class="row wrap gates">
+          <p>
+            {{
+              data.denied.some((k: string) => permissions[k])
+                ? "全局禁用 · " +
+                  data.denied
+                    .filter((k: string) => permissions[k])
+                    .map((k: string) => permissions[k])
+                    .join("、")
+                : "全局禁用项 · 无"
+            }}
+          </p>
+          <UiButton
+            class="secondary"
+            @click="
+              selection = [...data.denied];
+              mode = 'global';
+            "
+          >
+            管理全局限制
+          </UiButton>
+          <UiButton
+            v-if="ready"
+            class="link"
+            @click="go('people', { tab: 'access' })"
+          >
+            用户与群聊权限<ChevronRight />
+          </UiButton>
+        </div>
+        <div v-if="!global" class="row wrap">
+          <UiButton
+            v-if="!global"
+            class="secondary"
+            @click="
+              selection = [...c.denied];
+              mode = 'local';
+            "
+          >
+            {{ label }}限制 · {{ c.denied.length }} 项<ChevronRight />
+          </UiButton>
+          <SourcePill :own="listed('denied')" :parent="inherited" />
+          <ResetButton
+            v-if="listed('denied')"
+            :label="label + '限制'"
+            @reset="resetList('denied')"
+          />
+        </div>
+        <div id="ignore-bots" tabindex="-1" class="field">
+          <div class="row tight wrap">
+            <span>忽略的机器人账号</span>
+            <SourcePill
+              v-if="!global"
+              :own="listed('bots')"
+              :parent="inherited"
+            />
+            <ResetButton
+              v-if="listed('bots')"
+              label="忽略的机器人账号"
+              @reset="resetList('bots')"
+            />
+          </div>
+          <Tags
+            v-model="c.bots"
+            label="忽略的机器人账号"
+            placeholder="平台账号，用顿号分隔"
+          />
+        </div>
+      </section>
+      <DraftActions
+        :draft="draft"
+        :revision="revision"
+        :defaults-changed="presetChanged"
+        :default-label="
+          selectedPreset ? selectedPreset.title + '预设' : '功能开关'
+        "
+        @defaults="restoreFeatures"
+        @save="submit"
+        @reset="reset()"
+      />
+    </template>
   </div>
   <Sheet
     v-if="mode"
     center
     :title="
       mode === 'features'
-        ? presetOnly
-          ? '应用全局互动预设'
-          : global
-            ? '保存全局互动设置'
-            : '保存角色设置'
-        : mode === 'role'
-          ? '当前角色限制'
+        ? global
+          ? '保存全局互动设置'
+          : '保存' + label + '设置'
+        : mode === 'local'
+          ? label + '限制'
           : '全局限制'
     "
     @close="dismiss"
   >
+    <p v-if="withdrawing" class="callout warn">
+      禁止记录、引用、学习、关系更新或分析时，会清理所选范围内相应的自动学习内容或待审建议。暂时停用请用功能开关。
+    </p>
     <template v-if="mode === 'features'">
-      <h3 v-if="presetOnly">
-        {{ c?.preset === "custom" ? "自定义" : selectedPreset?.title }}
-      </h3>
       <p v-if="global">
-        更新所有仍在继承的角色。单独设置过的选项、暂停和授权会保留。
+        更新所有沿用全局设置的平台和会话。单独调整过的选项会保留。
       </p>
       <p v-if="c?.proactive_delivery !== source?.proactive_delivery">
         主动消息将{{ c?.proactive_delivery ? "开启" : "关闭" }}。
@@ -515,16 +679,16 @@ async function submit() {
         同时更新联系频率、勿扰时段和接话模式。
       </p>
       <p class="callout warn">
-        启用模型任务可能产生费用。关闭学习或分析会清除对应的待审核内容。
+        启用模型任务可能产生费用。关闭自动学习或分析后停止新增，已有待审内容会保留。
       </p>
     </template>
-    <template v-else-if="mode === 'global' || mode === 'role'">
-      <p v-if="mode === 'role'">
-        勾选要对当前角色禁用的功能，返回后保存角色设置即可生效。
+    <template v-else-if="mode === 'global' || mode === 'local'">
+      <p v-if="mode === 'local'">
+        勾选要对当前{{ label }}禁用的功能，返回后保存即可生效。
       </p>
       <div class="chip-group">
         <label class="chip" v-for="(name, k) in permissions" :key="k"
-          ><input type="checkbox" :value="k" v-model="selection" />禁止{{
+          ><UiInput type="checkbox" :value="k" v-model="selection" />禁止{{
             name
           }}</label
         >
@@ -532,7 +696,7 @@ async function submit() {
     </template>
     <template v-else>
       <p class="callout warn">
-        这项修改会影响全部角色。解除限制后，已有设置可能立即生效。
+        这项修改会影响全部平台。解除限制后，已有设置可能立即生效。
       </p>
       <p
         v-for="(name, k) in permissions"
@@ -543,74 +707,156 @@ async function submit() {
       </p>
     </template>
     <template #footer
-      ><button
+      ><UiButton
         class="secondary"
         @click="mode === 'check' ? (mode = 'global') : dismiss()"
       >
-        {{ presetOnly ? "取消" : "返回" }}</button
-      ><button
+        返回</UiButton
+      ><UiButton
         class="primary"
         :disabled="
-          !!state.busy || (['global', 'role'].includes(mode) && !changed)
+          !!state.busy || (['global', 'local'].includes(mode) && !changed)
         "
         @click="mode === 'features' ? submit() : confirm()"
       >
         {{
-          presetOnly
-            ? "应用预设"
-            : mode === "global"
-              ? "查看变更"
-              : mode === "role"
-                ? "应用到草稿"
-                : "确认保存"
+          mode === "global"
+            ? "查看变更"
+            : mode === "local"
+              ? "应用到草稿"
+              : "确认保存"
         }}
-      </button></template
+      </UiButton></template
     >
   </Sheet>
 </template>
 
 <style scoped>
-.scope-tabs {
+.ability-tools,
+.ability-row,
+.empty {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.ability-tools {
+  padding-block: 16px;
   flex-wrap: wrap;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 13px;
-  background: var(--surface);
-  border: 1px solid var(--line);
 }
-.scope-tabs button {
-  padding: 8px 16px;
-  border-radius: 10px;
-  color: var(--muted);
+.ability-tools .filter {
+  flex: 0 1 250px;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-.scope-tabs .active {
-  color: var(--accent);
-  background: var(--soft);
-  font-weight: 650;
-}
-.perm .link {
-  font-size: 0.85rem;
-}
-.perm {
-  gap: 8px;
-  flex-wrap: nowrap;
-  min-height: 59px;
-}
-.perm .grow {
+.ability-board {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 400px), 1fr));
+  gap: var(--gap);
   min-width: 0;
 }
-.perm :deep(.toggle) {
-  flex: 0 0 auto;
+.ability-set {
+  padding-block: 20px 10px;
+  min-width: 0;
 }
-@media (max-width: 540px) {
-  .perm .link {
-    max-width: 6.5em;
-    white-space: normal;
-    text-align: right;
+.ability-set .setting-title {
+  min-height: 38px;
+  margin-bottom: 6px;
+}
+.ability-set header small {
+  border-radius: 999px;
+  background: var(--subtle);
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.ability-row {
+  min-height: 71px;
+  padding: 10px 0;
+  min-width: 0;
+  gap: 7px;
+}
+.ability-row + .ability-row {
+  border-top: 1px solid var(--line);
+}
+.ability-row .info {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ability-row b,
+.ability-row .info b {
+  font-size: 15px;
+  font-weight: 600;
+}
+.ability-row small {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.ability-row .info > .row {
+  min-height: 32px;
+}
+.ability-row .link {
+  min-height: 32px;
+  font-size: 13px;
+  gap: 1px;
+}
+.ability-row .link svg {
+  width: 14px;
+}
+.ability-row > .row {
+  flex: none;
+}
+.creative-link {
+  min-height: 60px;
+}
+.empty {
+  flex-wrap: wrap;
+  justify-content: center;
+  color: var(--muted);
+}
+.checks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 10px;
+}
+.checks > div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  background: var(--subtle);
+  border-radius: 14px;
+  gap: 5px;
+  padding: 11px 15px;
+}
+.checks b {
+  font-size: 14px;
+}
+.gates p {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+@media (max-width: 700px) {
+  .ability-tools .filter {
+    flex: 1 1 100%;
+  }
+}
+@media (max-width: 480px) {
+  .ability-set {
+    padding: 16px 17px 7px;
+  }
+  .ability-row {
+    min-height: 67px;
+  }
+  .ability-row b,
+  .ability-row .info b {
+    font-size: 14px;
+  }
+  .ability-row small {
+    font-size: 12px;
+  }
+  .ability-row .link {
+    font-size: 12px;
   }
 }
 </style>

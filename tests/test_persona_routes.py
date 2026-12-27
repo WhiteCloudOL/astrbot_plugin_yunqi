@@ -8,7 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from active_roles import enable
 
+from yunqi.domain import layers
 from yunqi.domain.core import (
     Conflict,
     Incoming,
@@ -50,6 +52,7 @@ def role(tmp_path: Path):
         assert bindings.provision(c, host, TZ, now) == 0
         (item,) = bindings.catalog(c)
         assert not item["sessions"]
+        enable(c, item["id"], QQ.adapter, "secondary", "other", "old")
         yield c, item["id"], now
 
 
@@ -252,6 +255,13 @@ def test_login_switch_does_not_reassign_a_known_contact(role):
     """A reused adapter and UMO require a fresh arrival under the new login."""
     c, world, now = role
     initial = receive(c, QQ, now)
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (world,))
+    job = outreach.arrange(
+        c,
+        world,
+        outreach.Plan(contact=initial.contact, topic="散步", start=now + 60, end=now + 600),
+        now,
+    )
     new_login = replace(QQ, bot_account="990002")
     assert people.attach(c, [(new_login, UMO, "", USER, now + 1)], TZ) == 0
     assert bindings.audience_target(c, world, initial.audience) == QQ
@@ -263,6 +273,9 @@ def test_login_switch_does_not_reassign_a_known_contact(role):
         value(c, "SELECT audience_id FROM route WHERE world_id=? AND umo=?", (world, UMO))
         == current.audience
     )
+    assert value(c, "SELECT state FROM job WHERE id=?", (job,)) == "cancelled"
+    assert receive(c, QQ, now + 3).contact == initial.contact
+    assert (world, job) not in leases.due(c, now + 90)
 
 
 def test_scope_split_detaches_only_its_old_routes(role):
@@ -275,6 +288,7 @@ def test_scope_split_detaches_only_its_old_routes(role):
         bindings.create(c, QQ, "", TZ, now + 2)
     c.execute("UPDATE binding_head SET state='active' WHERE world_id=?", (world,))
     independent = bindings.create(c, QQ, "", TZ, now + 3)
+    enable(c, independent, QQ.adapter)
     with pytest.raises(Conflict):
         bindings.audience_target(c, world, original.audience)
     assert bindings.audience_target(c, world, other.audience) == extra
@@ -412,6 +426,7 @@ def test_profile_portable_move_before_first_chat(role, tmp_path: Path):
     real = replace(QQ, host_key=host.source, persona_key="stable:new", persona_name="new")
     with closing(migrate(tmp_path / "other.sqlite")) as dest:
         assert bindings.provision(dest, host, TZ, now) == 1
+        enable(dest, bindings.catalog(dest)[0]["id"], real.adapter)
         assert people.attach(dest, [(real, UMO, "", USER, now)], TZ) == 1
         check = portable.check_target(dest, package, profile, "", "")
         assert check["placeholder"] and not check["occupied"]
@@ -421,10 +436,17 @@ def test_profile_portable_move_before_first_chat(role, tmp_path: Path):
         (item,) = bindings.catalog(dest)
         assert item["id"] == world and item["state"] == "paused" and not item["sessions"]
         saved, imported = settings(dest, world)
+        assert not layers.SEPARATE.intersection(unpack(saved["settings"]))
         assert not saved["delivery"] and not imported.features
         assert imported.rules.contacts == {"private": False}
         assert imported.rules.air == "off" and not imported.rules.voice
         bindings.activate(dest, world, 1, profile, now)
+        assert settings(dest, world)[1].features == settings(dest, "")[1].features
+        assert (
+            value(dest, "SELECT namespace FROM config_version WHERE world_id=?", (world,))
+            == "staging_audit"
+        )
+        enable(dest, world, real.adapter)
         actual = receive(dest, real, now + 2)
         assert actual.world == world
         assert bindings.audience_target(dest, world, actual.audience) == real
@@ -449,6 +471,7 @@ def test_transfer_rechecks_empty_role_and_retires_source(role):
     assert bindings.provision(c, host, TZ, now) == 2
     preview = bindings.preview(c, world, seen, 1, "")
     assert preview["placeholder"]
+    enable(c, preview["placeholder"], QQ.adapter)
     receive(
         c,
         replace(QQ, persona_key=seen.persona_key, persona_name=seen.persona_name),
@@ -459,6 +482,7 @@ def test_transfer_rechecks_empty_role_and_retires_source(role):
     preview = bindings.preview(c, world, empty, 1, "")
     new = bindings.stage(c, world, empty, 1, "", [], preview["stamp"], now + 3)
     assert not settings(c, new)[1].features
+    assert not layers.SEPARATE.intersection(unpack(settings(c, new)[0]["settings"]))
     assert not bindings.provision(c, host, TZ, now + 4)
     assert not bindings.discover_scope(c, replace(QQ, adapter="new"), "", TZ, now + 4)
     bindings.rename(
@@ -496,6 +520,7 @@ def test_local_restore_keeps_installation_and_role_denials(tmp_path: Path):
             "UPDATE world_settings SET settings=?,delivery=1", (pack(cfg.model_dump()),)
         )
         assert preferences.initialize(c, {}, "", now)[1].yunjian_enabled
+        enable(c, world, QQ.adapter)
         user = receive(c, QQ, now)
         primary.change(
             c, world, primary.Change(revision=1, contact=user.subject, mode="add")
@@ -536,11 +561,13 @@ def test_local_restore_keeps_installation_and_role_denials(tmp_path: Path):
         assert not preferences.initialize(c, {}, "", now + 2)[1].yunjian_enabled
         assert not value(c, "SELECT count(*) FROM route")
         assert value(c, "SELECT mode FROM primary_identity") == "exclude"
-        assert not value(c, "SELECT inherit_admin OR relay FROM primary_policy")
+        protected = primary.roster(c, world, primary.Query())["summary"]["settings"]
+        assert not protected["inherit_admin"] and not protected["relay"]
         assert bindings.binding(c, world, editable=False)["state"] == "review"
         bindings.activate(c, world, 1, profile, now + 3)
         saved, cfg = settings(c, world)
         assert not saved["delivery"] and not cfg.features
+        assert not layers.SEPARATE.intersection(unpack(saved["settings"]))
         assert saved["pause_until"] == now + 120 and not saved["follow_rename"]
         assert value(c, "SELECT mute_until FROM contact") == now + 600
         assert not cfg.study.jargon and cfg.study.review == "manual"

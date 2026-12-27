@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { api, action, useList, go, state, type Row } from "../state";
+import { api, action, useList, state, type Row } from "../state";
 import More from "./More.vue";
 const props = defineProps<{ person: Row }>();
-const emit = defineEmits<{ plan: [topic: string]; details: [tab: string] }>();
+const emit = defineEmits<{
+  plan: [topic: string];
+  details: [tab: string];
+  plans: [];
+}>();
 const list = useList("suggestions", () => ({
   contact: props.person.id,
   limit: 6,
@@ -37,28 +41,28 @@ function dismiss(x: Row) {
       <div class="grow" v-if="x.kind === 'commitment'">
         <b>{{ kinds[x.body.action] }} · {{ x.body.topic }}</b>
         <p>{{ x.body.condition }}</p>
-        <button
+        <UiButton
           v-if="person.kind === 'private' && x.body.action === 'propose'"
           class="link"
           @click="emit('plan', x.body.topic)"
         >
           填写安排
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           v-if="
             person.kind === 'private' &&
             ['cancel', 'change'].includes(x.body.action)
           "
           class="link"
-          @click="go('outreach', { contact: person.id })"
+          @click="emit('plans')"
         >
           查看已有安排
-        </button>
+        </UiButton>
       </div>
       <div class="grow" v-else>
         <div v-for="(e, i) in x.body.items" :key="i">
           <p>{{ kinds[e.kind] }} · {{ e.value }}</p>
-          <button
+          <UiButton
             class="link"
             @click="
               emit(
@@ -68,12 +72,12 @@ function dismiss(x: Row) {
             "
           >
             {{ e.kind === "address_preference" ? "编辑称呼" : "编辑关系" }}
-          </button>
+          </UiButton>
         </div>
       </div>
-      <button class="tertiary" @click="dismiss(x)" :disabled="!!state.busy">
+      <UiButton class="tertiary" @click="dismiss(x)" :disabled="!!state.busy">
         移除
-      </button>
+      </UiButton>
     </div>
     <More :list="list" />
   </section>

@@ -2,8 +2,10 @@
 
 from contextlib import closing
 
+from active_roles import create_active
+
 from yunqi.domain.core import Incoming, Target, uid
-from yunqi.services import bindings, life, people
+from yunqi.services import life, people
 from yunqi.storage.database import migrate
 from yunqi.web import forms, operations
 
@@ -13,7 +15,7 @@ def test_initiative_overview_counts_only_effective_permissions_and_real_cycle(tm
     now = 1797576000
     target = Target("test", "local", "bot", "login", "stable", "Cloud")
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        world = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+        world = create_active(c, target, "", "Asia/Shanghai", now - 3600)
         c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (world,))
 
         def receive(user, group=""):

@@ -3,17 +3,17 @@
 from datetime import datetime, timedelta
 from secrets import randbelow
 
-from ..domain.core import Problem, Row, Target, day_bounds, digest, unpack, zone
+from ..domain.core import Problem, Row, day_bounds, digest, unpack, zone
 from ..domain.persona import persona_context
-from ..domain.policy import settings
+from ..domain.settings import WorldConfig
 from ..storage.database import DB, one, rows, value
 from . import life, media
 from .bindings import binding
 
 
-def context(c: DB, w: str, now: int) -> Row:
+def context(c: DB, w: str, now: int, *, adapter: str = "") -> Row:
     """Collect bounded public memories without loading private conversations or diaries."""
-    cfg = media.allowed(c, w, "publish")
+    cfg = media.allowed(c, w, "publish", adapter=adapter)
     tz = zone(cfg.timezone)
     start, end = day_bounds(now, cfg.timezone)
     state = life.state(c, w, now)
@@ -89,9 +89,9 @@ def context(c: DB, w: str, now: int) -> Row:
     }
 
 
-def cover_scene(c: DB, w: str, now: int, subject: str) -> str:
+def cover_scene(c: DB, w: str, now: int, subject: str, *, adapter: str = "") -> str:
     """Keep the image brief grounded in the same facts used for the caption."""
-    ctx = context(c, w, now)
+    ctx = context(c, w, now, adapter=adapter)
     if "角色本人出镜" in subject:
         subject += "。" + ctx["character"][:220]
     return (
@@ -115,7 +115,8 @@ def _stamp(cfg, epoch: int) -> str:
 
 def require_slot(c: DB, w: str, day: str, now: int) -> None:
     """Reject obsolete scheduled work before model calls, archiving and transport."""
-    cfg = media.allowed(c, w, "publish")
+    _, cfg = media.space_settings(c, w)
+    media.allowed(c, w, "publish", cfg=cfg)
     b = binding(c, w)
     if not (
         cfg.creative.space_timed
@@ -136,22 +137,20 @@ def tick(c: DB, now: int) -> None:
 
     for scope in rows(
         c,
-        """SELECT s.world_id FROM world_settings s JOIN binding_head h USING(world_id)
-       WHERE h.state='active' AND (json_extract(settings,'$.creative.space_timed')=1 OR EXISTS
-       (SELECT 1 FROM space_slot x WHERE x.world_id=s.world_id AND state IN ('waiting','running')))""",
+        """SELECT s.world_id,h.epoch,json_extract(s.settings,'$.creative.space_account') AS account
+           FROM world_settings s JOIN enabled_binding h USING(world_id)
+           WHERE h.state='active' AND (account!='' OR EXISTS
+           (SELECT 1 FROM space_slot x WHERE x.world_id=s.world_id AND state IN ('waiting','running')))""",
     ):
-        w = scope["world_id"]
-        s, cfg = settings(c, w)
-        p = cfg.creative
-        epoch = binding(c, w)["epoch"]
-        stamp = _stamp(cfg, epoch)
+        w, epoch = scope["world_id"], scope["epoch"]
         try:
-            media.allowed(c, w, "publish")
-            enabled = bool(
-                p.space_timed and p.space_account and "public_wall" in cfg.features
-            )
+            s, cfg = media.space_settings(c, w, scope["account"] or "")
+            media.allowed(c, w, "publish", cfg=cfg)
+            p = cfg.creative
+            stamp = _stamp(cfg, epoch)
+            enabled = p.space_timed and "public_wall" in cfg.features
         except Problem:
-            enabled = False
+            enabled, stamp = False, ""
         c.execute(
             """UPDATE space_slot SET state='cancelled' WHERE world_id=? AND state IN ('waiting','running')
             AND (NOT ? OR stamp!=? OR expires<=?)""",
@@ -210,7 +209,7 @@ def tick(c: DB, now: int) -> None:
             (w, now),
         ):
             try:
-                _advance(c, r, now, cfg)
+                _advance(c, r, now, cfg, s["adapter"])
             except Problem:
                 _delay(c, r, now)
 
@@ -223,7 +222,7 @@ def _delay(c: DB, r: Row, now: int) -> None:
     )
 
 
-def _advance(c: DB, r: Row, now: int, cfg) -> None:
+def _advance(c: DB, r: Row, now: int, cfg: WorldConfig, adapter: str) -> None:
     from ..jobs.background import Task, creative_room, drawing_config, enqueue
 
     w, day, epoch = r["world_id"], r["day"], r["epoch"]
@@ -263,12 +262,6 @@ def _advance(c: DB, r: Row, now: int, cfg) -> None:
             (state if state in ("published", "unknown") else "cancelled", *key),
         )
         return
-    if not any(
-        Target.from_row(route).key == p.space_account
-        for route in media.publication_routes(c, w, epoch)
-    ):
-        _delay(c, r, now)
-        return
     event, asset = r["event_id"], r["asset"]
     if r["task"]:
         task = one(
@@ -305,7 +298,7 @@ def _advance(c: DB, r: Row, now: int, cfg) -> None:
             or ""
         )
     try:
-        media.public_source(c, w, event, asset, now, qzone=True)
+        media.public_source(c, w, event, asset, now, qzone=True, adapter=adapter)
     except Problem:
         event = asset = ""
     job = ""
@@ -318,7 +311,9 @@ def _advance(c: DB, r: Row, now: int, cfg) -> None:
         rev, image_cfg = drawing_config(c, w)
         if image_cfg.base and image_cfg.model:
             subject = (
-                media.public_source(c, w, event, "", now)["fields"]["public_fact"]
+                media.public_source(c, w, event, "", now, adapter=adapter)["fields"][
+                    "public_fact"
+                ]
                 or "角色本人出镜，分享此刻的表情与心情"
             )
             try:
@@ -330,7 +325,7 @@ def _advance(c: DB, r: Row, now: int, cfg) -> None:
                         kind="images",
                         draw=media.Drawing(
                             title="空间随拍",
-                            scene=cover_scene(c, w, now, subject),
+                            scene=cover_scene(c, w, now, subject, adapter=adapter),
                             mode="第一视角" if event else "角色肖像",
                             event=event,
                             brief=True,

@@ -4,71 +4,39 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..adapters.providers import SLOTS
-from ..domain import presets
+from ..domain import layers, presets
 from ..domain.core import Conflict, Problem, Row, Target, digest, pack, unpack
 from ..domain.policy import access, settings
-from ..domain.settings import RoleDefaults, Rules
+from ..domain.settings import RoleDefaults, Rules, WorldConfig
 from ..jobs import background
 from ..services import (
     bindings,
     book,
+    creative,
     learning,
     life,
     mapping,
     media,
+    model_scope,
     outreach,
     people,
+    platforms,
     preferences,
     primary,
     usage,
 )
 from ..storage.database import DB, audit, changed, need, rows, value
 from . import forms as f
-from . import views
+from . import persona_import, policy_editor, views
 
 
-def configure(
-    c: DB, w: str, p: f.Config, now: int, *, inherited_delivery: bool | None = None
-) -> Row:
-    """Persist a complete versioned configuration snapshot under optimistic concurrency."""
+def configure(c: DB, w: str, p: f.Config, now: int) -> Row:
+    """Save role-owned content. Route older single-instance editors to their platform."""
     previous, cfg = settings(c, w)
     if p.revision != previous["revision"]:
         raise Conflict()
-    global_update = inherited_delivery is not None
-    override = cfg.delivery_override
-    if "delivery_override" not in unpack(previous["settings"]) and (
-        bool(previous["delivery"]) != cfg.proactive_delivery
-        or value(
-            c,
-            "SELECT 1 FROM audit WHERE world_id=? AND action='settings.change' AND json_extract(details,'$.delivery')=1 LIMIT 1",
-            (w,),
-        )
-    ):
-        override = bool(previous["delivery"])
-    if p.delivery_inherit:
-        if p.delivery is not None:
-            raise Problem("请选择继承全局设置或单独设置主动消息。")
-        override = None
-        inherited_delivery = RoleDefaults.model_validate(
-            unpack(need(c, "SELECT permits FROM control WHERE id=1")["permits"]).get(
-                "role_defaults", {}
-            )
-        ).proactive_delivery
-    elif p.delivery is not None:
-        override = p.delivery
-    delivery = bool(previous["delivery"])
-    if p.delivery is not None:
-        delivery = p.delivery
-    elif inherited_delivery is not None and override is None:
-        delivery = inherited_delivery
-    if (
-        delivery
-        and not previous["delivery"]
-        and not p.confirm
-        and inherited_delivery is None
-    ):
-        raise Problem("请先确认开启主动消息。")
+    if p.delivery_inherit and p.delivery is not None:
+        raise Problem("请选择沿用全局设置或单独设置主动消息。")
     if p.config is not None:
         previous_refs = {
             cfg.self_reference,
@@ -81,51 +49,49 @@ def configure(
         for ident in requested_refs - previous_refs:
             if not media.self_reference_asset(c, w, ident):
                 raise Problem("请选择当前角色允许用作绘图参考的作品。", 403)
-        if not global_update:
-            p.config.creative_overrides = dict(cfg.creative_overrides)
-            for key in ("auto_draw", "auto_space"):
-                if getattr(p.config.creative, key) != getattr(cfg.creative, key):
-                    p.config.creative_overrides[key] = getattr(p.config.creative, key)
-            if ("public_wall" in p.config.features) != ("public_wall" in cfg.features):
-                p.config.creative_overrides["public_wall"] = (
-                    "public_wall" in p.config.features
-                )
-        p.config.delivery_override = override
-        p.config.proactive_delivery = delivery
-        if (
-            ("public_wall" in cfg.features) != ("public_wall" in p.config.features)
-            or cfg.creative.space_account != p.config.creative.space_account
-            or cfg.creative.space_reply_mode != p.config.creative.space_reply_mode
+        if (p.config.models and p.config.models != cfg.models) or (
+            p.config.model_policy and p.config.model_policy != cfg.model_policy
         ):
+            raise Problem("请在模型与用量中按平台或会话设置模型。")
+        if cfg.creative.space_account != p.config.creative.space_account:
             c.execute("DELETE FROM space_scan WHERE world_id=?", (w,))
-        presets.normalize(p.config, cfg)
-        cfg = p.config
-        if any(slot not in SLOTS for slot in cfg.models):
-            raise Problem("请按服务商能力选择模型。")
-        if {"learn", "record", "reference"} & set(cfg.denied):
-            c.execute(
-                "DELETE FROM phrase WHERE world_id=? AND id IN (SELECT phrase_id FROM evidence_link WHERE world_id=?)",
-                (w, w),
-            )
-        if {"record", "reference"} & set(cfg.denied):
-            c.execute("DELETE FROM proposal WHERE world_id=?", (w,))
-        else:
-            if "relation" in cfg.denied:
-                c.execute("DELETE FROM proposal WHERE world_id=? AND kind='relation'", (w,))
-            if "analysis" not in cfg.features or "analysis" in cfg.denied:
-                c.execute(
-                    "DELETE FROM proposal WHERE world_id=? AND json_type(body,'$.project_idea') IS NULL",
-                    (w,),
-                )
-    else:
-        before = cfg.model_copy(deep=True)
-        cfg.delivery_override = override
-        cfg.proactive_delivery = delivery
-        if cfg.proactive_delivery != before.proactive_delivery:
-            presets.normalize(cfg, before)
+    proposed = p.config or cfg.model_copy(deep=True)
+    if (
+        p.pause is not None
+        or not p.profile_only
+        and (
+            p.delivery is not None
+            or p.delivery_inherit
+            or layers.shared(proposed) != layers.shared(cfg)
+        )
+    ):
+        endpoint = previous.get("adapter", "")
+        if not endpoint:
+            raise Problem("请选择全局、平台或会话后再修改互动设置。")
+        snap = policy_editor.snapshot(c, w, 0, policy_editor.Scope(endpoint=endpoint))
+        if p.delivery_inherit:
+            proposed.proactive_delivery = snap["parent"]["proactive_delivery"]
+        elif p.delivery is not None:
+            proposed.proactive_delivery = p.delivery
+        policy_editor.save(
+            c,
+            w,
+            0,
+            policy_editor.Change(
+                endpoint=endpoint,
+                revision=snap["revision"],
+                config=proposed,
+                confirm=p.confirm,
+                pause=p.pause,
+                pin_delivery=p.delivery is not None,
+                inherit_delivery=p.delivery_inherit,
+            ),
+            now,
+        )
+    cfg = proposed
     follow = p.follow if p.follow is not None else previous["follow_rename"]
     pause = p.pause if p.pause is not None else previous["pause_until"]
-    info = pack(cfg.model_dump())
+    info = pack(layers.profile(cfg))
     changed(
         c.execute(
             "UPDATE world SET revision=revision+1,timezone=? WHERE id=? AND revision=?",
@@ -133,35 +99,43 @@ def configure(
         )
     )
     c.execute(
-        """UPDATE world_settings SET settings=?,delivery=?,follow_rename=?,pause_until=?,security_version=security_version+1
+        """UPDATE world_settings SET settings=?,follow_rename=?,security_version=security_version+1
              WHERE world_id=?""",
-        (info, delivery, follow, pause, w),
+        (info, follow, w),
     )
     c.execute(
         "INSERT INTO config_version VALUES(?,'world',?,1,?,?)",
         (w, p.revision + 1, info, now),
     )
-    if bool(delivery) != bool(previous["delivery"]):
-        # Retire dormant work from earlier installations before enabling the next cycle.
-        outreach.stop_delivery(c, w, now)
-        if delivery:
-            outreach.rituals(c, now, resume_world=w)
-    elif delivery:
+    if value(c, "SELECT 1 FROM dispatch_enabled WHERE world_id=?", (w,)):
         c.execute(
             """UPDATE job SET next_at=min(?,expires_at-1),state='ready',revision=revision+1,lease_until=NULL,worker_id=NULL
                   WHERE world_id=? AND state IN ('ready','waiting','running')""",
             (now, w),
         )
-    if "public_wall" not in cfg.features or "publish" in cfg.denied:
-        c.execute(
-            "UPDATE draft SET state='draft',revision=revision+1 WHERE world_id=? AND target!='wall' AND state='scheduled'",
+    if p.config:
+        for scheduled in rows(
+            c,
+            "SELECT * FROM draft WHERE world_id=? AND target!='wall' AND state='scheduled'",
             (w,),
-        )
-    if delivery and f.revokes_followups(p, now):
-        outreach.retire_followups(c, now, w)
+        ):
+            try:
+                creative.permitted_space(c, w, scheduled, now)
+            except Problem:
+                c.execute(
+                    "UPDATE draft SET state='draft',revision=revision+1 WHERE world_id=? AND id=? AND state='scheduled'",
+                    (w, scheduled["id"]),
+                )
     if p.config:
         background.cycles(c, w, now)
-    audit(c, w, "admin", "settings.change", delivery=int(delivery), pause=int(pause > now))
+    audit(
+        c,
+        w,
+        "admin",
+        "settings.change",
+        delivery=int(cfg.proactive_delivery),
+        pause=int(pause > now),
+    )
     return views.world(c, w)
 
 
@@ -224,6 +198,87 @@ def _bulk(c: DB, w: str, p: f.Bulk, now: int) -> Row:
             people.edit(c, w, edit, now)
         audit(c, w, "admin", "bulk", count=len(edits))
     return {"items": changes, "stamp": stamp, "applied": len(edits) if p.stamp else 0}
+
+
+def finish_setup(c: DB, patch: f.FinishSetup, inventory: list[Row], now: int) -> set[str]:
+    """Check each draft against its original scope before applying inherited defaults."""
+    if value(c, "SELECT revision FROM control WHERE id=1") != patch.global_revision:
+        raise Conflict("全局设置已变更，请重新载入配置向导。")
+    seen = set()
+    for profile in patch.profiles:
+        w = profile.world
+        if w in seen:
+            raise Problem("同一角色只能提交一份档案。")
+        seen.add(w)
+        bindings.binding(c, w, profile.epoch)
+        before, current = settings(c, w)
+        if before["revision"] != profile.revision:
+            raise Conflict("角色档案已变更，请重新载入配置向导。")
+        if profile.books:
+            imported = persona_import.save_books(c, w, profile.epoch, profile.books)
+            if imported["skipped"]:
+                raise Conflict("世界书中有重名或重复内容，请检查本次选中的条目。")
+        fields = profile.fields.model_dump(exclude_unset=True)
+        updated = WorldConfig.model_validate({**current.model_dump(), **fields})
+        if current != updated:
+            configure(
+                c,
+                w,
+                f.Config(revision=profile.revision, config=updated, profile_only=True),
+                now,
+            )
+    if patch.role_defaults is not None:
+        execute(
+            c,
+            "global_save",
+            "",
+            0,
+            f.Global(revision=patch.global_revision, role_defaults=patch.role_defaults),
+            now,
+            prompts=None,
+        )
+    if patch.primary_settings is not None or patch.interactions is not None:
+        source = policy_editor.snapshot(c, "", 0, policy_editor.Scope())
+        config = None
+        if patch.interactions:
+            config = WorldConfig.model_validate(
+                {**source["config"], **patch.interactions.model_dump(exclude_unset=True)}
+            )
+        policy_editor.save(
+            c,
+            "",
+            0,
+            policy_editor.Change(
+                revision=source["revision"],
+                config=config,
+                primary_settings=patch.primary_settings,
+            ),
+            now,
+        )
+    changed_roles = platforms.save(c, patch.platforms, inventory, now)
+    scopes = set()
+    available = {item["id"] for item in inventory}
+    for budget in patch.budgets:
+        if (budget.dimension, budget.period, budget.metric) != ("global", "day", "total"):
+            raise Problem("向导只调整对应范围的每日总额。")
+        if budget.level == "contact":
+            bindings.binding(c, budget.world, budget.epoch)
+        elif budget.level == "adapter" and budget.endpoint not in available:
+            raise Conflict("平台列表已变化，请刷新后重试。")
+        key = budget.keys(c, budget.world)[-1]
+        if key in scopes:
+            raise Problem("同一范围只能提交一次每日总额。")
+        scopes.add(key)
+        existing = rows(
+            c,
+            """SELECT id FROM quota_rule WHERE scope=? AND dimension='global'
+                         AND period='day' AND metric='total'""",
+            (key,),
+        )
+        if [r["id"] for r in existing] != ([budget.id] if budget.id else []):
+            raise Conflict("每日总额已变化，请重新载入。")
+        usage.save_quota(c, budget.world, budget, now)
+    return changed_roles
 
 
 def execute(
@@ -355,6 +410,10 @@ def execute(
         return {}
     if op == "bulk":
         return _bulk(c, w, p, now)
+    if op == "platform_policy":
+        return policy_editor.snapshot(c, w, epoch, p)
+    if op == "platform_policy_save":
+        return policy_editor.save(c, w, epoch, p, now)
     if op == "world":
         return views.world(c, w)
     if op == "world_save":
@@ -366,6 +425,7 @@ def execute(
             raise Conflict()
         permits = unpack(g["permits"])
         if p.denied is not None:
+            policy_editor.withdraw(c, set(p.denied) - set(permits.get("deny", [])), {})
             permits["deny"] = p.denied
         if p.auto_plan is not None:
             preferences.set_plan_default(c, p.auto_plan, now)
@@ -374,23 +434,8 @@ def execute(
             old = RoleDefaults.model_validate(permits.get("role_defaults", {}))
             presets.normalize(new, old)
             permits["role_defaults"] = new.model_dump()
-            for item in rows(c, "SELECT world_id FROM binding_head WHERE state='active'"):
-                role = item["world_id"]
-                saved, existing = settings(c, role)
-                updated = presets.inherit(existing, old, new)
-                if updated != existing or old.proactive_delivery != new.proactive_delivery:
-                    configure(
-                        c,
-                        role,
-                        f.Config(revision=saved["revision"], config=updated),
-                        now,
-                        inherited_delivery=new.proactive_delivery,
-                    )
+            c.execute("UPDATE world_settings SET delivery=?", (new.proactive_delivery,))
         limits = pack(permits)
-        if {"learn", "record", "reference"} & set(p.denied or []):
-            c.execute(
-                "DELETE FROM phrase WHERE EXISTS(SELECT 1 FROM evidence_link e WHERE e.world_id=phrase.world_id AND e.phrase_id=phrase.id)"
-            )
         changed(
             c.execute(
                 "UPDATE control SET revision=revision+1,paused_until=?,permits=? WHERE id=1 AND revision=?",
@@ -402,6 +447,10 @@ def execute(
                WHERE state IN ('running','ready','waiting')""",
             (now,),
         )
+        if p.role_defaults is not None:
+            policy_editor.refresh(
+                c, now, delivery_changed=old.proactive_delivery != new.proactive_delivery
+            )
         if f.revokes_followups(p, now):
             outreach.retire_followups(c, now)
         audit(c, None, "admin", "global.change", paused=int(pause > now))
@@ -411,7 +460,7 @@ def execute(
     if op == "today":
         return views.today(c, w, now)
     if op == "jobs":
-        return views.jobs(c, w, p)
+        return views.jobs(c, w, p, now=now)
     if op == "outreach_sessions":
         return views.outreach_sessions(c, w, p)
     if op == "initiative_status":
@@ -422,7 +471,19 @@ def execute(
         return {"id": outreach.arrange(c, w, p, now)}
     if op == "job_change":
         outreach.change(
-            c, w, p.id, p.revision, p.action, now, start=p.start, end=p.end, asset=p.asset
+            c,
+            w,
+            p.id,
+            p.revision,
+            p.action,
+            now,
+            start=p.start,
+            end=p.end,
+            asset=p.asset,
+            kind=p.kind,
+            topic=p.topic,
+            approved_text=p.approved_text,
+            confirm=p.confirm,
         )
         return {"id": p.id}
     if op == "decisions":
@@ -557,8 +618,7 @@ def execute(
     if op == "moment_save":
         return {"id": media.draft(c, w, p, now)}
     if op == "moment_change":
-        s, cfg = settings(c, w)
-        enabled = bool(verified and p.confirm and "public_wall" in cfg.features)
+        enabled = bool(verified and p.confirm)
         media.change_moment(c, w, epoch, p.id, p.revision, p.action, now, enabled=enabled)
         return {}
     if op == "scene":
@@ -573,6 +633,12 @@ def execute(
     if op == "task_cancel":
         background.cancel(c, w, p.id, p.revision, now)
         return {}
+    if isinstance(p, f.ModelScope) and p.level == "contact":
+        bindings.binding(c, w, epoch)
+    if op == "model_scope":
+        return model_scope.snapshot(c, w, p)
+    if op == "model_scope_save":
+        return model_scope.save(c, w, p)
     if op == "prompts":
         return {
             "slots": [
@@ -581,14 +647,20 @@ def execute(
             ],
         }
     if op == "prompt":
-        return prompts.preview(c, w, p.slot, p.scope)
+        return prompts.preview(c, w, p.slot, p.keys(c, w))
     if op == "prompt_reset":
-        prompts.reset(c, w, p.scope, p.guard, now)
+        prompts.reset(c, w, p.keys(c, w), p.guard, now)
         return {}
     if op == "prompt_save":
-        return prompts.save(c, w, p.scope, p.slot, p.revision, p.draft or "", now)
+        return prompts.save(c, w, p.keys(c, w), p.slot, p.revision, p.draft or "", now)
     if op == "quotas":
-        return {"items": usage.quotas(c, w, now)}
+        key = p.keys(c, w)[-1]
+        return {
+            "items": usage.quotas(c, w, now, p),
+            "key": key,
+            "person": p.level == "contact"
+            and bool(model_scope.ledger_keys(c, w, p.contact)["person_scope"]),
+        }
     if op in ("quota_save", "quota_remove"):
         return {"id": usage.save_quota(c, w, p, now, remove=op == "quota_remove")}
     if op == "usage":

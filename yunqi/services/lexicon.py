@@ -317,6 +317,10 @@ def summary(c: DB, w: str, cfg: WorldConfig, now: int) -> Row:
         count(*) FILTER (WHERE p.kind='expression') AS expression,
         count(*) FILTER (WHERE p.kind='jargon') AS jargon,
         count(*) FILTER (WHERE p.state='pending' AND (p.expires_at IS NULL OR p.expires_at>?)) AS pending,
+        count(*) FILTER (WHERE p.kind='expression' AND p.state='pending'
+            AND (p.expires_at IS NULL OR p.expires_at>?)) AS pending_expression,
+        count(*) FILTER (WHERE p.kind='jargon' AND p.state='pending'
+            AND (p.expires_at IS NULL OR p.expires_at>?)) AS pending_jargon,
         count(*) FILTER (WHERE p.state IN ('understand','use') AND (p.expires_at IS NULL OR p.expires_at>?)) AS active,
         count(*) FILTER (WHERE p.state IN ('disabled','frozen') AND (p.expires_at IS NULL OR p.expires_at>?)) AS disabled,
         count(*) FILTER (WHERE p.expires_at<=?) AS expired,
@@ -327,7 +331,7 @@ def summary(c: DB, w: str, cfg: WorldConfig, now: int) -> Row:
         FROM phrase p LEFT JOIN phrase_meta m ON p.world_id=m.world_id AND p.id=m.phrase_id
         LEFT JOIN audience_endpoint d ON p.world_id=d.world_id AND p.audience_id=d.audience_id
         WHERE p.world_id=? AND d.platform IS NOT 'webchat'""",
-        (now, now, now, now, w, w),
+        (now, now, now, now, now, now, w, w),
     )
     denied = set(
         json.loads(value(c, "SELECT permits FROM control WHERE id=1")).get("deny", ())

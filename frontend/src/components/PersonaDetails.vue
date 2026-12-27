@@ -259,7 +259,7 @@ defineExpose({ open });
       </template>
       <template v-else-if="section === 'templates'">
         <label class="field"
-          >关系名称<input
+          >关系名称<UiInput
             data-focus
             maxlength="120"
             v-model.trim="key"
@@ -374,7 +374,7 @@ defineExpose({ open });
       </p>
     </template>
     <template #footer>
-      <button
+      <UiButton
         v-if="
           !adding &&
           !remove &&
@@ -384,16 +384,17 @@ defineExpose({ open });
         @click="remove = true"
       >
         <Trash2 />移除
-      </button>
+      </UiButton>
       <span class="grow" />
-      <button class="secondary" @click="close">取消</button>
-      <button
+      <UiButton class="secondary" @click="close">取消</UiButton>
+      <UiButton
         :class="remove ? 'destructive' : 'primary'"
         :disabled="!!issue"
+        v-check-dates
         @click="apply"
       >
         {{ remove ? "确认移除" : "应用到草稿" }}
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

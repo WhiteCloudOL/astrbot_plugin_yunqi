@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -255,7 +256,8 @@ def _term(batch: list[Sample]) -> str:
 class Learning:
     """Bounded in-memory windows. Neither raw messages nor their authors go into the prompt cache."""
 
-    def __init__(self, db: Database, providers: Any):
+    def __init__(self, db: Database, providers: Any, recalled: Collection[str] = ()):
+        self.recalled = recalled
         self.db = db
         self.providers = providers
         self.samples: OrderedDict[tuple[str, str, int, int], deque[Sample]] = OrderedDict()
@@ -270,6 +272,16 @@ class Learning:
             for key in list(cache):
                 if not w or key[0] == w:
                     del cache[key]
+
+    def retract(self, source: str) -> None:
+        """Discard a withdrawn sample without dropping unrelated messages."""
+        for key, batch in list(self.samples.items()):
+            for sample in batch:
+                if sample.fingerprint == source:
+                    batch.remove(sample)
+                    if not batch:
+                        del self.samples[key]
+                    break
 
     def expire(self, now: int) -> None:
         """Retire idle sample windows even if a conversation never resumes.
@@ -320,7 +332,7 @@ class Learning:
             self.samples.popitem(last=False)
         while buf and buf[0].at <= inc.at - 86400:
             buf.popleft()
-        if any(
+        if inc.fingerprint in self.recalled or any(
             x.fingerprint == inc.fingerprint or normalize(x.text) == normalize(text)
             for x in buf
         ):
@@ -354,6 +366,8 @@ class Learning:
     async def _process(self, s: Scope, batch: list[Sample]) -> None:
         def validate(c: DB) -> LearningOptions:
             now = clock()
+            if any(item.fingerprint in self.recalled for item in batch):
+                raise Problem("学习样本包含已撤回的消息。", 409)
             if any(item.at <= now - 86400 for item in batch):
                 raise Problem("学习样本已过期。", 409)
             for ident in {i.contact for i in batch} | {s.subject}:

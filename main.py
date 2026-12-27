@@ -1,6 +1,7 @@
 """AstrBot entry point for Yunqi. Registration and lifecycle only."""
 
 import asyncio
+from copy import copy
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -27,7 +28,11 @@ class SupportedPlatform(filter.CustomFilter):
 
     def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
         """Apply the platform check before parsing command arguments."""
-        return supported_event(event)
+        return bool(
+            Observe.active
+            and supported_event(event)
+            and Observe.active.adapter_enabled(event, commands=True)
+        )
 
 
 class Observe(filter.CustomFilter):
@@ -105,6 +110,7 @@ class Yunqi(Star):
     async def _answer(
         self, event: AstrMessageEvent, line: str, *, follow: bool = False
     ) -> str:
+        self.runtime.turns.interrupt(str(event.unified_msg_origin))
         event.stop_event()
         event.should_call_llm(True)
         if not self.runtime.enabled:
@@ -125,6 +131,7 @@ class Yunqi(Star):
         if (
             not supported_event(event)
             or event.get_extra(ADMISSION) != self.runtime.activation
+            or not await self.runtime.accepts(event)
         ):
             return
         try:
@@ -145,7 +152,7 @@ class Yunqi(Star):
     @filter.custom_filter(SupportedPlatform, False)
     async def yunqi(self, event: AstrMessageEvent, line: GreedyStr):
         """使用 /云栖 帮助 查看本会话的称呼、约定、暂停和隐私命令。"""
-        if supported_event(event):
+        if supported_event(event) and await self.runtime.accepts(event, command=str(line)):
             yield event.plain_result(await self._answer(event, str(line)))
 
     async def _creative_request(
@@ -157,8 +164,8 @@ class Yunqi(Star):
         self_portrait: bool = False,
     ) -> str:
         """Submit a model-selected creation using the authenticated conversation."""
-        if not supported_event(event):
-            return "当前平台不支持此创作工具。"
+        if not supported_event(event) or not await self.runtime.accepts(event):
+            return "当前角色未在此平台启用创作工具。"
         if not self.runtime.enabled:
             return "云栖已停用。"
         # Coalesce identical tool retries while allowing different requests in
@@ -223,7 +230,7 @@ class Yunqi(Star):
     @filter.on_waiting_llm_request(priority=-80)
     async def short_messages(self, event: AstrMessageEvent) -> None:
         """Coalesce opted-in private fragments before the host acquires its conversation lock."""
-        if not supported_event(event):
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             self.runtime.ensure_conversation(event)
@@ -243,7 +250,17 @@ class Yunqi(Star):
     @filter.on_llm_request(priority=20)
     async def before_chat(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """Add minimal turn-specific information to the primary request."""
-        if not supported_event(event) or getattr(req, "_plugin_id", None):
+        if not supported_event(event) or not await self.runtime.accepts(event):
+            tools = getattr(req, "func_tool", None)
+            if tools and any(
+                getattr(tool, "name", "") in ("yunqi_draw", "yunqi_publish_space")
+                for tool in getattr(tools, "tools", ())
+            ):
+                req.func_tool = copy(tools)
+                req.func_tool.remove_tool("yunqi_draw")
+                req.func_tool.remove_tool("yunqi_publish_space")
+            return
+        if getattr(req, "_plugin_id", None):
             return
         try:
             self.runtime.ensure_conversation(event)
@@ -265,7 +282,7 @@ class Yunqi(Star):
             event: Current authorized AstrBot turn.
             resp: Model-owned response being prepared by AstrBot.
         """
-        if not supported_event(event) or not self.runtime.enabled:
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             if clean_response(resp):
@@ -282,7 +299,7 @@ class Yunqi(Star):
         Args:
             event: Host event in the delivery preparation stage.
         """
-        if not supported_event(event) or not self.runtime.enabled:
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             if clean_result(event.get_result()):
@@ -295,7 +312,7 @@ class Yunqi(Star):
     @filter.on_llm_response(priority=-10)
     async def record_usage(self, event: AstrMessageEvent, resp: LLMResponse) -> None:
         """Strip transient delivery instructions before history and observe provider usage."""
-        if not supported_event(event):
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             presentation.clean(self.runtime, event, resp)
@@ -308,7 +325,7 @@ class Yunqi(Star):
         self, event: AstrMessageEvent, run_context: Any, response: LLMResponse | None
     ) -> None:
         """Capture only a verified assistant turn before native delivery."""
-        if not supported_event(event):
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             await presentation.done(self.runtime, event, run_context, response)
@@ -318,12 +335,15 @@ class Yunqi(Star):
     @filter.on_decorating_result(priority=-90)
     async def attach_work(self, event: AstrMessageEvent) -> None:
         """Allow a requested work to travel with an appropriate host answer."""
-        if not supported_event(event):
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             if presentation.pending(event):
                 return
             await chat.decorate(self.runtime, event)
+        except Exception as exc:
+            self.runtime._warn(exc, "attach_work")
+        try:
             await presentation.decorate(self.runtime, event)
         except Exception as exc:
             self.runtime._warn(exc, "decorate")
@@ -331,7 +351,7 @@ class Yunqi(Star):
     @filter.after_message_sent(priority=20)
     async def after_sent(self, event: AstrMessageEvent) -> None:
         """Retire a proactive candidate only on verified delivery evidence."""
-        if not supported_event(event):
+        if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
             if presentation.pending(event):

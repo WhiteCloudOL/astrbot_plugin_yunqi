@@ -6,7 +6,7 @@ from ..domain.core import Conflict, Incoming, Problem, Row, Target, phrase_key, 
 from ..domain.policy import SUPPORTED_CONTACTS, access
 from ..domain.settings import Address, Relation
 from ..storage.database import DB, audit, changed, need, one, rows, value
-from . import bindings, people
+from . import bindings, people, platforms
 
 
 def _apply(c: DB, transfer: Row, src: str, dst: str, now: int) -> None:
@@ -142,7 +142,7 @@ def propose(c: DB, w: str, source: str, target: str, now: int) -> str:
         )
     ):
         raise Problem("请先确认该群聊的映射。")
-    match = (
+    match = bool(
         old["host_key"] == new["host_key"]
         and value(
             c,
@@ -153,6 +153,8 @@ def propose(c: DB, w: str, source: str, target: str, now: int) -> str:
         and a["group_id"] == b["group_id"]
         and a["account_id"] == b["account_id"]
     )
+    if not match and not platforms.enabled(c, w, b["adapter"]):
+        raise Conflict("请先为新角色开启目标会话的平台实例，再创建跨账号映射。")
     if value(
         c,
         "SELECT 1 FROM mapping WHERE transfer_id=? AND (source_id=? OR dest_id=?)",
@@ -169,8 +171,29 @@ def propose(c: DB, w: str, source: str, target: str, now: int) -> str:
     return code
 
 
-def confirm(c: DB, inc: Incoming, code: str, group_admin: bool) -> str:
-    """Confirm a single endpoint directly from its corresponding live platform session."""
+def pending_confirmations(c: DB, now: int) -> dict[str, dict[str, int]]:
+    """Index only the original sessions awaiting an explicit migration confirmation."""
+    pending: dict[str, dict[str, int]] = {}
+    for r in rows(
+        c,
+        """SELECT d.umo,m.code,m.created_at FROM mapping m
+               JOIN transfer t ON t.id=m.transfer_id
+               JOIN contact a ON a.world_id=t.source AND a.id=m.source_id
+               JOIN audience_endpoint d ON d.world_id=a.world_id AND d.audience_id=a.audience_id
+               JOIN contact b ON b.world_id=t.target AND b.id=m.dest_id
+               JOIN audience_endpoint e ON e.world_id=b.world_id AND e.audience_id=b.audience_id
+               JOIN platform_enabled p ON p.world_id=t.target AND p.adapter=e.adapter
+               WHERE t.status='staged' AND m.source_ok=0 AND m.applied=0 AND m.created_at>=?""",
+        (now - 86400,),
+    ):
+        pending.setdefault(r["umo"], {})[r["code"]] = r["created_at"] + 86400
+    return pending
+
+
+def confirmation(
+    c: DB, inc: Incoming, code: str, group_admin: bool
+) -> tuple[Row, Row, str]:
+    """Verify both the opted-in destination and the live session of the confirming side."""
     m = need(
         c,
         "SELECT * FROM mapping WHERE code=? AND applied=0 AND created_at>=?",
@@ -184,12 +207,19 @@ def confirm(c: DB, inc: Incoming, code: str, group_admin: bool) -> str:
         or bindings.binding(c, tx["target"], editable=False)["state"] != "paused"
     ):
         raise Conflict("目标角色已变更，请重新选择。")
+    destination = access(c, tx["target"], m["dest_id"], inc.at).contact
+    if not platforms.enabled(c, tx["target"], destination["adapter"]):
+        raise Conflict("新角色的平台实例已关闭，请先开启后再确认映射。")
     for key, contact, flag in (
         ("source", "source_id", "source_ok"),
         ("target", "dest_id", "dest_ok"),
     ):
         w = tx[key]
-        t = access(c, w, m[contact], inc.at).contact
+        # An archived source cannot be switched on. Only the outstanding
+        # confirmation for its exact original session is allowed through.
+        if key == "source" and m["source_ok"]:
+            continue
+        t = destination if key == "target" else access(c, w, m[contact], inc.at).contact
         if (
             Target.from_row(
                 need(
@@ -209,19 +239,25 @@ def confirm(c: DB, inc: Incoming, code: str, group_admin: bool) -> str:
             or (not t["person_id"] and not group_admin)
         ):
             continue
-        if m[flag]:
-            return "这一侧已经确认。"
-        changed(
-            c.execute(
-                f"UPDATE mapping SET {flag}=1,revision=revision+1 WHERE code=? AND revision=?",
-                (code, m["revision"]),
-            )
-        )
-        if m["dest_ok" if flag == "source_ok" else "source_ok"]:
-            _apply(c, tx, m["source_id"], m["dest_id"], inc.at)
-            return "两侧均已确认。资料已映射，外发许可未转移。"
-        return "已确认本侧，请在对应的另一会话确认。"
+        return m, tx, flag
     raise Problem("请在映射对应的真实会话由本人或本群管理员确认。", 403)
+
+
+def confirm(c: DB, inc: Incoming, code: str, group_admin: bool) -> str:
+    """Confirm a single endpoint directly from its corresponding live platform session."""
+    m, tx, flag = confirmation(c, inc, code, group_admin)
+    if m[flag]:
+        return "这一侧已经确认。"
+    changed(
+        c.execute(
+            f"UPDATE mapping SET {flag}=1,revision=revision+1 WHERE code=? AND revision=?",
+            (code, m["revision"]),
+        )
+    )
+    if m["dest_ok" if flag == "source_ok" else "source_ok"]:
+        _apply(c, tx, m["source_id"], m["dest_id"], inc.at)
+        return "两侧均已确认。资料已映射，外发许可未转移。"
+    return "已确认本侧，请在对应的另一会话确认。"
 
 
 def listing(c: DB, w: str) -> Row:

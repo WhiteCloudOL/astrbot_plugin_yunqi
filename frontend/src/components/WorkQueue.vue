@@ -121,15 +121,15 @@ function open(r: Row) {
         </span>
         <DateField date-only v-model="request.date" />
       </label>
-      <button
+      <UiButton
         v-if="planning"
         class="settings-link link"
         @click="go('persona', { focus: 'plan-settings' })"
       >
         <Settings2 />日程生成设置<ChevronRight />
-      </button>
+      </UiButton>
       <label v-if="request.kind === 'diary'" class="check"
-        ><input type="checkbox" v-model="request.week" />回顾最近七天</label
+        ><UiInput type="checkbox" v-model="request.week" />回顾最近七天</label
       >
       <p v-if="state.host.model_guard">云栖已暂停额外模型调用。</p>
     </template>
@@ -139,7 +139,7 @@ function open(r: Row) {
           >最近任务<HelpTip
             text="已提交给服务商的请求可能产生费用。取消任务不会退还已使用的额度。"
         /></strong>
-        <button class="link" @click="reload"><RefreshCw />刷新</button>
+        <UiButton class="link" @click="reload"><RefreshCw />刷新</UiButton>
       </div>
       <ul class="collection">
         <li v-for="r in list.rows" :key="r.id">
@@ -152,27 +152,28 @@ function open(r: Row) {
           </div>
           <p v-if="r.reason">{{ info[r.reason] || r.reason }}</p>
           <p v-if="r.result.count != null">已更新 {{ r.result.count }} 条</p>
-          <button
+          <UiButton
             v-if="running(r)"
             class="link danger-text"
             :disabled="!!state.busy"
             @click="cancel(r)"
           >
             取消任务
-          </button>
-          <button v-if="r.state === 'done'" class="link" @click="open(r)">
+          </UiButton>
+          <UiButton v-if="r.state === 'done'" class="link" @click="open(r)">
             查看结果<ChevronRight />
-          </button>
+          </UiButton>
         </li>
       </ul>
       <More :list="list" empty="还没有后台任务" />
     </template>
     <template #footer
-      ><button class="secondary" @click="close">
-        {{ confirm ? "返回" : "完成" }}</button
-      ><button
+      ><UiButton class="secondary" @click="close">
+        {{ confirm ? "返回" : "完成" }}</UiButton
+      ><UiButton
         v-if="confirm"
         class="primary"
+        v-check-dates
         @click="run"
         :disabled="!!state.busy || state.host.model_guard || !validDate"
       >
@@ -183,7 +184,7 @@ function open(r: Row) {
               : "确认生成"
             : "确认调用服务"
         }}
-      </button></template
+      </UiButton></template
     >
   </Sheet>
 </template>

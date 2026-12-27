@@ -8,7 +8,7 @@ defineProps<{ batch: BatchRemoval; noun: string; warning?: string }>();
 <template>
   <div v-if="batch.selecting" class="row between wrap">
     <label class="check">
-      <input
+      <UiInput
         type="checkbox"
         :checked="batch.allSelected"
         :indeterminate="!!batch.count && !batch.allSelected"
@@ -18,16 +18,16 @@ defineProps<{ batch: BatchRemoval; noun: string; warning?: string }>();
     </label>
     <div class="row wrap">
       <small>已选 {{ batch.count }}/{{ batch.max }}</small>
-      <button class="link" :disabled="!batch.count" @click="batch.clear">
+      <UiButton class="link" :disabled="!batch.count" @click="batch.clear">
         清空选择
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         class="destructive"
         :disabled="!batch.count || !!state.busy"
         @click="batch.confirming = true"
       >
         <Trash2 />删除所选
-      </button>
+      </UiButton>
     </div>
   </div>
   <Sheet
@@ -45,14 +45,16 @@ defineProps<{ batch: BatchRemoval; noun: string; warning?: string }>();
     </ul>
     <small v-if="batch.count > 8">另有 {{ batch.count - 8 }} 项</small>
     <template #footer>
-      <button class="secondary" @click="batch.confirming = false">取消</button>
-      <button
+      <UiButton class="secondary" @click="batch.confirming = false"
+        >取消</UiButton
+      >
+      <UiButton
         class="destructive"
         :disabled="!!state.busy || !batch.count"
         @click="batch.remove"
       >
         <Trash2 />确认删除
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

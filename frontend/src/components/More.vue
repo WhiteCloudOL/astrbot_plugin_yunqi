@@ -12,12 +12,12 @@ defineProps<{ list: Row; empty?: string; description?: string }>();
     :description="description"
     @retry="list.load()"
     ><slot /></Feedback
-  ><button
+  ><UiButton
     v-else-if="list.end"
     :disabled="list.loading"
     class="soft full"
     @click="list.load(true)"
   >
     {{ list.loading ? "正在读取…" : "加载更多" }}
-  </button>
+  </UiButton>
 </template>

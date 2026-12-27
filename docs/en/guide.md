@@ -1,86 +1,253 @@
 # Yunqi for AstrBot
 
-[中文](../../README.md) · [Version history](../../CHANGELOG.md) · [License](../../LICENSE)
+[中文](../../README.md) · [Setup](#five-step-setup) · [Dashboard](#dashboard-shortcuts) · [Contacts](#relationships-and-group-participation) · [Outreach](#proactive-contact) · [Troubleshooting](#why-did-the-role-stay-quiet) · [Upgrades](#upgrading)
 
-Yunqi gives each AstrBot persona a continuing daily routine, including projects, appointments and interests. When something changes, it can decide whether a particular person or group would welcome an update.
-
-![Yunqi dashboard with sample data](../zh/assets/today.webp)
+Each AstrBot persona can keep a routine, remember interests, follow up on promises and decide when to join a group conversation.
 
 ## Getting started
 
-Use AstrBot 4.30.5 or later with Python 3.12 or later. Upload `astrbot_plugin_yunqi-v1.2.3.zip` in AstrBot's plugin manager. The bundle includes the dashboard. If your AstrBot profile uses a plugin allowlist, include Yunqi in the profile used by your conversation.
+Install the [Yunqi ZIP](https://github.com/WhiteCloudOL/astrbot_plugin_yunqi/releases/latest) in AstrBot 4.30.5+ with Python 3.12+. Include Yunqi in any active plugin allowlist.
 
-1. Open 云栖 and complete the four-step setup guide. Choose a text model and fallback policies, a global interaction preset, daily planning and memory settings, and whether to apply the preset and enable proactive contact for the current role. Reopen the guide later from 设置 → 配置向导.
-2. Select the persona using the top left menu. Current platform sessions attach to their AstrBot persona. Send a normal private message or mention the bot in a group to confirm a new route. WebChat is excluded.
-3. Open 用户与群聊 to set names, notes, interests, relationship preferences and permissions. Lock a name under 称呼 to use it consistently in direct conversational replies. Private and group preferences are independent. Confirmed reciprocal conversations increase familiarity at most once per half hour and four times per day. Clear positive feedback and shared experiences contribute to the corresponding relationship axes; locked relationships are excluded. Save settings using the lower-right toolbar. Individual resets follow the selected interaction preset. Press `Ctrl K` and enter a contact name followed by 亲密度 to adjust closeness.
-4. Under 设置 → 全部设置, choose 轻量, 自然 or 活跃 and confirm the global preset in the dialog. Open 角色能力 for the detailed defaults or current role overrides. Editing a recommendation creates a custom configuration. Reset individual values with their reset icon or restore the section and save.
+**All bot instances start off.** For a quiet first chat, enable one bot for one role, select **轻量** (Light), leave outreach off and save. Then message the bot.
 
-The daily schedule is generated at midnight in the persona's time zone and can catch up during the day. All interaction presets enable daily planning by default. Under 角色 → 日程与兴趣, select a date to generate, regenerate or edit its activities. Choose a relaxed, balanced or full schedule in 生成设置. The planner checks coverage of available waking hours, conflicts and character continuity. Regeneration preserves fixed appointments, manually edited activities and activities that have already started. Customize planning preferences under 角色档案 → 作息与固定事项.
+### Five-step setup
 
-In 角色档案 → 对话与表达, configure automatic daily context, character preferences, and expression guidance independently. Casual replies can draw on the current schedule, state, interests and habits; group context uses public activities. Search the AstrBot logs for Yunqi segment to inspect each message plan and the submission status of its individual parts.
+Open **云栖**. Select **稍后配置** to postpone. Reopen **设置 → 配置向导** at the top of Settings next to **启用平台**. From a subpage, return to **全部设置** first. You can also press `Ctrl+K` and search **配置向导**.
 
-Group replies consider recent turns, who spoke and which message they answered. A short answer to the character’s question can be reconsidered after a brief cooldown while it is still relevant. When recent dialogue is enabled, proactive group messages first look for an ongoing discussion in that group. The character can let a finished exchange rest.
+1. **角色与平台** · Choose a role and its bot instances. Switch roles to configure several before saving.
+2. **模型与档案** · Set default and task models, retries and fallbacks. Edit a profile or generate one from the AstrBot persona.
+3. **互动与生活** · Choose Light, Natural, Active or Custom. Review planning, outreach, learning and YunJian. Use **跳过选配** to skip step 4.
+4. **按需选配** · Select the options you need. Click **加入草稿** for each change, then **查看确认**.
+5. **确认设置** · Review all roles and click **保存并完成**. If another window saved conflicting changes, reload and review again.
 
-In 模型与用量 → 提示词 select a task and a scope. Group overrides take priority over the role’s instructions. Saving replaces the current instructions. Select 当前角色的全部会话 and confirm 全部恢复默认 to clear all custom prompts and drafts for that role and its groups. In a specific group, 本群全部恢复继承 clears only that group’s overrides and drafts.
+#### Which preset fits?
 
-Saving settings refreshes the current view in place. In 模型与用量, the air assessment and group-response tasks inherit the text model unless explicitly configured. Image understanding has its own model choice. Debug logs show the provider model, selection source and image count.
+All three presets enable daily planning. These starting limits apply to each conversation. Group replies have a separate limit.
+
+| Preset | Outreach and group behavior | Daily cap | Minimum gap | Quiet hours |
+| --- | --- | --- | --- | --- |
+| **轻量** · Light | Outreach off, explicit calls favored | 1 | 10 hours | 22:00–09:00 |
+| **自然** · Natural | Private and group outreach, rule-based replies | 2 | 4 hours | 22:30–08:30 |
+| **活跃** · Active | Model-based replies, autonomous creation | 4 | 2 hours | 23:00–08:00 |
+
+Light’s limits matter only if you enable outreach. Active still needs a drawing service and a verified account for QQ Space. Presets leave bot selections untouched.
+
+#### Profile and world book
+
+- Choose **从人设生成** for a profile or **从人设生成世界书** for lore. Automatic selection uses task fallbacks. A manual choice applies only to this request and its retries.
+- Click **开始生成** to see elapsed seconds. **停止生成** cancels this request without saving. Generation and speech previews may incur charges even if cancelled.
+- Review suggestions, then choose **加入档案草稿** or **加入世界书草稿**. The AstrBot persona stays intact. New lore entries start enabled. Duplicates keep their settings.
+
+For example, if a persona wakes at 08:00 and sketches at a harbor market every Saturday, put the time and recurring activity in the profile. Keep facts about the harbor in the world book. Check the source text before importing.
+
+### Ten optional settings
+
+Existing overrides stay in effect.
+
+| Scope | Option | Controls |
+| --- | --- | --- |
+| Global | 主动联系与群聊 | Outreach, frequency, quiet hours and group replies |
+| Global | 消息分段与打字 | Message count, speed, pauses and bubble preview |
+| Global | 语音回复 | Speech service, probability and audition |
+| Global | 记忆与学习 | YunJian recall, life events, expression learning and review |
+| Global | 生活与创作 | Plans, journals, mood, projects, drawing and QQ Space |
+| Global | 对话与世界书 | Daily context, interests, expression, context budget and related entries |
+| Global | 主要用户 | Administrator inheritance, initial closeness and preferences |
+| Profile | 作息与环境 | Time zone, calendar, weather and routine |
+| Profile | 世界书生成 | Preferences for extracting entries from the persona |
+| Global, platform or chat | 每日用量 | Daily token budget and behavior at the limit. Review multiple scopes together in the last step |
+
+### Which bot receives a message?
+
+Open **设置 → 启用平台 → 选择平台 / 管理**, select bots, then click **保存平台**. The top role menu and **角色 → 平台与人设** also provide shortcuts.
+
+- Each adapter instance has a separate ID. Regular personas can use several. A group or account role can use only its bound instance.
+- The conversation’s AstrBot persona determines routing. The dashboard selector changes only the management view. New roles and bots start off.
+- Select offline bots in advance. Sign in before chatting. WebChat is excluded.
+- Disabling a route stops interaction and learning. History stays, pending plans end without replay. For a temporary pause use **主动消息**.
+- With all bots off, planning pauses. Editing, manual generation and independent YunJian operation remain available.
+
+## Dashboard shortcuts
+
+On a phone, the first four pages are in the bottom bar. Open **更多** for the remaining four. The settings tabs remain visible. Other sections with many subpages use a compact selector.
+
+Toggle the theme in the top bar. **设置 → 全部设置 → 外观主题** lets you follow AstrBot or select **草莓奶霜** (light) or **黑巧莓果** (dark).
+
+| Dashboard | What you can do |
+| --- | --- |
+| **今天** · Today | Check activities, plans and pending reviews |
+| **主动消息** · Proactive messages | Review the queue, policies and decision log |
+| **用户与群聊** · Contacts | Edit personal, group and member profiles |
+| **设置** · Settings | Select bots, change presets, configure services and back up data |
+| **角色** · Role | Manage schedules, interests, journals, items, profile, bindings and lore |
+| **创作空间** · Studio | Upload or draw artwork and manage posts |
+| **表达与黑话** · Expressions | Review learned terms. **仅理解** allows understanding without imitation |
+| **模型与用量** · Models and usage | Pick providers, inspect usage, set limits and edit prompts |
+
+Type a setting name at the top of **设置 → 全部设置**, or press `Ctrl+K` (`⌘K` on macOS) from any page. Try **打字速度** for typing speed, **勿扰** for quiet hours or a name plus **发送状态** for a conversation’s queue. Selecting a result highlights the control. **全部设置索引** lists the destinations by task.
+
+The settings search also finds contact options such as **备注** (local label), **生日** (birthday) and **群定位** (group purpose). Use `Ctrl+K` with **阿澈 备注** or **周末手作社 群定位** to open the matching profile directly. The profile shows the local label and language side by side on wide screens. Reply style, topics to avoid, and contact preferences or group rules are directly editable below them. Change **称呼** to control how the character addresses someone.
+
+### Choose the right scope
+
+| Scope | Applies to |
+| --- | --- |
+| **全局** | The default for every bot |
+| **平台** | A specific adapter instance, across its personas |
+| **会话** | A private chat or group under a particular bot login |
+
+Switching profiles preserves a chat’s settings. Profiles still own routines, journals, artwork and account bindings. **已单独修改** indicates an explicit override, even if a later edit made the parent value identical. Global service controls and backups apply to the entire installation.
+
+To restore inheritance, reset an option and save. On the floating save bar, choose **预览差异** to review changes, then **确认保存**.
+
+### Adjust the day’s plan
+
+Go to **角色 → 日程与兴趣**, choose a date and select **生成日程** or **重新生成**. Under **生成设置**, choose **舒缓** (relaxed), **均衡** (balanced) or **充实** (full).
+
+When enabled, planning runs at midnight in the role’s time zone. A late start covers the remaining waking hours. Regeneration preserves appointments, edited or locked plans and activities already under way.
 
 ## Relationships and group participation
 
-Open 用户与群聊, select a user or group member and choose 关系. Drag the 0–100 slider or edit familiarity, trust and shared experience separately. The editor shows the change in interaction strength. Individual relationships are scoped to a private conversation or a group membership. An introduction usually warrants no unsolicited personal update. A shared project or an explicitly requested follow-up provides stronger evidence. The saved name is a suggestion unless you enable 锁定称呼 in 称呼.
+Filter **用户与群聊** by platform or type. Each private chat and group membership has its own relationship. Groups have profiles and shared activities.
 
-User recognition uses the platform instance and stable user ID across ordinary replies, proactive contact, group assessment and profile learning. Display names can change or coincide; records without verified IDs are treated as ambiguous. Group participation and starting a new topic use separate permissions. Rule-based participation can respond to calls by persona name or aliases, relevant interests and public invitations. When proactive delivery is enabled, air-reading modes enable observation, replies and window assessment for capabilities without explicit settings. Explicit restrictions and member refusals are respected. Yunqi assesses eligible windows once, considering conversational pace, relationships and the latest open turn. A new turn supersedes an ongoing assessment.
+| Type | Profile | Interaction | Permissions |
+| --- | --- | --- | --- |
+| Private chat | 关系与资料 | 联系策略 | 快捷权限 |
+| Group | 群聊资料 | 接话与读空气 | 群权限 |
+| Group member | 成员资料 | 参与方式 | 成员权限 |
+
+- **Private chat** · Adjust closeness directly or change familiarity, trust and shared experience. Relationship locks and forms of address are independent.
+- **Group** · Select **关闭** (off), **仅观察** (observe), **规则接话** (rules) or **模型读空气** (model). Model levels are **克制**, **自然** and **活跃**.
+- **Starting a topic** · Use **群聊主动消息** separately. Starting conversations and replying have separate daily limits.
+- **Messages and speech** · Open **会话操作 → 消息设置 / 语音设置** for a single conversation. Global settings are under **设置 → 消息 / 语音**.
+
+The model considers quotes, mentions and speakers. Each group runs one decision at a time. New turns supersede stale results.
+
+### Let the role join a group without starting topics
+
+1. Enable the bot and verify the group’s AstrBot persona. If using Light, select the bot in **主动消息 → 主动互动设置 → 平台** and turn on **平台主动消息** first.
+2. Search for **周末手作社 读空气**. Choose **规则接话** for invitations and relevant interests. Turn **群聊主动消息** off to prevent new topics.
+3. To distinguish a question addressed to a particular member from an open invitation, try **模型读空气 → 克制**.
+4. Inspect **主动消息 → 决定记录 → 群内观察** for recent decisions. If a mode is unavailable, check parent settings and group permissions.
+
+### Primary users and relays
+
+**设置 → 主要用户** inherits AstrBot administrators per conversation. Add or exclude a person locally. New primary users start at 50% closeness by default. Existing scores stay intact.
+
+The starting interaction weight is 135% for primary users and 100% for others. Zero pauses unsolicited suggestions and replies, while explicit promises can still be considered.
+
+[Daily routines, relationships and commands](../zh/life.md) · Chinese
+
+For a relay, send `/云栖 转述 Alice Bring your sketchbook` and `/云栖 确认转述 CODE` in the same chat within two minutes. Both chats must allow relays and share the role and bot login. Cancel with `/云栖 取消转述`.
 
 ## Proactive contact
 
-New roles follow the global interaction preset and proactive-delivery setting. All three presets enable daily planning. Review quiet hours and limits; the natural and active presets enable proactive private and group contact, with models used for group assessment in the active preset. Primary users can receive ordinary proactive contact by default, and other private conversations follow global, role and conversation settings. Yunqi periodically considers recent and upcoming activities, preparing genuine follow-up arrangements before noteworthy activities finish. Familiar conversations can also start an interest-based topic after a suitable interval. A recipient can pause for the day with `/云栖 暂停今天` or adjust contact settings in the dashboard.
+New profiles have no enabled bots. After enabling a bot, review its contact settings. Natural and Active can initiate private and group contact. Check quiet hours before enabling either.
 
-Configure proactive contact and group participation together under 设置 → 主动联系与群聊参与, or override the mode for individual groups. Modes range from disabled and observation only to rule-based replies and three levels of model-based assessment. Each group waits for a pause and keeps at most one model decision in flight. New turns coalesce into the next window, and outdated decisions are discarded. Assessment considers the role’s mood, energy, schedule, quiet hours and selected interaction level. The plugin tracks quotes, mentions and consecutive messages by sender. A brief interjection by the role does not make it the recipient of a conversation between two members. The group cache usually covers the last fifteen minutes, extending up to one hour for sparse windows. When recent dialogue and AstrBot group history are both enabled, the plugin can supplement a short window with permitted messages from the same group in the last fifteen minutes, anchored by sender, time and text. Input budgeting preserves the latest turn and its opening message before trimming older context. The same selected evidence is used for assessment and reply, with stable prompt prefixes and deduplicated task-specific facts. The decision log under 主动消息 → 决定记录 explains why a contact was selected, delayed or skipped.
+Under **主动消息 → 主动互动设置**, choose **全局**, **平台** or **会话**. **时机与语音** leads to model timing, voice, tone and emoji controls. Select **勿扰时段** to drag the 24-hour bar, use the arrow keys in 15-minute steps or type a time. Quiet hours limit contact. The profile’s sleep schedule guides planning.
 
-The light, natural and active installation presets set different initiative thresholds, idle intervals, capabilities and outreach settings. Natural enables rule-based group participation, and active enables model-based group assessment and autonomous creation where the service and account are configured. Each can be customized in contact policy. Yunqi decreases initiative and increases cooldowns after unanswered genuine deliveries in private conversations and groups. Unrelated group traffic does not count as a reply. A relevant response restores the corresponding feedback signal.
+You can pause all outbound contact, a platform or a conversation. When a parent is paused, resuming the conversation leaves that wider pause in effect.
 
-Proactive contact can read a limited recent tail of the current verified conversation, choosing an unfinished subject before starting a new one. Configure the number of messages or turn off history reference in contact policy. Yunqi uses dialogue transiently and respects group and persona boundaries. Time and weather are optional background for natural topic selection. AstrBot logs show scheduled activity, outreach results, room-assessment reasons, attached context fields and sanitized model errors.
+### Schedule and review a message
 
-The proactive-contact page groups future arrangements and delivery history by conversation. Multiple users and groups may have independent pending arrangements. Select a conversation to see its timeline and open its contact policy. When the outreach queue is empty, the proactive-contact page shows the eligible conversation shortlist, the next automatic assessment, the number of conversations affected by response cooldowns, and recent sharing decisions. It also links to the current role's contact policy and primary-user settings.
+1. Click **新建安排** on a private chat or group profile, or select a recipient under **主动消息**. Enter a topic and time window. Groups can reference only public activities.
+2. Click **下一步 → 保存安排**. Use the pending notice on the profile to edit the plan in place.
+3. Open **待发队列与历史**. Filter by **待发送** (pending), **已发送** (sent) or **已结束** (closed). Check **处理轨迹** for progress and **决定记录** for the reason.
+4. Edit the window and click **保存修改**. Administrator-created plans also allow changes to wording. Submitted and closed plans cannot be rewritten.
 
-## Primary users and relays
+**Example.** To show 阿澈 a finished bowl tonight, check the bot and private chat allow outreach. Choose **约定兑现** with a 19:40–20:30 window. Contact limits and quiet hours still apply.
 
-设置 → 主要用户 inherits AstrBot administrator membership per conversation. Add a person manually or exclude one administrator without changing AstrBot's configuration. Manual assignments apply to that person across the current role and platform login. The default starting intimacy for newly recognized primary users is 50%, configurable in primary-user settings. Existing relationships retain their established values. The default interaction weight is 135% for primary users and 100% for others. Local relationships can increase this preference up to 200%. Setting the primary weight to zero pauses spontaneous contact and unsolicited replies for those users.
+Leave **固定文案** blank for the role to compose the message. Expand **关联日程、图片与共同经历** to attach the activity or artwork.
 
-Primary users can initiate and privately receive relays by default. Voice replies and image recognition remain subject to the corresponding service settings. Enable receipt in the destination conversation’s permission settings. A confirmation dialog warns about the permissions associated with primary users. Use `/云栖 转述 Alice Bring your sketchbook` followed by `/云栖 确认转述 CODE` in the same chat within two minutes. Both endpoints must belong to the same role and bot login. Each confirmation covers only the named destination and supplied text. Cancel with `/云栖 取消转述`.
+Use **定期仪式 → 每周** for weekly contact instead. A recurring plan cannot link to a one-time activity. Without an end date it continues until cancelled.
 
-## Learning and services
+**提前排入队列** advances this occurrence but keeps its deadline and delivery checks. **跳过一次** skips just one occurrence. Cancellation ends the series. Pausing all roles also affects external posts.
 
-- 今天 shows the review queue. 表达与黑话 lists expressions and context-specific meanings. Both learning modes are on for new installations. New entries require manual approval by default. Accept or reject individually or in batches. 仅理解 permits understanding a term without imitating it. Optional model review adds model calls. Manage learning in conversation permissions.
-- 设置 separates message segmentation and pacing from speech. Select an AstrBot TTS provider or BreezeTTS and use 单独试听 to generate a real audio sample. It can incur charges and plays only in the dashboard.
-- 模型与用量 includes model selection, usage, limits and prompts. The default maximum is three attempts per model, including the first. A permanent response such as HTTP 404 skips to an available fallback. Token budgets default to unlimited. A zero budget blocks the corresponding extra calls.
-- 角色 contains schedules, journals, a 25-field persona profile, bindings and lore. Profile fields cover identity, background, personality, lifestyle, preferences, goals, appearance and expression, and are used selectively in conversation and planning. In 角色档案 or 世界书, choose 从人设生成 to generate drafts from the current AstrBot persona using the configured background model and individually editable generation preferences. The world book extracts external setting facts such as geography, organizations, other characters, and world rules, with evidence from the source. New world-book entries are enabled on import, existing duplicates are skipped, and you can toggle each entry directly in the list. Choose a province and city to enable optional [Open-Meteo weather](https://open-meteo.com/en/terms).
-- World-book entries can be imported from common JSON arrays or an `entries` object, and exported in Yunqi's native format with their trigger conditions and enabled state. Export the filtered list or selected entries. See the [JSON format guide](../zh/world-book.md) for examples and field definitions.
-- Journals, world-book entries, works and local space-post records support selection and batch removal. Published external posts are managed on the platform.
-- 设置 → 绘图服务 groups the drawing capabilities, provider settings, quotas, and role appearance/scene presets in one page. The role's default autonomous drawing limit is three per day. Sizes and quality may use common choices or a custom service-supported value. Select an optional authorized role-owned artwork as a self reference and add a visual prompt. Named scene presets support text, images, or both. Applicable presets are passed to the description-refinement model and image provider; text-only scenes use text-to-image. Space artwork uses the same configured self and scene references, including private role-owned reference artwork.
-- 创作空间 manages images and posts. Its 绘图设置 button opens the drawing service configuration directly. A compatible SnowLuma connection supports QQ Zone posts with text and up to nine pictures. Choose a verified account (shown with its full account ID, name and avatar) and audience, save, approve, and schedule. A submission with an unknown result is never automatically repeated.
-- YunJian Memory is optional. The integration switch defaults to enabled, and missing installations are skipped automatically. Recall supports private chats, groups, and the current requester’s authorized cross-conversation records under the same persona. In YunJian v1.7.0, trust the installed Yunqi plugin under privacy settings. In v1.7.2 and v1.7.3, enable plugin integration and add `astrbot_plugin_yunqi` if you use an allowlist. Enable the connection in 云栖 → 设置 → 云笺记忆 and allow the role and private participant to use it. A one-time follow-up needs its own confirmation.
+### Message timing and speech
+
+- **设置 → 消息** · Preview typing, random pauses or fixed intervals under **实时预览** (**预览** on phones). The preview never messages a contact.
+- **Defaults** · Up to four bubbles per ordinary reply, 22 characters per second and a 4.5-second maximum pause.
+- **设置 → 语音** · Speech can vary by scenario. Audition AstrBot TTS or BreezeTTS with **单独试听**.
+
+**If speech never plays**, check **设置 → 功能开关**, chat permission, chance, quiet hours and cooldown. A 30% chance is checked once per reply, regardless of how many bubbles it contains.
+
+Changing one chat leaves the platform default untouched. A 0% override stays in effect until reset. [Message preview](../zh/messages.md) and [voice settings](../zh/speech.md) include detailed steps in Chinese.
+
+## Role, models and memory
+
+| Task | Where to start |
+| --- | --- |
+| Personalize daily life | Set recurring plans in **角色档案 → 作息与固定事项**. Choose a city for [weather](https://open-meteo.com/en/terms) in **基础档案 → 日历与天气** |
+| Set chat context | **角色 → 角色档案 → 基础档案 → 对话与表达**. Group replies use public activities |
+| Import lore | **角色 → 世界书 → 导入 JSON**. Up to 150 entries and 950 KB per file. See [JSON examples](../zh/world-book.md) |
+| Review learned terms | **表达与黑话**. New installations default to manual review. Model review can add costs |
+| Edit prompts | **模型与用量 → 提示词**. Choose a scope and task, then compare the saved and inherited text |
+| Check costs | **模型与用量 → 限额**. Budgets default to unlimited. Zero blocks calls in **预估拦截** (estimated) or **硬上限** (strict) mode. **仅提示** only reports excess use |
+| Connect memory | **设置 → 云笺记忆**. Recall from the current conversation or the same person and persona across chats |
+
+### Models, limits and prompts
+
+In **模型与用量**, set a default text provider and a background provider under **全局模型**. AstrBot still handles ordinary chat. Click an attempt count to set retries and a fallback. The count includes the first request.
+
+Use **平台与会话模型 → 会话** to change one conversation. For example, choose a group and open **主动消息** to select separate models for deciding whether to speak and composing the reply. Models and prompts use the conversation override first, then the bot instance, then installation defaults. An individual group member can also inherit the group's settings. Background tasks without a destination use the only enabled bot instance or, when ambiguous, installation defaults.
+
+An upgrade moves former role settings to their known bot instances. If roles shared an instance, enabled and recently used settings take priority. Distinct overrides are retained for existing conversations where possible. Settings without a verified destination wait for the first platform selection.
+
+**模型价格** sets per-model prices in one currency. Under **限额**, switch on the daily budget for the selected scope, or click **添加限额** for a different period, task or model. All applicable restrictions remain in effect. Adjusting a cap preserves spent and reserved amounts.
+
+Under **提示词**, use **恢复继承** or **恢复默认** and save the task. A bulk reset clears custom prompts and drafts only for the selected scope.
+
+**Before a trial**, check the selected scope. Leaving the chat empty uses global or platform models and limits. When testing a platform, you can choose one of its chats to apply that chat’s settings. Open **测试** next to the model or **测试模型** in the prompt editor. **仅检查选择** checks the provider locally. **真实试跑 → 确认调用服务** sends a test request. For speech, use **试听** to edit the sample and **确认试听** to play it here. Live trials and synthesis may incur charges.
+
+### Memory integration
+
+**YunJian Memory** is optional. Add `astrbot_plugin_yunqi` to any active YunJian allowlist. Groups only receive shareable context.
+
+Supported versions can sync activities, works and facts linked to journals. Private materials and journal text stay in Yunqi. One-time follow-ups need confirmation in the original private chat.
+
+### Why did the role stay quiet?
+
+| Symptom | Check |
+| --- | --- |
+| Scheduled contact never happened | **禁止所有外发**, platform and chat switches, active pauses, quiet hours, daily limits and **处理轨迹** |
+| Profile generation unavailable | **暂停额外模型调用**, the selected text provider and token limits |
+| Scheduled contact never happened | **禁止所有外发**, role and contact switches, quiet hours, daily limits and **处理轨迹** |
+| A public chat misses a private fact | Group replies only use shareable context. Private chats and group memberships keep distinct profiles |
+
+A verified OneBot withdrawal stops affected pending learning and removes traceable automatic suggestions. Reviewed terms remain. Sent messages and requests already submitted to a provider cannot be recalled.
+
+## Artwork and QQ Space
+
+Open **设置 → 绘图服务**. The search field jumps directly to settings across all three tabs.
+
+| Tab | Controls |
+| --- | --- |
+| 服务与出图 | Shared endpoint, API key, image models, output size and images per request. **检查配置** runs a local check. |
+| 绘图与形象 | Set autonomous drawing and its daily cap globally or per platform. For one chat, select **会话 → 按要求绘图**. Reference images and scene presets belong to the current profile across all platforms. |
+| 额度与用量 | Monitor usage and set installation limits. Select **平台** for a per-chat default or **会话** to adjust a private chat or group. Members share the group quota. Clear a value to inherit, set `0` to disable or `-1` to remove the local cap. Global limits still apply. |
+
+For an independent activity without a chat, a role with one enabled platform uses that platform's policy. With several platforms it uses the global policy. Manual references take precedence. QQ Space illustrations use the same presets and drawing quotas. Manage artwork in **创作空间**.
+
+QQ Space requires AiocqHttp (OneBot v11) and SnowLuma 2.x with the matching extensions, version 2.4.2 or later.
+
+1. Enable the bot for the role and chat once. Choose the verified account under **设置 → 空间发布**. The account belongs to the profile. Switch **设置范围** to that account's platform to configure posting, visibility, illustrations and polling. A chat override only controls requests from that chat.
+2. Open **创作空间 → 空间动态** to browse local drafts, your posts, friends’ posts or a specific QQ number. Browsing needs no publishing access.
+3. Select **起草动态** and set **发布位置** to QQ Space. Choose up to nine shareable images, at most 12 MiB after PNG conversion. The first is the cover.
+4. Choose **保存草稿 → 审核 → 排期发布**. Editing text or artwork requires a new review. Uncertain submissions are never replayed automatically.
+
+Timed posts and polling start off. Each enabled day reserves one slot in the role’s time zone. Friday 23:00 to Saturday 01:00 counts toward Friday. Polling defaults to 30 minutes and reads the first five eligible posts per source.
+
+Reading can continue with publishing off. Comments require publishing to be enabled. Model-assisted interaction sends relevant public text to the provider. Comments and replies share a default cap of five per role per day. See [QQ Space details](../zh/space.md).
 
 ## Upgrading
 
-Back up the complete plugin directory, its data folder and any legacy configuration before upgrading. Stop the old instance and use AstrBot’s local ZIP installer to replace the plugin. Keep plugin data in place. AstrBot 4.30.5 can retain previously loaded modules after a manual folder replacement. If you see 独立任务清单不完整, select 重载 on the Yunqi row in the failed plugins list. If it persists, check that the code and resources belong to the same release. Version 1.2.3 keeps database revision 35 and preserves custom prompts. To use the revised instructions, reset the corresponding tasks under 模型与用量 → 提示词. Version 1.2.0 upgrades the database to revision 35 for scheduled QQ Space posts, polling and interaction tracking. External posting now uses AiocqHttp with SnowLuma 2.x (2.4.2 or later) and its QQ Space extensions. Misskey posting is no longer available. Misskey chat is unaffected. After transferring a role, select the posting account and configure polling and automation again. If upgrading from 1.1.22 or earlier, save any older prompts you want to keep. Revision 34 retains only the last saved prompt or inheritance choice per task and scope. Account-wide proactive outreach is unlimited by default, with separate per-conversation limits. Existing custom account ceilings are preserved. Existing explicit denials are migrated into editable conversation settings where no local setting exists, and legacy pending arrangements follow the effective policy. Proactive messages are recorded to the selected AstrBot native conversation as assistant turns. Historical deliveries remain as previously recorded. Previous preset defaults for group replies become unlimited per day, while custom ceilings and individual conversation limits continue to apply. Model-based judgments follow token budgets. Review inherited administrators, learning preferences, active roles and the global outbound guard. To roll back, restore the matching code and data snapshot together.
+1. Back up the plugin, data and legacy configuration together. Stop the old instance, upload the replacement ZIP and keep the data folder in place.
+4. Migration **037** moves role preferences to known platforms and conversations. A profile with no known platform keeps its preferences until the first platform selection. Recheck contact settings, model choices, prompts and budgets.
+3. Verify **设置 → 启用平台** and **角色 → 平台与人设**. Disabled routes retire pending plans. Affected posts return to drafts and one-time follow-ups need fresh confirmation.
+- **Restore** · A restore pauses outbound activity. Keep local bot selections, interaction settings, models, prompts, output rules and limits. Usage comes from the snapshot. Roll back code and data together.
 
-See the [migration guide](../zh/upgrade.md) and [development notes](../zh/development.md) for more details.
+- **Restore** · Matching local bot choices stay in effect. A snapshot cannot reactivate a bot. Roll back code and data together.
+- **Load failure** · For **独立任务清单不完整**, try **重载** and check that code and resources match.
+- **Move accounts** · Enable the target bot before `/云栖 登记`, even for a paused role. Keep it enabled. The archived source can confirm once with `/云栖 确认映射 CODE` while its bot stays off.
 
-Maintained by 清蒸云鸭 under [AGPL-3.0-only](../../LICENSE). See [third-party notices](../../NOTICE.md).
-
-### Contact profiles and creative settings
-
-Edit personal and group preferences in Users and Groups. Learned values respect field locks and conversation permissions. Profile learning gathers short windows of ordinary conversations independently of slang learning. Private and group conversations appear first by recency, followed by group members. Additional linked profiles are searchable in a dialog. Message segmentation uses one common policy; speech overrides remain per scenario. Drawing and QQ Space settings independently enable autonomous creation and chat-triggered tool requests. Chat-triggered space publishing is available to primary users by default; adjust permission for an individual conversation in Users and Groups. Drawing tool requests use the configured role capability and drawing quotas. Role-life fact synchronization requires the corresponding YunJian v1.8.0 capability to be enabled and authorized.
-
-Persona generation includes editable verified sleep/wake times and recurring activities when explicitly present. Drawing limits support installation-wide daily caps and per-conversation overrides. Real token trends and provider/model summaries show reported input, output and cache values. World-book entries support batch selection and deletion.
-
-## QQ Space
-
-Open 创作空间 → 空间动态 to switch between local drafts, My Space, friends’ posts and a specific QQ number. The signed-in account determines visibility. Select 查看评论 to read comments and inline replies. Only AiocqHttp on OneBot v11 with the corresponding SnowLuma extensions is supported. Browsing alone does not require publishing.
-
-Under 设置 → 空间发布, select an account and audience. For autonomous posts, set an illustration probability between 0% and 100%. The caption uses public schedule entries, current energy, character and visual cues, recent public activities and public posts. Artwork uses the role and scene presets and drawing quotas. A missing cover falls back to text.
-
-Timed posting is optional. Select every day or specific weekdays and a time range in the role’s time zone. One random time is persisted per selected day. Overnight ranges belong to the starting weekday. The slot reserves one daily post. Confirmed failures retry after five minutes with increasing delays up to one hour, until the same start time the next day. An uncertain submission is never repeated automatically.
-
-Polling and comments default to off. Select own comments, friends’ posts and comments, or up to ten QQ numbers. The default interval is 30 minutes. Each scan covers up to five recent posts per source and their first page of comments. Choose read-only, model discretion or probability sampling. When enabled, relevant public text is sent to the configured model. Only new items are considered. Comments and replies share a default limit of five per role per local day and require publishing to be enabled. Database migration 035 stores schedule slots, scan status and interaction deduplication keys.
+[Release history](../../CHANGELOG.md) · [Migration guide](../zh/upgrade.md) · [Bridge API](../zh/development.md) · [Third-party notices](../../NOTICE.md) · [AGPL-3.0-only](../../LICENSE)

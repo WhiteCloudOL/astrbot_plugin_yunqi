@@ -9,10 +9,10 @@ from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Image
 
 from ..adapters.images import config as drawing_config
-from ..domain.core import Problem, Scope, Target, clock
+from ..domain.core import Problem, Row, Scope, Target, clock
 from ..domain.policy import access
 from ..storage.database import DB, need, one
-from . import bindings, media, people
+from . import bindings, media, people, platforms
 
 
 async def event_scope(rt, event) -> Scope:
@@ -33,8 +33,12 @@ async def event_scope(rt, event) -> Scope:
     incoming = replace(inc, text="", command=True, wake=True)
 
     def resolve(c: DB):
-        bound = bindings.discover(c, incoming, rt.timezone)
-        if not bound or bound["state"] != "active":
+        bound = bindings.locate(c, incoming)
+        if (
+            not bound
+            or bound["state"] != "active"
+            or not platforms.enabled(c, bound["world_id"], inc.target.adapter)
+        ):
             raise Problem("当前角色尚未启用或会话身份已变化。", 409)
         w, epoch = bound["world_id"], bound["epoch"]
         scope = people.ingest(c, incoming)
@@ -87,15 +91,39 @@ async def event_scope(rt, event) -> Scope:
     return scope
 
 
-def permitted_space(c: DB, w: str, row: dict, now: int) -> None:
+def permitted_space(c: DB, w: str, row: Row, now: int) -> Row:
+    """Recheck the destination and requesting conversation before scheduling.
+
+    Args:
+        c: Current write or review transaction.
+        w: Owner of the draft.
+        row: Stored draft with its chosen publisher.
+        now: Epoch seconds for temporary conversation overrides.
+
+    Returns:
+        Runtime controls for the actual publishing platform, including its pause.
+
+    Raises:
+        Problem: The account, source or posting policy has changed.
+    """
+    scope, cfg = media.space_settings(c, w, row["publisher_key"])
+    media.allowed(c, w, "publish", cfg=cfg)
+    if "public_wall" not in cfg.features:
+        raise Problem("发布账号所在平台未开启空间发布。", 409)
     origin = one(
         c, "SELECT * FROM creative_post WHERE world_id=? AND draft_id=?", (w, row["id"])
     )
     if not origin:
-        return
-    cfg = media.allowed(c, w, "publish")
+        return scope
     policy = cfg.creative
-    allowed = policy.auto_space if origin["automatic"] else policy.requested_space
+    allowed = policy.auto_space if origin["automatic"] else False
+    if origin["contact_id"]:
+        ctx = access(c, w, origin["contact_id"], now)
+        ctx.require("publish")
+        if not ctx.contact["platform_enabled"]:
+            raise Problem("发起请求的平台已关闭。", 409)
+        if not origin["automatic"]:
+            allowed = ctx.config.creative.requested_space
     slot = one(
         c, "SELECT day FROM space_slot WHERE world_id=? AND draft_id=?", (w, row["id"])
     )
@@ -110,8 +138,7 @@ def permitted_space(c: DB, w: str, row: dict, now: int) -> None:
         or row["visibility"] != policy.space_visibility
     ):
         raise Problem("空间发布设置已变化。", 409)
-    if origin["contact_id"]:
-        access(c, w, origin["contact_id"], now).require("publish")
+    return scope
 
 
 async def schedule(
@@ -134,8 +161,6 @@ async def schedule(
         return False
 
     def commit(c: DB):
-        row = need(c, "SELECT * FROM draft WHERE world_id=? AND id=?", (w, ident))
-        permitted_space(c, w, row, clock())
         media.change_moment(c, w, epoch, ident, revision, "schedule", clock(), enabled=True)
 
     await rt.db.write(commit)
@@ -156,7 +181,8 @@ async def request(
         now = clock()
         bindings.binding(c, s.world, s.epoch)
         ctx = access(c, s.world, s.subject, now)
-        purpose = "draw" if op == "绘图" else "publish"
+        if not ctx.contact["platform_enabled"]:
+            raise Problem("当前角色未在此平台启用。", 409)
         if op == "绘图":
             for required in ("record", "reference"):
                 ctx.require(required)
@@ -172,11 +198,9 @@ async def request(
             # The member's effective permissions include the group's explicit
             # restrictions. A group's default is not a second user permission.
             raise Problem("当前用户没有空间发布权限。", 403)
-        cfg = media.allowed(c, s.world, purpose)
-        policy = cfg.creative
         if op == "绘图":
-            if not policy.requested_draw:
-                raise Problem("当前角色未开启按要求绘图。")
+            if not ctx.config.creative.requested_draw:
+                raise Problem("当前会话未开启按要求绘图。")
             rev, service = drawing_config(c, s.world)
             if not service.base or not service.model:
                 raise Problem("请先配置绘图服务。")
@@ -197,12 +221,12 @@ async def request(
                 now,
                 request={"umo": s.umo, "audience": s.audience, "group": s.group},
             )
-        if not (
-            policy.requested_space
-            and "public_wall" in cfg.features
-            and policy.space_account
-        ):
-            raise Problem("当前角色未开启按要求发布空间，或尚未选择账号。")
+        if not ctx.config.creative.requested_space:
+            raise Problem("当前会话未开启按要求发布空间。")
+        _, cfg = media.space_settings(c, s.world)
+        if "public_wall" not in cfg.features:
+            raise Problem("发布账号所在平台未开启空间发布。")
+        policy = cfg.creative
         return media.draft(
             c,
             s.world,
@@ -254,7 +278,7 @@ async def deliver_images(rt, w: str, epoch: int, data: dict, result: dict) -> No
             room.require("reference")
         route = need(
             c,
-            """SELECT d.* FROM route r JOIN routed_audience d USING(world_id,audience_id,epoch)
+            """SELECT d.* FROM route r JOIN enabled_audience d USING(world_id,audience_id,epoch)
             WHERE r.world_id=? AND r.epoch=? AND r.audience_id=? AND r.umo=? AND d.state='active'""",
             (w, epoch, request["audience"], umo),
         )

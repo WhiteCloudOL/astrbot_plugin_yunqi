@@ -1,0 +1,1 @@
+.daily[data-v-5d7a1dd5]{min-width:0;container:daily/inline-size}.daily small[data-v-5d7a1dd5]{color:var(--muted);line-height:1.6}.daily-grid[data-v-5d7a1dd5]{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);align-items:start;gap:18px;display:grid}@container daily (width<=550px){.daily-grid[data-v-5d7a1dd5]{grid-template-columns:minmax(0,1fr);gap:12px}}

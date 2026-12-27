@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any, Literal
 
@@ -10,7 +11,7 @@ from pydantic import Field
 from ..domain.core import Conflict, Problem, Row, Target, normalize
 from ..domain.outputs import GeneratedPersonaBook, PersonaBook, PersonaBooks, PersonaProfile
 from ..domain.policy import settings
-from ..domain.settings import Form, Line, PersonaData
+from ..domain.settings import Form, Line, PersonaData, Short
 from ..services import bindings, book
 from ..storage.database import DB, audit, rows
 
@@ -18,6 +19,8 @@ from ..storage.database import DB, audit, rows
 class Generate(Form):
     kind: Literal["profile", "books"]
     preference: Line | None = None
+    provider: Short = ""
+    request_id: Short = ""
 
 
 class ImportBooks(PersonaBooks):
@@ -292,9 +295,12 @@ async def generate(rt: Any, w: str, epoch: int, p: Generate) -> Row:
         slot,
         fields,
         epoch=epoch,
-        umo=await rt.session(w, epoch),
+        umo="" if p.provider else await rt.session(w, epoch),
+        provider_id=p.provider,
         check=check,
         report=report,
+        deadline=120,
+        budget_until=asyncio.get_running_loop().time() + 180,
     )
     await rt.identity.refresh(force=True)
     if (

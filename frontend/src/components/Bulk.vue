@@ -61,11 +61,13 @@ const submit = () =>
           :options="{ cap: '每日联系上限', quiet: '勿扰时段', ...permissions }"
       /></label>
       <label v-if="what === 'cap'" class="field"
-        >每天最多<input v-model.number="cap" type="number" min="0" max="100"
+        >每天最多<UiInput v-model.number="cap" type="number" min="0" max="100"
       /></label>
       <div v-else-if="what === 'quiet'" class="fields">
-        <label class="field">从<input v-model="quiet[0]" type="time" /></label
-        ><label class="field">到<input v-model="quiet[1]" type="time" /></label>
+        <label class="field">从<UiDate v-model="quiet[0]" type="time" /></label
+        ><label class="field"
+          >到<UiDate v-model="quiet[1]" type="time"
+        /></label>
       </div>
       <label v-else class="field"
         >统一设置<SearchSelect
@@ -101,18 +103,19 @@ const submit = () =>
       </article>
     </template>
     <template #footer
-      ><button
+      ><UiButton
         class="secondary"
         @click="step ? (step = undefined) : emit('close')"
       >
-        {{ step ? "返回修改" : "取消" }}</button
-      ><button
+        {{ step ? "返回修改" : "取消" }}</UiButton
+      ><UiButton
         class="primary"
         :disabled="!!state.busy || (!!step && !changed)"
+        v-check-dates
         @click="submit"
       >
         {{ step ? "确认应用" : "预览变更" }}
-      </button></template
+      </UiButton></template
     >
   </Sheet>
 </template>

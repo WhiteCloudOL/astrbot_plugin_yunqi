@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, provide, ref, shallowRef } from "vue";
+import RangeField from "../ui/RangeField.vue";
+import SourcePill from "../ui/SourcePill.vue";
 import ResetButton from "./ResetButton.vue";
 import { ChevronRight } from "@lucide/vue";
-import { outputKey, useOutput } from "../output";
+import { effectiveOutput, outputKey, useOutput } from "../output";
 import { clone, type Row } from "../state";
 import HelpTip from "./HelpTip.vue";
 import SearchSelect from "./SearchSelect.vue";
@@ -22,16 +24,24 @@ const props = defineProps<{
   validate?: (values: Row) => string;
 }>();
 const editor = useOutput();
+const steps: Record<string, number[]> = {
+  limit: [1, 2, 3, 5],
+  cps: [8, 16, 24, 36],
+  gap: [0.5, 1, 2],
+  max_delay: [1, 3, 5],
+  max_voices: [1, 2, 3, 4],
+  voice_min: [1, 5, 10, 20],
+  voice_max: [60, 120, 160, 240],
+  cooldown: [0, 60, 300, 600],
+  daily: [0, 3, 8, 15],
+  seconds: [15, 30, 45, 60],
+};
 const model = computed({
   get: () => editor.value[props.name],
   set: (v) => editor.set(props.name, v),
 });
-const own = computed(
-  () =>
-    Object.hasOwn(editor.draft, props.name) &&
-    JSON.stringify(editor.value[props.name]) !==
-      JSON.stringify(editor.settings.inherited?.[props.name]),
-);
+// An explicit override stays local even when a parent later adopts the same value.
+const own = computed(() => props.name in editor.draft);
 const source = computed(() =>
   [
     props.help,
@@ -48,10 +58,7 @@ const source = computed(() =>
 const changes = ref<Row>();
 const original = shallowRef<Row>();
 const form = ref<HTMLFormElement>();
-const values = computed(() => ({
-  ...editor.settings.inherited,
-  ...changes.value,
-}));
+const values = computed(() => effectiveOutput(editor.settings, changes.value));
 const sheet: ReturnType<typeof useOutput> = {
   get settings() {
     return editor.settings;
@@ -108,7 +115,7 @@ function apply() {
 </script>
 <template>
   <template v-if="summary !== undefined">
-    <button
+    <UiButton
       type="button"
       :id="name"
       class="option-link"
@@ -116,26 +123,26 @@ function apply() {
       :aria-expanded="!!changes"
       @click="open"
     >
-      <slot name="icon" />
+      <span class="option-icon"><slot name="icon" /></span>
       <span class="caption">{{ title }}</span>
       <small class="summary" :title="summary">{{ summary }}</small>
       <ChevronRight aria-hidden="true" />
-    </button>
+    </UiButton>
     <Sheet v-if="changes" center :title="title" @close="close">
       <form ref="form" class="stack" @submit.prevent="apply">
         <slot :sheet="sheet" :model="model" />
         <p v-if="issue" role="alert" class="danger-text">{{ issue }}</p>
       </form>
       <template #footer>
-        <button type="button" class="secondary" @click="close">取消</button>
-        <button
+        <UiButton type="button" class="secondary" @click="close">取消</UiButton>
+        <UiButton
           type="button"
           class="primary"
           :disabled="!!issue"
           @click="apply"
         >
           应用到草稿
-        </button>
+        </UiButton>
       </template>
     </Sheet>
   </template>
@@ -147,9 +154,22 @@ function apply() {
     :class="{ line: !$slots.default && !options && min === undefined }"
   >
     <div class="field-title">
-      <slot name="icon" />
-      <span>{{ title }}</span>
-      <HelpTip :label="title + '帮助与来源'" :text="source" />
+      <span class="field-label">
+        <slot name="icon" />
+        <span>{{ title }}</span>
+        <HelpTip v-if="help" :label="title + '帮助与来源'" :text="source" />
+      </span>
+      <span class="field-status">
+        <SourcePill :own="own" :parent="editor.settings.parents[name]" />
+        <ResetButton
+          v-if="own"
+          :label="title"
+          :title="
+            title + ' · 恢复' + (editor.settings.parents[name] || '默认值')
+          "
+          @reset="editor.reset(name)"
+        />
+      </span>
     </div>
     <div class="value-reset">
       <div class="field-control">
@@ -160,8 +180,19 @@ function apply() {
             :label="title"
             :options="options"
           />
+          <RangeField
+            v-else-if="min !== undefined && max !== undefined"
+            :label="title"
+            :min="min"
+            :max="max"
+            :step="step"
+            :unit="unit"
+            required
+            v-model="model"
+            :steps="steps[name]"
+          />
           <div v-else-if="min !== undefined" class="quantity">
-            <input
+            <UiInput
               type="number"
               required
               :min="min"
@@ -175,12 +206,6 @@ function apply() {
           <Toggle v-else v-model="model" :label="title" />
         </slot>
       </div>
-      <ResetButton
-        :disabled="!own"
-        :label="title"
-        :title="title + ' · 恢复' + (editor.settings.parents[name] || '默认值')"
-        @reset="editor.reset(name)"
-      />
     </div>
   </div>
 </template>
@@ -195,6 +220,10 @@ function apply() {
   align-items: center;
   min-height: 38px;
 }
+.field-title {
+  min-height: 32px;
+  flex-wrap: wrap;
+}
 .field-title,
 .option-link {
   display: flex;
@@ -204,6 +233,55 @@ function apply() {
   font-size: 14px;
   font-weight: 550;
   text-align: left;
+}
+/* A long label, help tip or touch-sized reset must not move only one input. */
+.field-label,
+.field-status {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 3px;
+}
+.field-label > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fields > .output-field:not(.line) {
+  grid-template-columns: minmax(0, 1fr);
+  align-self: stretch;
+  align-items: start;
+}
+@supports (grid-template-rows: subgrid) {
+  .fields > .output-field:not(.line) {
+    grid-row: span 2;
+    grid-template-rows: subgrid;
+  }
+}
+.fields > .output-field .field-title {
+  container: paired-field / inline-size;
+  align-items: flex-start;
+  align-content: flex-start;
+  row-gap: 2px;
+  --label-height: 32px;
+}
+.fields > .output-field .field-label {
+  align-items: flex-start;
+  line-height: 22px;
+  padding-block: calc((var(--label-height) - 22px) / 2);
+}
+.fields > .output-field .field-status {
+  min-height: var(--label-height);
+}
+@media (pointer: coarse) {
+  .fields > .output-field .field-title {
+    --label-height: 38px;
+  }
+}
+@container paired-field (max-width:265px) {
+  .fields > .output-field .field-label {
+    flex-basis: 100%;
+    padding-block: 0;
+  }
 }
 .field-title :slotted(svg),
 .option-link :slotted(svg) {
@@ -247,50 +325,86 @@ function apply() {
   color: var(--muted);
 }
 .option-link {
-  width: 100%;
-  padding: 11px 4px;
-  gap: 9px;
-  min-height: 53px;
-  justify-content: flex-start;
-}
-.option-link + .option-link {
-  border-top: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px 10px;
+  align-items: center;
+  min-width: 0;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  padding: 14px;
+  min-height: 79px;
+  text-align: left;
 }
 .option-link:hover,
 .option-link:focus-visible {
-  color: var(--accent);
+  background: var(--subtle);
+  border-color: var(--border);
+  color: var(--brand);
+}
+.option-link .option-icon {
+  display: grid;
+  grid-row: 1/3;
+  place-items: center;
+  background: var(--tint);
+  color: var(--brand);
+  width: 35px;
+  height: 35px;
+  border-radius: 12px;
+}
+.option-link .option-icon :slotted(svg) {
+  color: inherit;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+#voice-rates .option-icon {
+  background: var(--mint);
+  color: var(--ok);
+}
+#voice-rest .option-icon {
+  background: var(--lilac-bg);
+  color: var(--lilac);
+}
+#tone .option-icon {
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+#voice-failure .option-icon {
+  background: var(--peach);
+  color: var(--orange);
 }
 .option-link .caption {
-  flex: none;
+  grid-column: 2;
+  align-self: end;
+  font-weight: 620;
 }
 .option-link .summary {
-  margin-left: auto;
-  font-size: 13px;
+  grid-column: 2;
+  align-self: start;
+  white-space: normal;
+  font-size: 12px;
+  line-height: 1.5;
   font-weight: 400;
-  white-space: nowrap;
-  min-width: 0;
-  text-overflow: ellipsis;
-  overflow: hidden;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  text-align: left;
 }
 .option-link > .lucide:last-child {
+  grid-column: 3;
+  grid-row: 1/3;
   color: var(--muted);
+  width: 16px;
 }
-@media (max-width: 520px) {
+@media (max-width: 440px) {
   .option-link {
-    display: grid;
-    grid-template-columns: 20px minmax(0, 1fr) 18px;
-    gap: 3px 11px;
+    padding: 10px;
+    min-height: 68px;
+    gap: 3px 8px;
   }
-  .option-link .caption {
-    grid-column: 2;
-  }
-  .option-link .summary {
-    grid-column: 2;
-    margin: 0;
-  }
-  .option-link > .lucide:last-child {
-    grid-column: 3;
-    grid-row: 1 / 3;
+  .option-link .option-icon {
+    height: 32px;
+    width: 32px;
   }
 }
 </style>

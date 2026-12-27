@@ -6,6 +6,7 @@ from datetime import datetime
 from shutil import copyfile
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Incoming, Problem, Target, digest, pack, uid, zone
 from yunqi.domain.decisions import assess, engagement, frequency, intensity, job_row
@@ -15,13 +16,13 @@ from yunqi.domain.settings import Profile, Relation, RoleDefaults, Rules
 from yunqi.jobs import leases
 from yunqi.services import (
     air,
-    bindings,
     conversation,
     initiative,
     life,
     outreach,
     people,
     preferences,
+    primary,
 )
 from yunqi.storage.database import MIGRATIONS, Database, migrate, value
 from yunqi.web import forms, operations
@@ -31,7 +32,7 @@ NOW = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
 
 
 def _world(c):
-    w = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW - 10000)
+    w = create_active(c, TARGET, "", "Asia/Shanghai", NOW - 10000)
     c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
     return w, life.project(c, w, life.Project(title="代号青瓷", interests=["陶艺"]), NOW)
 
@@ -40,10 +41,10 @@ def test_global_presets_activate_inherited_delivery_and_creative_capabilities(tm
     """Preset changes enable real work while retaining local and global restrictions."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
         preferences.initialize(c, {"auto_plan": False}, "", NOW)
-        world = bindings.create(c, TARGET, "", "Asia/Shanghai", NOW)
-        other = bindings.create(
+        world = create_active(c, TARGET, "", "Asia/Shanghai", NOW)
+        other = create_active(
             c,
-            Target("local", "demo", "bot", "bot-a", "other", "Other"),
+            Target("local", "demo", "other-instance", "bot-a", "other", "Other"),
             "",
             "Asia/Shanghai",
             NOW,
@@ -114,7 +115,7 @@ def test_global_presets_activate_inherited_delivery_and_creative_capabilities(tm
         assert not settings(c, world)[0]["delivery"]
         apply("lively")
         assert not settings(c, world)[1].creative.auto_draw
-        third = bindings.create(
+        third = create_active(
             c,
             Target("local", "demo", "bot", "bot-a", "third", "Third"),
             "",
@@ -320,7 +321,9 @@ def test_primary_proactive_nomination_schedules_future_milestone_once(tmp_path):
         assert initiative.consider(c, NOW + 1200)[0][:2] == ("drop", "already_planned")
         assert value(c, "SELECT count(*) FROM job") == 1
         assert assess(c, job_row(c, w, job["id"]), NOW + 1200).allowed
-        c.execute("INSERT INTO primary_policy(world_id,proactive) VALUES(?,0)", (w,))
+        primary.change(
+            c, w, primary.Change(revision=1, settings=primary.Options(proactive=False))
+        )
         assert assess(c, job_row(c, w, job["id"]), NOW + 1201).code == "permission"
 
 
@@ -342,10 +345,14 @@ def test_idle_proactive_is_once_per_day_and_respects_primary_opt_out(tmp_path):
             ),
         )
         c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (w, user.person))
-        c.execute("INSERT INTO primary_policy(world_id,proactive) VALUES(?,0)", (w,))
+        primary.change(
+            c, w, primary.Change(revision=1, settings=primary.Options(proactive=False))
+        )
         assert not value(c, "SELECT 1 FROM job")
         assert initiative.nominate(c, w, NOW) == [("drop", "no_audience", "none")]
-        c.execute("UPDATE primary_policy SET proactive=1 WHERE world_id=?", (w,))
+        primary.change(
+            c, w, primary.Change(revision=2, settings=primary.Options(proactive=True))
+        )
         assert initiative.nominate(c, w, NOW)[0] == ("offer", "eligible", "idle_contact")
         job = job_row(c, w, value(c, "SELECT id FROM job"))
         assert job["kind"] == "daily" and not job["event_id"]
@@ -742,18 +749,13 @@ def test_upgrade_group_reply_presets_and_explicit_contact_limits(tmp_path):
             Incoming(TARGET, "bot:GroupMessage:g", "u", "", "g", "", uid(), NOW),
         )
         c.execute(
-            "UPDATE world_settings SET settings=json_set(settings,'$.rules.air_daily',8) WHERE world_id=?",
+            "UPDATE world_settings SET settings=json_set(settings,'$.preset','lively','$.rules.air_daily',8) WHERE world_id=?",
             (w,),
         )
-        people.edit(
-            c,
-            w,
-            people.Edit(
-                contact=group.contact,
-                revision=people.detail(c, w, group.contact, NOW)["revision"],
-                rules={"air_daily": 2},
-            ),
-            NOW,
+        # Seed the actual v030 storage format, before conversation layers existed.
+        c.execute(
+            "UPDATE contact SET overrides=? WHERE world_id=? AND id=?",
+            (pack({"air_daily": 2}), w, group.contact),
         )
     with closing(migrate(path)) as c:
         assert (
@@ -795,7 +797,7 @@ def test_primary_ranking_respects_relationship_permission_and_minimum_gap(tmp_pa
         assert early.code == "recent" and early.next_at == NOW - 10
         people.consent(c, w, s.contact, "relation", False, NOW + 1)
         assert assess(c, job_row(c, w, jid), NOW + 1).code == "recent"
-        c.execute("INSERT INTO primary_policy(world_id, weight) VALUES(?,0)", (w,))
+        primary.change(c, w, primary.Change(revision=1, settings=primary.Options(weight=0)))
         assert assess(c, job_row(c, w, jid), NOW + 2).code == "initiative_off"
         plan = outreach.Plan(
             contact=s.contact, topic="提醒喝水", start=NOW + 30, end=NOW + 600
@@ -938,10 +940,8 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
                 lambda c: service.valid(c, j, NOW)
             )
             await db.write(
-                lambda c: (
-                    c.execute(
-                        "INSERT INTO primary_policy(world_id,weight) VALUES(?,0)", (w,)
-                    ).rowcount
+                lambda c: primary.change(
+                    c, w, primary.Change(revision=1, settings=primary.Options(weight=0))
                 )
             )
             assert not await db.read(lambda c: service.valid(c, j, NOW))

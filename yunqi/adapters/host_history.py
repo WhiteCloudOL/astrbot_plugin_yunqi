@@ -127,6 +127,8 @@ class HostHistory:
                     },
                 }
                 for attempt in range(2):
+                    if await manager.get_curr_conversation_id(destination.umo) != cid:
+                        return False
                     head = await store.read(cid, include_history=False)
                     if (
                         not head
@@ -251,7 +253,7 @@ class HostHistory:
         self, umo: str, persona: str, *, limit: int = 8, allow_unassigned: bool = False
     ) -> list[tuple[str, str]]:
         """Read a bounded, selected native dialogue tail for a single outreach generation."""
-        if not umo or not persona:
+        if not umo or not persona or limit <= 0:
             return []
         try:
             manager = self.context.conversation_manager
@@ -279,6 +281,12 @@ class HostHistory:
             remaining = 1400
             for entry in reversed(snapshot.entries[-24:]):
                 message = entry.get("message", {})
+                if (
+                    entry.get("status", "completed") != "completed"
+                    or message.get("_no_save")
+                    or message.get("tool_calls")
+                ):
+                    continue
                 role, content = message.get("role"), message.get("content")
                 if role not in ("user", "assistant"):
                     continue
@@ -290,6 +298,7 @@ class HostHistory:
                     if not content or any(
                         not isinstance(p, dict)
                         or p.get("type") != "text"
+                        or p.get("_no_save")
                         or not isinstance(p.get("text"), str)
                         for p in content
                     ):

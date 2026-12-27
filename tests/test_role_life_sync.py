@@ -4,10 +4,63 @@ import asyncio
 from contextlib import closing
 from types import SimpleNamespace
 
+from active_roles import create_active
+
 from yunqi.adapters.yunjian import METHODS, Yunjian
-from yunqi.domain.core import clock, pack
-from yunqi.services import bindings, life, preferences, role_life_sync
+from yunqi.domain.core import Target, clock, pack
+from yunqi.services import bindings, life, platforms, preferences, role_life_sync
 from yunqi.storage.database import Database, migrate, rows
+
+
+def test_legacy_persona_home_keeps_prior_bot_scope_when_changing_instances(tmp_path):
+    """An old login must neither block new facts nor share its earlier facts more broadly."""
+    now = clock()
+    target = Target("host", "local", "one", "first", "stable:role", "角色")
+    identity = SimpleNamespace(
+        inventoried=True,
+        source=target.host_key,
+        personas={
+            target.persona_name: SimpleNamespace(key=target.persona_key, reliable=True)
+        },
+        current=lambda t: t == target,
+    )
+    with closing(migrate(tmp_path / "legacy.sqlite")) as c:
+        preferences.initialize(c, {}, "", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
+        c.execute("UPDATE world_settings SET settings=?", (pack({"features": ["memory"]}),))
+        life.event(
+            c,
+            w,
+            life.Event(title="写生", start=now - 1800, end=now - 1200, status="finished"),
+            now,
+        )
+        old = role_life_sync.prepare(c, identity, now)
+        assert old["role"]["scope"] == "bot" and old["role"]["adapter_id"] == "one"
+        # Model an upgraded home with facts previously submitted under its initial login.
+        c.execute(
+            "INSERT INTO persona_home VALUES(?,?,?)",
+            (w, target.host_key, target.persona_key),
+        )
+        catalog = [{"id": key, "configured": True} for key in ("one", "two")]
+        selection = platforms.RoleSelection(world=w, epoch=1, revision=1, enabled=["two"])
+        platforms.save(c, [selection], catalog, now)
+        assert not role_life_sync.current(c, old)
+        assert not role_life_sync.prepare(c, identity, now + 90)
+        life.event(
+            c,
+            w,
+            life.Event(title="装裱", start=now - 900, end=now - 120, status="finished"),
+            now,
+        )
+        fresh = role_life_sync.prepare(c, identity, now + 90)
+        assert fresh["role"]["scope"] == "persona" and fresh["action"] == "write"
+        assert "adapter_id" not in fresh["role"]
+        selection = platforms.RoleSelection(
+            world=w, epoch=1, revision=2, enabled=["one", "two"]
+        )
+        platforms.save(c, [selection], catalog, now + 91)
+        retry = role_life_sync.prepare(c, identity, now + 91)
+        assert retry["role"] == old["role"] and retry["action"] == "write"
 
 
 def test_character_work_with_role_reference_can_sync(tmp_path):
@@ -15,7 +68,7 @@ def test_character_work_with_role_reference_can_sync(tmp_path):
     now = clock()
     target = bindings.profile_target("host", "stable:role", "角色")
     with closing(migrate(tmp_path / "work.sqlite")) as c:
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         event = life.event(
             c,
             w,
@@ -55,6 +108,47 @@ def test_character_work_with_role_reference_can_sync(tmp_path):
         assert fact and fact["title"] == "角色插画" and fact["visibility"] == "character"
 
 
+def test_long_diary_preserves_complete_recent_outcomes(tmp_path):
+    """A budget boundary must not turn the last failed attempt into a success."""
+    now = clock()
+    target = bindings.profile_target("host", "stable:role", "角色")
+    with closing(migrate(tmp_path / "long-diary.sqlite")) as c:
+        w = create_active(c, target, "", "Asia/Shanghai", now)
+        note = life.note(
+            c, w, life.Note(title="试烧", kind="diary", body="私密感受", at=now)
+        )
+        evidence = []
+        for i in range(4):
+            title = f"第{i + 1}次试烧"
+            result = "调整釉料。" * 110 + "最终没有完成，改到下周一。"
+            evidence.append(title + "：" + result)
+            start = now - (4 - i) * 900
+            event = life.event(
+                c,
+                w,
+                life.Event(
+                    title=title,
+                    start=start,
+                    end=start + 600,
+                    status="finished",
+                    facts=result,
+                ),
+                now,
+            )
+            c.execute(
+                "INSERT INTO diary_fact SELECT world_id,?,id,revision FROM life_event WHERE id=?",
+                (note, event),
+            )
+        fact = role_life_sync.fact(
+            c,
+            {"kind": "diary", "world_id": w, "local_id": note, "source_id": ""},
+            "Asia/Shanghai",
+            now,
+        )
+        assert fact and len(fact["summary"]) <= 2000
+        assert fact["summary"] == "我在日记中回顾了：" + "；".join(evidence[1:])
+
+
 def test_diary_expiry_wakes_sync_and_invalidates_late_ack(tmp_path):
     """A diary expiring between daily checks must be withdrawn promptly."""
     now = clock()
@@ -68,7 +162,7 @@ def test_diary_expiry_wakes_sync_and_invalidates_late_ack(tmp_path):
     )
     with closing(migrate(tmp_path / "diary.sqlite")) as c:
         preferences.initialize(c, {}, "", now)
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         c.execute("UPDATE world_settings SET settings=?", (pack({"features": ["memory"]}),))
         event = life.event(
             c,
@@ -201,7 +295,7 @@ def test_role_life_sync_retries_and_revokes_without_user_attribution(tmp_path):
             }
 
     def seed(c):
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         c.execute(
             "UPDATE world_settings SET settings=? WHERE world_id=?",
             (pack({"features": ["memory"]}), w),

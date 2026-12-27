@@ -12,6 +12,7 @@ const props = defineProps<{
   provider?: string;
   instruction?: string;
   group?: string;
+  endpoint?: string;
 }>();
 const emit = defineEmits<{ close: [] }>();
 const contact = ref(props.group || ""),
@@ -27,6 +28,7 @@ watch(
     contact,
     asset,
     () => props.provider,
+    () => props.endpoint,
     () => props.slot,
     () => props.instruction,
   ],
@@ -45,6 +47,7 @@ async function trial(real = false) {
       slot: props.slot,
       provider: props.provider || "",
       contact: contact.value,
+      endpoint: props.endpoint || "",
       asset: asset.value,
       confirm: real,
       stamp: real ? result.value?.stamp || "" : "",
@@ -67,11 +70,18 @@ async function trial(real = false) {
           label="测试会话用途"
           text="根据会话选择服务商、适用范围和预算。测试使用示例内容。"
       /></span>
+      <small v-if="endpoint"
+        >当前平台 · {{ endpoint }}。不选会话时直接测试平台设置。</small
+      >
+      <small v-else-if="!contact"
+        >使用全局模型和额度。若要跟随会话的默认模型，请选择会话或确保仅有一个有效会话。</small
+      >
       <AudiencePicker
-        kind="target"
+        :adapter="endpoint"
+        kind=""
         nullable
         v-model="contact"
-        placeholder="仅在存在唯一有效会话时跟随"
+        :placeholder="endpoint ? '仅使用当前平台' : '仅使用全局设置'"
       />
     </div>
     <div class="field" v-if="slot === 'vision' && !review">
@@ -114,16 +124,16 @@ async function trial(real = false) {
       }}。服务商可能按实际请求次数计费。
     </p>
     <template #footer>
-      <button
+      <UiButton
         class="secondary"
         v-if="!review"
         @click="trial()"
         :disabled="!!state.busy"
       >
         <Check />仅检查选择
-      </button>
-      <button class="secondary" v-else @click="review = false">返回</button>
-      <button
+      </UiButton>
+      <UiButton class="secondary" v-else @click="review = false">返回</UiButton>
+      <UiButton
         v-if="allowed"
         class="primary"
         :disabled="
@@ -132,7 +142,7 @@ async function trial(real = false) {
         @click="trial(true)"
       >
         <Play />{{ review ? "确认调用服务" : "真实试跑" }}
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

@@ -27,7 +27,6 @@ export const permissions: Record<string, string> = {
   private: "主动私聊",
   ...kinds,
   relation: "关系更新",
-  contact_profile: "用户与群聊资料整理",
   analysis: "答后分析",
   voice: "语音",
   semantic: "语义检索",
@@ -80,6 +79,7 @@ export const modules: Record<string, string> = {
   project: "项目灵感",
   commitment: "约定提取",
   relation: "关系建议",
+  contact_profile: "用户与群聊资料整理",
   progress: "互动进度",
   expression: "表达学习",
   jargon: "黑话释义",
@@ -179,6 +179,7 @@ export const reasons: Record<string, string> = {
   revoked: "已撤回",
   eligible: "可以联系",
   delivery_off: "主动消息已关闭",
+  platform_off: "该平台已停用",
   same_project: "接续进展",
   generated: "拟稿完成",
   model: "等待模型",
@@ -258,7 +259,7 @@ export const danger = new Set([
 export const reason = (x: Row) =>
   x.phase ||
   (["cancelled", "expired", "reconfirm"].includes(x.state)
-    ? ["already_mentioned", "skipped"].includes(x.reason)
+    ? ["already_mentioned", "skipped", "platform_off"].includes(x.reason)
       ? x.reason
       : x.state
     : x.reason || x.state);
@@ -277,6 +278,7 @@ export const tint = (code: string) =>
             "manual_review",
             "awaiting_consent",
             "daily_cap",
+            "platform_off",
             "pending",
           ].includes(code)
         ? "warm"

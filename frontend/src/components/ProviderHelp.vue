@@ -13,9 +13,9 @@ defineEmits<{ refresh: [] }>();
           label="添加模型服务商"
           text="在 AstrBot 的「模型提供商」里新增并启用服务商，再刷新清单。"
       /></span>
-      <button class="link" @click="$emit('refresh')">
+      <UiButton class="link" @click="$emit('refresh')">
         <RefreshCw />刷新清单
-      </button>
+      </UiButton>
     </div>
   </div>
 </template>

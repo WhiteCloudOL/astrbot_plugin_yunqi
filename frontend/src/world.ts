@@ -27,11 +27,11 @@ export function useWorld() {
   });
   async function save() {
     return action(async () => {
-      await api("world_save", draft.form);
+      await api("world_save", { ...draft.form, profile_only: true });
       draft.discard();
       await sync();
       state.version++;
-    }, "已保存角色设置");
+    }, "已保存角色资料");
   }
   return { data, error, loading, reload, draft, config, reset, save };
 }

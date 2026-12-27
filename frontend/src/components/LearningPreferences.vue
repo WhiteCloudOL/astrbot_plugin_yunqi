@@ -1,30 +1,21 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
 import {
-  SlidersHorizontal,
+  ArrowDown,
+  Sprout,
   Lightbulb,
   MessagesSquare,
   BookOpenCheck,
 } from "@lucide/vue";
-import {
-  current,
-  state,
-  sync,
-  action,
-  api,
-  clone,
-  useLoad,
-  worldTitle,
-  type Row,
-} from "../state";
+import { focus, type Row } from "../state";
 import HelpTip from "./HelpTip.vue";
 import ResetButton from "./ResetButton.vue";
 import Toggle from "./Toggle.vue";
-import Sheet from "./Sheet.vue";
-import Feedback from "./Feedback.vue";
+import RangeField from "../ui/RangeField.vue";
+import SourcePill from "../ui/SourcePill.vue";
+import FeatureSettings from "./FeatureSettings.vue";
 
+defineProps<{ pending?: number }>();
 const emit = defineEmits<{ saved: [] }>();
-const { data, error, loading, reload } = useLoad(() => api("world", {}, true));
 const sources = [
   {
     key: "expression",
@@ -46,6 +37,7 @@ const limits = [
     min: 3,
     max: 24,
     unit: "条",
+    steps: [4, 8, 16, 24],
     help: "积累不同的有效消息后再提炼。群聊至少需要两位说话者。",
   },
   {
@@ -54,6 +46,7 @@ const limits = [
     min: 1,
     max: 1440,
     unit: "分钟",
+    steps: [5, 15, 30, 60],
     help: "同一会话两批学习之间的最短间隔。",
   },
   {
@@ -62,6 +55,7 @@ const limits = [
     min: 1,
     max: 730,
     unit: "天",
+    steps: [7, 30, 90, 365],
     help: "到期后不再用于回复。可在条目中修改。",
   },
   {
@@ -70,304 +64,349 @@ const limits = [
     min: 1,
     max: 30,
     unit: "轮",
+    steps: [2, 5, 10, 20],
     help: "同一会话每隔多少轮可以再次参考表达。黑话只在语境相关时匹配。",
   },
 ] as const;
-const selected = ref<"role" | "global">("role");
-const opened = ref(false);
-const forms = ref<Record<string, Row>>({});
-const initial = ref<Record<string, Row>>({});
-const revisions = ref<Record<string, number>>({});
-const cfg = computed(() => forms.value[selected.value]);
-const base = computed(() =>
-  selected.value === "global"
-    ? data.value?.factory_defaults
-    : data.value?.role_defaults,
-);
-const enabled = (c: Row) => c.features.includes("learning");
-const changed = computed(
-  () =>
-    JSON.stringify(cfg.value) !== JSON.stringify(initial.value[selected.value]),
-);
-const valid = computed(() =>
-  limits.every(
-    ({ key, min, max }) =>
-      Number.isInteger(cfg.value.study[key]) &&
-      cfg.value.study[key] >= min &&
-      cfg.value.study[key] <= max,
-  ),
-);
-const blocked = computed(() =>
-  [...(data.value?.denied || []), ...(data.value?.config.denied || [])].some(
-    (k) => ["learn", "record", "reference"].includes(k),
-  ),
-);
-function open() {
-  if (!data.value) return;
-  selected.value = "role";
-  initial.value = clone({
-    role: data.value.config,
-    global: data.value.role_defaults,
-  });
-  forms.value = clone(initial.value);
-  revisions.value = {
-    role: data.value.revision,
-    global: data.value.global_revision,
-  };
-  opened.value = true;
+
+function validate(form: Row) {
+  for (const { key, title, min, max } of limits) {
+    const n = form.study[key];
+    if (!Number.isInteger(n) || n < min || n > max)
+      return title + "需填写 " + min + " 到 " + max + " 之间的整数。";
+  }
+  return "";
 }
-function feature(on: boolean) {
-  if (on === enabled(cfg.value)) return;
-  cfg.value.features = on
-    ? [...cfg.value.features, "learning"]
-    : cfg.value.features.filter((f: string) => f !== "learning");
-  cfg.value.preset = "custom";
-}
-function resetAll() {
-  feature(enabled(base.value));
-  cfg.value.study = clone(base.value.study);
-}
-async function save() {
-  const scope = selected.value,
-    revision = revisions.value[scope];
-  await action(
-    async () => {
-      if (scope === "global")
-        await api("global_save", { revision, role_defaults: cfg.value });
-      else await api("world_save", { revision, config: cfg.value });
-      opened.value = false;
-      await sync();
-      state.version++;
-      emit("saved");
-    },
-    scope === "global" ? "已保存全局学习设置" : "已保存角色学习设置",
+function restricted(source: Row) {
+  return [...(source.denied || []), ...(source.config.denied || [])].some((k) =>
+    ["learn", "record", "reference"].includes(k),
   );
 }
 </script>
 <template>
-  <Feedback v-if="!data" :loading="loading" :error="error" @retry="reload" />
-  <section v-else class="card learning-setup">
-    <div v-for="s in sources" :key="s.key" class="row">
-      <span class="mini-icon brand"><component :is="s.icon" /></span>
-      <div>
-        <strong>{{ s.title }}</strong><small>{{
-          blocked
-            ? "权限受限"
-            : enabled(data.config) && data.config.study[s.key]
-              ? "已开启"
-              : "已关闭"
-        }}</small>
-      </div>
-    </div>
-    <div class="row">
-      <span class="mini-icon good"><BookOpenCheck /></span>
-      <div>
-        <strong>{{
-          data.config.study.review === "model" ? "模型审核" : "人工审核"
-        }}</strong><small>{{
-          data.config.study.review === "model"
-            ? "存疑项转人工"
-            : "新条目自动入库待审"
-        }}</small>
-      </div>
-    </div>
-    <button class="secondary" @click="open">
-      <SlidersHorizontal />学习设置
-    </button>
-  </section>
-  <Sheet v-if="opened && data" center title="学习设置" @close="opened = false">
-    <div class="row between wrap">
-      <div class="segmented">
-        <button
-          v-for="scope in ['global', 'role'] as const"
-          :key="scope"
-          :class="{ active: selected === scope }"
-          :disabled="changed && selected !== scope"
-          @click="selected = scope"
+  <FeatureSettings
+    id="learning-options"
+    title="学习设置"
+    feature="learning"
+    :fields="['study']"
+    :validate="validate"
+    @saved="emit('saved')"
+  >
+    <template #link>
+      <UiButton class="link" @click="focus('learning-list')">
+        词条与审核<span v-if="pending"> · {{ pending }} 待审</span><ArrowDown />
+      </UiButton>
+    </template>
+    <template #default="{ form, parent, source, own, restore }">
+      <div class="study-switches">
+        <div class="study-toggle main" id="learning-enabled" tabindex="-1">
+          <span class="study-icon"><Sprout /></span>
+          <div class="study-caption">
+            <strong
+              >自动学习<HelpTip
+                label="自动学习"
+                text="关闭后暂停采集和使用自动学到的条目。手动添加的条目仍按会话权限使用。"
+            /></strong>
+            <div class="setting-origin">
+              <SourcePill :parent="parent" :own="own('learning')" />
+              <ResetButton
+                label="自动学习"
+                :title="'自动学习 · 恢复' + parent"
+                :disabled="!own('learning')"
+                @reset="restore('learning')"
+              />
+            </div>
+          </div>
+          <Toggle label="自动学习" v-model="form.learning" />
+        </div>
+        <div
+          v-for="s in sources"
+          :key="s.key"
+          :class="['study-toggle', s.key]"
+          :id="'learning-' + s.key"
+          tabindex="-1"
         >
-          {{ scope === "global" ? "全局默认" : worldTitle(current) }}
-        </button>
-      </div>
-      <ResetButton
-        group
-        :label="selected === 'global' ? '恢复默认' : '跟随全局'"
-        @reset="resetAll"
-      />
-    </div>
-    <div class="stack tight">
-      <div class="row between">
-        <strong
-          >自动学习<HelpTip
-            label="自动学习"
-            text="关闭后暂停采集和使用自动学到的条目。手动添加的条目仍按会话权限使用。"
-        /></strong>
-        <div class="row">
+          <span class="study-icon"><component :is="s.icon" /></span>
+          <div class="study-caption">
+            <strong
+              >{{ s.title }}<HelpTip :label="s.title" :text="s.help"
+            /></strong>
+            <div class="setting-origin">
+              <SourcePill :parent="parent" :own="own('study.' + s.key)" />
+              <ResetButton
+                :label="s.title"
+                :title="s.title + ' · 恢复' + parent"
+                :disabled="!own('study.' + s.key)"
+                @reset="restore('study.' + s.key)"
+              />
+            </div>
+          </div>
           <Toggle
-            label="自动学习"
-            :model-value="enabled(cfg)"
-            @update:model-value="feature"
-          />
-          <ResetButton
-            label="自动学习"
-            :disabled="enabled(cfg) === enabled(base)"
-            @reset="feature(enabled(base))"
+            :label="s.title"
+            :disabled="!form.learning"
+            v-model="form.study[s.key]"
           />
         </div>
       </div>
-      <div v-for="s in sources" :key="s.key" class="row between">
-        <span>{{ s.title }}<HelpTip :label="s.title" :text="s.help" /></span>
-        <div class="row">
-          <Toggle
-            :label="s.title"
-            v-model="cfg.study[s.key]"
-            :disabled="!enabled(cfg)"
-          />
-          <ResetButton
-            :label="s.title"
-            :disabled="cfg.study[s.key] === base.study[s.key]"
-            @reset="cfg.study[s.key] = base.study[s.key]"
-          />
+      <p v-if="!form.learning" class="study-warning">
+        自动学习已暂停。重新开启后，表达与黑话将沿用这里的选择。
+      </p>
+      <p v-else-if="restricted(source)" class="study-warning">
+        当前范围限制了记录、学习或引用，已开启的项目仍会遵守相应限制。
+      </p>
+      <p
+        v-else-if="!form.study.expression && !form.study.jargon"
+        class="study-warning"
+      >
+        两类学习都已关闭，暂时不会提炼新条目。
+      </p>
+      <div class="review" id="learning-review" tabindex="-1">
+        <div class="review-caption">
+          <div class="row wrap">
+            <strong><BookOpenCheck />新词条审核</strong>
+            <div class="setting-origin">
+              <SourcePill :parent="parent" :own="own('study.review')" />
+              <ResetButton
+                label="审核方式"
+                :title="'审核方式 · 恢复' + parent"
+                :disabled="!own('study.review')"
+                @reset="restore('study.review')"
+              />
+            </div>
+          </div>
+          <p>
+            {{
+              form.study.review === "model"
+                ? "每批额外调用一次审核模型，判断不清的词条仍交给你。"
+                : "新词条先进入待审核列表，可接受、拒绝，或将黑话设为仅理解。"
+            }}
+          </p>
         </div>
-      </div>
-    </div>
-    <div class="stack tight">
-      <strong
-        >新条目审核<HelpTip
-          label="审核方式"
-          text="自动提炼后先入库。模型审核会额外调用一次审核模型，低置信度或未能完成的条目保留待审。"
-      /></strong>
-      <div class="row">
-        <div class="segmented grow">
-          <button
-            v-for="(title, key) in {
-              manual: '人工审核',
-              model: 'LLM 自动审核',
-            }"
-            :key="key"
-            :class="{ active: cfg.study.review === key }"
-            @click="cfg.study.review = key"
+        <div v-rail class="segmented" role="group" aria-label="新词条审核">
+          <UiButton
+            v-for="(title, k) in { manual: '人工审核', model: '模型自动审核' }"
+            :key="k"
+            :class="{ active: form.study.review === k }"
+            :aria-pressed="form.study.review === k"
+            @click="form.study.review = k"
+            >{{ title }}</UiButton
           >
-            {{ title }}
-          </button>
         </div>
-        <ResetButton
-          label="审核方式"
-          :disabled="cfg.study.review === base.study.review"
-          @reset="cfg.study.review = base.study.review"
-        />
       </div>
-    </div>
-    <div class="learning-limits">
-      <div v-for="r in limits" :key="r.key" class="stack tight">
-        <strong
-          >{{ r.title }}<HelpTip :label="r.title" :text="r.help"
-        /></strong>
-        <div class="row">
-          <input
-            type="number"
-            v-model.number="cfg.study[r.key]"
+      <div class="learning-limits">
+        <div
+          v-for="r in limits"
+          :key="r.key"
+          :id="'learning-' + r.key"
+          tabindex="-1"
+          class="study-limit"
+        >
+          <div class="row wrap between">
+            <strong
+              >{{ r.title }}<HelpTip :label="r.title" :text="r.help"
+            /></strong>
+            <div class="setting-origin">
+              <SourcePill :parent="parent" :own="own('study.' + r.key)" />
+              <ResetButton
+                :label="r.title"
+                :title="r.title + ' · 恢复' + parent"
+                :disabled="!own('study.' + r.key)"
+                @reset="restore('study.' + r.key)"
+              />
+            </div>
+          </div>
+          <RangeField
+            :label="r.title"
             :min="r.min"
             :max="r.max"
-            :aria-label="r.title"
-          /><small>{{ r.unit }}</small
-          ><ResetButton
-            :label="r.title"
-            :disabled="cfg.study[r.key] === base.study[r.key]"
-            @reset="cfg.study[r.key] = base.study[r.key]"
+            :steps="[...r.steps]"
+            :unit="r.unit"
+            v-model="form.study[r.key]"
+            required
           />
         </div>
-        <small
-          v-if="
-            !Number.isInteger(cfg.study[r.key]) ||
-            cfg.study[r.key] < r.min ||
-            cfg.study[r.key] > r.max
-          "
-          role="alert"
-          >请输入 {{ r.min }} 至 {{ r.max }} 的整数</small
-        >
       </div>
-    </div>
-    <template #footer>
-      <button class="secondary" @click="opened = false">取消</button>
-      <button
-        class="primary"
-        :disabled="!valid || !changed || !!state.busy"
-        @click="save"
-      >
-        保存学习设置
-      </button>
     </template>
-  </Sheet>
+  </FeatureSettings>
 </template>
 <style scoped>
-.learning-setup {
-  display: grid;
-  grid-template-columns: 1fr 1fr 1.28fr auto;
-  align-items: center;
-  gap: 16px;
-  padding-block: 18px;
-}
-.learning-setup small {
-  display: block;
-  margin-top: 3px;
-}
-.learning-setup .mini-icon {
-  flex: none;
-}
+.study-switches,
 .learning-limits {
   display: grid;
-  gap: 18px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
-.learning-limits small {
-  flex: none;
+.study-toggle,
+.setting-origin,
+.study-icon,
+.review,
+.review strong,
+.study-limit strong {
+  display: flex;
+  align-items: center;
 }
-.learning-limits input {
+.study-toggle {
+  gap: 12px;
+  background: var(--subtle);
+  border-radius: 16px;
+  padding: 14px 16px;
   min-width: 0;
 }
-@media (max-width: 920px) {
-  .learning-setup {
+.study-icon {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  justify-content: center;
+  border-radius: 13px;
+  background: var(--mint);
+  color: var(--ok);
+}
+.study-icon svg {
+  width: 21px;
+  height: 21px;
+}
+.expression .study-icon {
+  background: var(--tint);
+  color: var(--brand);
+}
+.jargon .study-icon {
+  background: var(--lilac-bg);
+  color: var(--lilac);
+}
+.study-caption {
+  display: grid;
+  gap: 1px;
+  margin-right: auto;
+}
+.study-caption strong {
+  line-height: 1.6;
+}
+.setting-origin {
+  gap: 2px;
+  flex-shrink: 0;
+  min-height: 32px;
+}
+.study-caption .setting-origin {
+  margin-bottom: -4px;
+}
+.study-warning {
+  font-size: 13px;
+  color: var(--orange);
+  line-height: 1.5;
+}
+.review {
+  padding: 0 3px 16px;
+  gap: 12px 20px;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.review strong {
+  gap: 8px;
+}
+.review strong svg {
+  color: var(--brand);
+  width: 18px;
+}
+.review-caption p {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.review .segmented {
+  flex-shrink: 0;
+  max-width: 100%;
+}
+.review .segmented button {
+  white-space: nowrap;
+  flex: auto;
+  font-size: 14px;
+}
+.learning-limits {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px;
+}
+.study-limit {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  align-content: space-between;
+}
+.study-limit strong {
+  font-size: 14px;
+}
+.study-limit .row {
+  gap: 3px;
+}
+.learning-limits .setting-origin:has(button:disabled) :deep(button) {
+  display: none;
+}
+@container feature-settings (width < 960px) {
+  .learning-limits {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px 28px;
   }
 }
-@media (max-width: 500px) {
-  .learning-setup {
-    gap: 9px;
-    padding: 13px 16px;
+@container feature-settings (width < 800px) {
+  .study-toggle {
+    padding: 11px;
+    gap: 8px;
   }
-  .learning-setup .row > div {
+  .study-icon {
+    width: 32px;
+    height: 32px;
+  }
+}
+@container feature-settings (width < 710px) {
+  .study-switches {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .study-toggle {
+    padding: 10px 14px;
+    gap: 12px;
+  }
+  .study-caption {
     display: flex;
-    gap: 6px;
-    align-items: center;
     flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    flex: 1;
+    gap: 4px;
   }
-  .learning-setup .row strong {
-    font-size: 0.94rem;
+  .study-caption .setting-origin {
+    margin-bottom: 0;
   }
-  .learning-setup small {
-    margin: 0;
-    font-size: 0.85rem;
+  .review {
+    padding-inline: 0;
   }
-  .learning-setup .row:nth-child(3) {
-    grid-row: 2;
-    grid-column: 1;
+  .review .segmented {
+    width: 100%;
   }
-  .learning-setup .row:nth-child(3) small {
-    display: none;
-  }
-  .learning-setup .secondary {
-    min-height: 34px;
-    font-size: 0.91rem;
-    padding-block: 5px;
-  }
-  .learning-setup .mini-icon {
-    display: none;
-  }
+}
+@container feature-settings (width < 530px) {
   .learning-limits {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
-  .learning-setup .secondary {
-    padding-inline: 5px;
+  .study-limit:not(:last-child) {
+    border-bottom: 1px dashed var(--line);
+    padding-bottom: 14px;
+  }
+}
+@container feature-settings (width < 345px) {
+  .study-caption {
+    display: grid;
+    gap: 0;
+  }
+  .study-caption .setting-origin {
+    margin-bottom: -4px;
+  }
+  .study-toggle {
+    padding-block: 8px;
+  }
+  .review .segmented button {
+    font-size: 13px;
+    padding-inline: 6px;
   }
 }
 </style>

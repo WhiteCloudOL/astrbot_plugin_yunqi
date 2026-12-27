@@ -9,10 +9,11 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from ..domain.core import Conflict, Problem, Row, uid, zone
-from ..domain.limits import counter, counter_key, matches, period
-from ..domain.policy import SUPPORTED_CONTACTS, settings
-from ..domain.settings import Form, Short, Title
+from ..domain.limits import counter, counter_key, matches, period, scoped_rules
+from ..domain.policy import settings
+from ..domain.settings import Short, Title
 from ..storage.database import DB, audit, changed, need, one, rows
+from . import model_scope
 
 MAX = 10**13
 
@@ -24,12 +25,10 @@ class BudgetExceeded(Problem):
         super().__init__(reason, 429)
 
 
-class Quota(Form):
+class Quota(model_scope.Scope):
     id: Short = ""
     revision: int = 0
-    dimension: Literal[
-        "global", "world", "module", "model", "contact", "person", "group", "member"
-    ]
+    dimension: Literal["global", "module", "model", "person"]
     selector: Short = ""
     period: Literal["day", "month", "cycle", "total", "call"] = "day"
     metric: Literal["total", "uncached", "output", "injection"] = "total"
@@ -43,9 +42,9 @@ class Quota(Form):
     def _check(self):
         zone(self.timezone)
         date.fromisoformat(self.anchor)
-        if self.dimension not in ("global", "world") and not self.selector:
+        if self.dimension in ("module", "model") and not self.selector:
             raise Problem("请选择明确的限额对象。")
-        if self.dimension in ("global", "world"):
+        if self.dimension in ("global", "person"):
             self.selector = ""
         if self.period != "cycle":
             self.anchor = "2026-01-01"
@@ -114,6 +113,7 @@ class Call:
     version: int = 0
     trace: str = ""
     bounded: bool = False
+    endpoint: str = ""
 
 
 def _get(obj: Any, key: str) -> Any:
@@ -280,9 +280,19 @@ def _bucket(c: DB, rule: Row, now: int) -> Row:
     # Seed from pre-existing usage when enabling/changing a limit mid-period.
     args: list = [start, end]
     where = "started_at>=? AND started_at<? AND category IN ('plugin','trial','injection') AND state!='released'"
-    if rule["world_id"]:
-        where += " AND world_id=?"
-        args.append(rule["world_id"])
+    key_kind = rule["scope"].split(":", 1)[0]
+    if key_kind != "global":
+        address = rule["scope"]
+        if key_kind == "session":
+            # Include the partial-index predicates so a new rule can seed a
+            # narrow conversation without rescanning every request in the period.
+            where += " AND ((session_scope=? AND session_scope!='') OR (member_scope=? AND member_scope!=''))"
+            args.extend((address, address))
+        elif key_kind in ("platform", "person"):
+            where += f" AND {key_kind}_scope=? AND {key_kind}_scope!=''"
+            args.append(address)
+        else:
+            raise Problem("无法识别用量范围。")
     used, held = 0, 0
     for raw in c.execute("SELECT * FROM usage_request WHERE " + where, args):
         item = dict(raw)
@@ -302,41 +312,18 @@ def _bucket(c: DB, rule: Row, now: int) -> Row:
 
 def save_quota(c: DB, w: str, form: Quota, now: int, *, remove: bool = False) -> str:
     """Preserve past spend; a revised cap never resets the matching counter."""
-    world = None if form.dimension == "global" else w
-    if form.dimension in ("member", "contact"):
-        t = need(
-            c,
-            f"SELECT * FROM {SUPPORTED_CONTACTS} WHERE world_id=? AND id=? AND hidden=0",
-            (w, form.selector),
-        )
-        if form.dimension == "member" and (
-            not t["person_id"]
-            or not one(
-                c,
-                "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
-                (w, t["audience_id"]),
-            )
-        ):
-            raise Problem("请选择具体群成员。")
+    scope = form.keys(c, w)[-1]
     if form.dimension == "person":
-        need(
-            c,
-            "SELECT 1 FROM person_source WHERE world_id=? AND id=? AND platform!='webchat'",
-            (w, form.selector),
-        )
-    if form.dimension == "group":
-        need(
-            c,
-            f"""SELECT 1 FROM {SUPPORTED_CONTACTS} t JOIN audience a
-            ON a.world_id=t.world_id AND a.id=t.audience_id
-            WHERE t.world_id=? AND t.id=? AND a.kind='group' AND t.person_id IS NULL""",
-            (w, form.selector),
-        )
+        if form.level != "contact":
+            raise Problem("请先选择私聊或具体群成员。")
+        scope = model_scope.ledger_keys(c, w, form.contact)["person_scope"]
+        if not scope:
+            raise Problem("整个群聊不能设置个人账号限额。")
+    if remove and not form.id:
+        raise Problem("请先选择要移除的限额。")
     ident = form.id or uid()
     if form.id:
-        old = need(
-            c, "SELECT * FROM quota_rule WHERE id=? AND world_id IS ?", (ident, world)
-        )
+        old = need(c, "SELECT * FROM quota_rule WHERE id=? AND scope=?", (ident, scope))
         if form.revision != old["revision"] or (form.dimension, form.selector) != (
             old["dimension"],
             old["selector"],
@@ -354,11 +341,18 @@ def save_quota(c: DB, w: str, form: Quota, now: int, *, remove: bool = False) ->
             )
         )
     if not remove:
+        if one(
+            c,
+            """SELECT 1 FROM quota_rule WHERE scope=? AND dimension=? AND selector=?
+              AND metric=? AND period=? AND anchor=?""",
+            (scope, form.dimension, form.selector, form.metric, form.period, form.anchor),
+        ):
+            raise Conflict("这个范围已有相同的限额规则，请编辑原规则。")
         c.execute(
-            "INSERT INTO quota_rule VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO quota_rule VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 ident,
-                world,
+                None,
                 form.dimension,
                 form.selector,
                 form.metric,
@@ -369,6 +363,7 @@ def save_quota(c: DB, w: str, form: Quota, now: int, *, remove: bool = False) ->
                 form.cap,
                 form.mode,
                 form.revision + 1,
+                scope,
             ),
         )
         if form.period != "call":
@@ -376,29 +371,24 @@ def save_quota(c: DB, w: str, form: Quota, now: int, *, remove: bool = False) ->
             c.execute(
                 "UPDATE quota_bucket SET max_tokens=? WHERE id=?", (form.cap, b["id"])
             )
-    if world:
-        c.execute(
-            "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
-            (w,),
-        )
-    else:
-        c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
-    audit(c, world, "admin", "quota.remove" if remove else "quota.save", ident)
+    c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
+    audit(c, w or None, "admin", "quota.remove" if remove else "quota.save", ident)
     return ident
 
 
 def reserve(c: DB, call: Call, ident: str = "") -> str:
     """Intersect all applicable limits in one write transaction. NULL and zero are distinct."""
     ident = ident or uid()
-    t = (
-        need(
+    endpoint = call.endpoint
+    # An unscoped manual trial is explicitly global, even on single-login roles.
+    if not call.contact and not endpoint and call.category != "trial":
+        row = one(
             c,
-            f"SELECT audience_id,person_id FROM {SUPPORTED_CONTACTS} WHERE world_id=? AND id=?",
-            (call.world, call.contact),
+            "SELECT min(adapter) AS only FROM platform_enabled WHERE world_id=? HAVING count(*)=1",
+            (call.world,),
         )
-        if call.contact
-        else {}
-    )
+        endpoint = row["only"] if row else ""
+    t = model_scope.ledger_keys(c, call.world, call.contact, endpoint)
     req = {
         "world_id": call.world,
         "module": call.module,
@@ -411,22 +401,16 @@ def reserve(c: DB, call: Call, ident: str = "") -> str:
     }
     holds = []
     if call.category != "host":
-        rules = rows(
-            c,
-            "SELECT * FROM quota_rule WHERE world_id IS NULL OR world_id=?",
-            (call.world,),
-        )
-        for rule in rules:
+        keys = ["global", *(v for k, v in t.items() if k.endswith("_scope") and v)]
+        for rule in scoped_rules(c, keys):
             if not matches(rule, req):
                 continue
             cap = rule["cap"]
             cost = _amount(req, rule["metric"], True)
             b = None if rule["period"] == "call" else _bucket(c, rule, call.started)
-            if cap is not None:
+            if cap is not None and rule["mode"] != "notify":
                 remaining = cap - ((b["used"] + b["reserved"]) if b else 0)
-                if cap == 0 or (
-                    rule["mode"] != "notify" and (remaining <= 0 or cost > remaining)
-                ):
+                if remaining <= 0 or cost > remaining:
                     raise BudgetExceeded()
                 if rule["mode"] == "strict" and not call.bounded:
                     raise BudgetExceeded(
@@ -434,14 +418,13 @@ def reserve(c: DB, call: Call, ident: str = "") -> str:
                     )
             if b:
                 holds.append((ident, b["id"], cost, rule["metric"]))
-    day = (
-        datetime.fromtimestamp(call.started, zone(settings(c, call.world)[1].timezone))
-        .date()
-        .isoformat()
-    )
+    tz = need(c, "SELECT timezone FROM world WHERE id=?", (call.world,))["timezone"]
+    day = datetime.fromtimestamp(call.started, zone(tz)).date().isoformat()
     c.execute(
         """INSERT INTO usage_request(id,world_id,audience_id,module,provider_id,model,started_at,state,contact_id,
-            person_id,category,estimate,output_bound,template_version,trace,local_day) VALUES(?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?)""",
+            person_id,category,estimate,output_bound,template_version,trace,local_day,
+        platform_scope,session_scope,member_scope,person_scope)
+        VALUES(?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             ident,
             call.world,
@@ -458,6 +441,10 @@ def reserve(c: DB, call: Call, ident: str = "") -> str:
             call.version,
             call.trace or None,
             day,
+            t["platform_scope"],
+            t["session_scope"],
+            t["member_scope"],
+            t["person_scope"],
         ),
     )
     for hold in holds:
@@ -487,8 +474,15 @@ def settle(
     inp, out = measure.input_tokens, measure.output_tokens
     known = (inp is not None and out is not None) or req["category"] == "injection"
     state = "released" if release else "settled" if known else "unknown"
-    _, cfg = settings(c, req["world_id"])
-    rate = cfg.prices.get(req["model"])
+    keys = [
+        "global",
+        *(
+            req[k]
+            for k in ("platform_scope", "session_scope", "member_scope")
+            if req.get(k)
+        ),
+    ]
+    rate = model_scope.price(c, keys, req["model"])
     cost = None
     if rate and measure.units is not None and rate.unit is not None:
         cost = round(rate.unit * measure.units, 8)
@@ -552,7 +546,11 @@ def settle(
         c.execute("DELETE FROM quota_hold WHERE request_id=?", (ident,))
     day = (
         req["local_day"]
-        or datetime.fromtimestamp(req["started_at"], zone(cfg.timezone)).date().isoformat()
+        or datetime.fromtimestamp(
+            req["started_at"], zone(settings(c, req["world_id"])[1].timezone)
+        )
+        .date()
+        .isoformat()
     )
     if reconcile:
         c.execute(
@@ -593,43 +591,31 @@ def settle(
         audit(c, req["world_id"], "admin", "quota.reconcile", ident)
 
 
-def quotas(c: DB, w: str, now: int) -> list[Row]:
-    """Show a scope once, preserving unbounded, in-flight and cumulative values separately."""
+def quotas(c: DB, w: str, now: int, scope: model_scope.Scope | None = None) -> list[Row]:
+    """Show local and inherited restrictions with their shared counters."""
+    target = scope or model_scope.Scope()
+    keys = target.keys(c, w)
+    labels = ["全局", "平台", "群聊" if len(keys) > 3 else "会话", "群成员"]
+    sources = dict(zip(keys, labels, strict=False))
+    own = {keys[-1]}
+    if target.level == "contact":
+        person = model_scope.ledger_keys(c, w, target.contact)["person_scope"]
+        if person:
+            own.add(person)
+            sources[person] = "个人账号"
     result = []
-    for r in rows(
-        c,
-        "SELECT * FROM quota_rule WHERE world_id IS NULL OR world_id=? ORDER BY dimension,selector",
-        (w,),
-    ):
+    for r in scoped_rules(c, list(sources)):
+        address = r.pop("scope")
         start, end = period(r, now)
         b = counter(c, r, now) or {"used": 0, "reserved": 0}
         cap = r["cap"]
         remain = None if cap is None else max(0, cap - b["used"] - b["reserved"])
-        label = r["selector"]
-        if r["dimension"] in ("contact", "member", "group"):
-            label = one(
-                c,
-                """SELECT coalesce(nullif(json_extract(t.profile,'$.label'),''),t.name) AS label,d.platform
-                FROM contact t LEFT JOIN audience_endpoint d USING(world_id,audience_id)
-                WHERE t.world_id=? AND t.id=? AND t.hidden=0""",
-                (w, r["selector"]),
-            )
-            if label and label["platform"] == "webchat":
-                continue
-            label = (label or {}).get("label") or "已移除"
-        elif r["dimension"] == "person":
-            account = one(
-                c,
-                "SELECT account_id,platform FROM person_source WHERE world_id=? AND id=?",
-                (w, r["selector"]),
-            )
-            if account and account["platform"] == "webchat":
-                continue
-            label = "••" + str((account or {}).get("account_id") or "")[-4:]
         result.append(
             {
                 **r,
-                "label": label,
+                "label": r["selector"] or sources[address],
+                "source": sources[address],
+                "inherited": address not in own,
                 "start": start,
                 "end": end,
                 "remaining": remain,

@@ -194,7 +194,7 @@ def _selected(c: DB) -> set[str]:
         row[0]
         for row in c.execute(
             """SELECT DISTINCT json_extract(s.settings,'$.weather_city') AS city
-               FROM world_settings s JOIN binding_head b USING(world_id)
+               FROM world_settings s JOIN enabled_binding b USING(world_id)
                WHERE b.state='active' AND json_valid(s.settings)
                  AND json_type(s.settings,'$.weather_city')='text' AND city!=''
                  AND COALESCE((SELECT json_extract(settings,'$.enabled')

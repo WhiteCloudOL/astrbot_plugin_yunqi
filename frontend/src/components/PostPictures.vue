@@ -69,7 +69,7 @@ function eligible(row: Row) {
           >{{ i + 1 }} · {{ pic.title || "配图不可用" }}</small
         >
         <div class="row" v-if="!readonly">
-          <button
+          <UiButton
             v-if="pictures.length > 1"
             type="button"
             class="icon"
@@ -79,8 +79,8 @@ function eligible(row: Row) {
             @click="change(i, -1)"
           >
             <ArrowLeft />
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             v-if="pictures.length > 1"
             type="button"
             class="icon"
@@ -90,8 +90,8 @@ function eligible(row: Row) {
             @click="change(i, 1)"
           >
             <ArrowRight />
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             type="button"
             class="icon danger-text"
             :aria-label="'移除第 ' + (i + 1) + ' 张配图'"
@@ -99,7 +99,7 @@ function eligible(row: Row) {
             @click="change(i)"
           >
             <X />
-          </button>
+          </UiButton>
         </div>
       </li>
     </ol>

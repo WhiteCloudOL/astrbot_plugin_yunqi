@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import HelpTip from "../components/HelpTip.vue";
+import SettingsHeading from "../components/SettingsHeading.vue";
 import DiscoveryStatus from "../components/DiscoveryStatus.vue";
 import { ref, watch, computed } from "vue";
 import {
   Archive,
+  DatabaseBackup,
   Download,
   Upload,
   RefreshCw,
@@ -72,7 +74,7 @@ const actors: Record<string, string> = {
 };
 const historyOpen = ref(false);
 const events: Record<string, string> = {
-  "settings.change": "更新角色设置",
+  "settings.change": "更新角色档案",
   "primary.add": "添加主要用户",
   "primary.settings": "更新主要用户设置",
   "primary.exclude": "排除主要用户",
@@ -277,21 +279,26 @@ async function apply() {
     <div class="stack">
       <DiscoveryStatus />
       <section class="card stack">
-        <h2>
-          备份与迁移<HelpTip
-            label="备份与迁移的区别"
-            text="本机备份包含所有角色的数据库。迁移包只迁出当前角色可转移的资料。"
-          />
-        </h2>
-        <div>
-          <button class="settings-link" @click="open('backup')">
+        <SettingsHeading :icon="DatabaseBackup" title="备份与迁移">
+          <template #help
+            ><HelpTip
+              label="备份与迁移的区别"
+              text="本机备份包含所有角色的数据库。迁移包只迁出当前角色可转移的资料。"
+          /></template>
+          <UiButton class="link" @click="go('binding')"
+            >管理当前平台与人设<ArrowRight
+          /></UiButton>
+        </SettingsHeading>
+        <div class="transfers">
+          <UiButton class="settings-link" @click="open('backup')">
             <span class="mini-icon brand"><Archive /></span>
             <div class="grow">
               <strong>备份本机数据库</strong>
+              <p>保留本机所有角色的数据库快照</p>
             </div>
             <ChevronRight />
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             class="settings-link"
             :disabled="!ready"
             @click="open('portable')"
@@ -308,29 +315,28 @@ async function apply() {
               </p>
             </div>
             <ChevronRight />
-          </button>
-          <button class="settings-link" @click="open('import')">
+          </UiButton>
+          <UiButton class="settings-link" @click="open('import')">
             <span class="mini-icon good"><Upload /></span>
             <div class="grow">
               <strong>导入迁移包</strong>
+              <p>先查看迁移内容，再决定是否导入</p>
             </div>
             <ChevronRight />
-          </button>
+          </UiButton>
         </div>
-        <button class="link" @click="go('binding')">
-          管理当前平台与人设<ArrowRight />
-        </button>
       </section>
       <section class="card stack">
-        <div class="row between">
-          <h2>
-            本机备份<HelpTip
+        <SettingsHeading :icon="Archive" title="本机备份" tone="lilac">
+          <template #help
+            ><HelpTip
               label="本机备份内容"
               text="显示最近 20 份备份。图片保存在原素材目录，恢复前需保留该目录。"
-            />
-          </h2>
-          <button class="link" @click="reload(true)"><RefreshCw />刷新</button>
-        </div>
+          /></template>
+          <UiButton class="link" @click="reload(true)"
+            ><RefreshCw />刷新</UiButton
+          >
+        </SettingsHeading>
         <div v-if="data.backups.length" class="compact-list">
           <div v-for="x in data.backups" :key="x.name" class="row">
             <div class="grow">
@@ -340,21 +346,22 @@ async function apply() {
               >
               <p class="fine">{{ x.name }}</p>
             </div>
-            <button class="secondary" @click="open('restore', x.name)">
+            <UiButton class="secondary" @click="open('restore', x.name)">
               <Undo2 />恢复
-            </button>
+            </UiButton>
           </div>
         </div>
-        <p v-else>还没有本机数据库备份。</p>
+        <p class="no-backups" v-else>
+          还没有本机数据库备份。备份后可在这里查看和恢复最近 20 份记录。
+        </p>
       </section>
     </div>
     <aside class="card stack diagnostics">
-      <div class="row between wrap">
-        <h2 class="row"><Server />运行状态</h2>
-        <button class="link" :disabled="loading" @click="reload(true)">
+      <SettingsHeading :icon="Server" title="运行状态" tone="mint">
+        <UiButton class="link" :disabled="loading" @click="reload(true)">
           <RefreshCw :class="{ spin: loading }" />刷新状态
-        </button>
-      </div>
+        </UiButton>
+      </SettingsHeading>
       <div class="row wrap flags">
         <span :class="['badge', data.enabled ? 'good' : 'quiet']">
           {{ data.enabled ? "云栖已启用" : "云栖已停用" }}
@@ -422,16 +429,16 @@ async function apply() {
       </dl>
       <small>云栖 v{{ data.plugin }} · AstrBot v{{ data.host }}</small>
       <div class="diagnostic-tools">
-        <button class="secondary" @click="historyOpen = true">
+        <UiButton class="secondary" @click="historyOpen = true">
           <History />最近操作
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           class="secondary"
           @click="open('diagnostics')"
           :disabled="!ready"
         >
           <Download />导出脱敏诊断
-        </button>
+        </UiButton>
       </div>
     </aside>
   </div>
@@ -463,7 +470,7 @@ async function apply() {
   >
     <template v-if="dialog === 'restore'">
       <div class="callout warn">
-        将先备份当前数据库，再用所选备份恢复全部角色。保留本机的角色默认设置、后续撤回和拒绝记录。
+        将先备份当前数据库，再用所选备份恢复全部角色。保留本机的全局、平台和会话偏好，以及后续撤回和拒绝记录。
       </div>
       <p>{{ name }}</p>
       <p>
@@ -475,7 +482,7 @@ async function apply() {
         迁出会暂停当前角色，停止待发消息、旧审批和后台任务。迁入后请保持原角色停用。
       </div>
       <p>
-        包括角色设置、通用世界书、项目、角色活动、部分生活记录、角色模板与公开素材。请确认手写内容不含私人信息。文件最大
+        包括角色档案、通用世界书、项目、角色活动、部分生活记录、角色模板与公开素材。请确认手写内容不含私人信息。文件最大
         48 MB。
       </p>
     </template>
@@ -487,7 +494,7 @@ async function apply() {
     </p>
     <template v-else-if="dialog === 'import'">
       <label class="field"
-        >选择云栖迁移包<input
+        >选择云栖迁移包<UiFile
           type="file"
           accept=".zip,application/zip"
           @change="upload"
@@ -500,9 +507,9 @@ async function apply() {
         live
         profiles
       />
-      <button class="link" :disabled="!!state.busy" @click="refresh">
+      <UiButton class="link" :disabled="!!state.busy" @click="refresh">
         <RefreshCw />刷新目标
-      </button>
+      </UiButton>
       <template v-if="preview">
         <div class="softbox">
           <h3>
@@ -533,14 +540,14 @@ async function apply() {
           }}
         </div>
         <p v-else-if="preview.placeholder" class="callout warn">
-          将归档自动创建的空角色，使用迁移包中的角色资料。启用后会重新接入会话，主动消息保持关闭。
+          将归档自动创建的空角色，使用迁移包中的角色资料。启用前请核对平台选择和主动消息设置，确认后将沿用目标平台和会话的策略。
         </p>
         <p v-else class="callout">目标可用。导入前请确认原角色已暂停。</p>
       </template>
     </template>
     <template #footer
-      ><button class="secondary" @click="dialog = ''">返回</button
-      ><button
+      ><UiButton class="secondary" @click="dialog = ''">返回</UiButton
+      ><UiButton
         :class="
           ['portable', 'restore'].includes(dialog) ? 'destructive' : 'primary'
         "
@@ -548,11 +555,57 @@ async function apply() {
         @click="apply"
       >
         {{ dialog === "import" ? stage : names[dialog] }}
-      </button></template
+      </UiButton></template
     >
   </Sheet>
 </template>
 <style scoped>
+.transfers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 234px), 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+.transfers .settings-link {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  border-radius: 16px;
+  padding: 14px 12px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+.transfers .settings-link:first-child {
+  grid-column: 1/-1;
+  background: linear-gradient(110deg, var(--tint), var(--subtle));
+}
+.transfers .settings-link:hover {
+  border-color: var(--berry);
+}
+.transfers .settings-link p {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  white-space: normal;
+  line-height: 1.5;
+  margin-top: 3px;
+}
+.transfers .settings-link strong {
+  font-size: 15px;
+}
+.transfers .settings-link:first-child .mini-icon {
+  background: var(--surface);
+}
+.no-backups {
+  padding: 15px 17px;
+  font-size: 14px;
+  color: var(--muted);
+  line-height: 1.7;
+  border-radius: 16px;
+  background: var(--subtle);
+}
 .diagnostics .flags {
   gap: 6px;
 }

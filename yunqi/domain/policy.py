@@ -8,7 +8,9 @@ from datetime import datetime, timedelta
 import chinese_calendar as cn
 
 from ..storage.database import DB, need, one, rows, value
-from .core import Problem, Row, normalize, unpack, zone
+from . import layers
+from .core import Problem, Row, normalize, pack, unpack, zone
+from .scopes import platform_key, row_keys
 from .settings import ACTIONS, DEFAULT_ACTIONS, Relation, Rules, WorldConfig
 
 # Filter before LIMIT or ranking, preserving existing records without exposing
@@ -16,6 +18,10 @@ from .settings import ACTIONS, DEFAULT_ACTIONS, Relation, Rules, WorldConfig
 SUPPORTED_CONTACTS = """(SELECT t.* FROM contact t WHERE NOT EXISTS (
     SELECT 1 FROM audience_endpoint d WHERE d.world_id=t.world_id
     AND d.audience_id=t.audience_id AND d.platform='webchat'))"""
+
+ENABLED_CONTACTS = (
+    """(SELECT t.* FROM contact t JOIN enabled_audience d USING(world_id,audience_id))"""
+)
 
 
 @dataclass(frozen=True)
@@ -65,7 +71,10 @@ def contact_row(c: DB, w: str, contact: str, *, hidden: bool = False) -> Row:
     """Look up a contact inside its owning world, including group and membership context."""
     result = need(
         c,
-        """SELECT t.*,a.kind,a.group_id,a.private_person,coalesce(d.umo,a.umo) AS umo,d.platform,d.adapter,p.account_id,m.active
+        """SELECT t.*,a.kind,a.group_id,a.private_person,coalesce(d.umo,a.umo) AS umo,d.platform,d.adapter,d.bot_account,p.account_id,m.active,
+        EXISTS (SELECT 1 FROM platform_enabled e JOIN binding_head b USING(world_id)
+            JOIN route r USING(world_id,epoch) WHERE e.world_id=t.world_id AND e.adapter=d.adapter
+            AND b.state='active' AND r.audience_id=t.audience_id) AS platform_enabled
         FROM contact t JOIN audience a ON a.world_id=t.world_id AND a.id=t.audience_id
         LEFT JOIN audience_endpoint d ON d.world_id=t.world_id AND d.audience_id=t.audience_id
         LEFT JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
@@ -78,16 +87,94 @@ def contact_row(c: DB, w: str, contact: str, *, hidden: bool = False) -> Row:
     return result
 
 
-def settings(c: DB, w: str) -> tuple[Row, WorldConfig]:
-    """Load a validated snapshot of a single world."""
-    s = need(
-        c,
-        "SELECT s.*,w.revision,w.timezone FROM world_settings s JOIN world w ON w.id=s.world_id WHERE world_id=?",
-        (w,),
+def settings(
+    c: DB, w: str, *, adapter: str = "", contact: Row | None = None, now: int | None = None
+) -> tuple[Row, WorldConfig]:
+    """Resolve interaction values by route, independently of role content.
+
+    Args:
+        c: Current repository transaction.
+        w: Identity owning the profile, empty for an unbound editor.
+        adapter: A verified adapter instance when no conversation is available.
+        contact: Resolved private chat, group or member, preferred over the adapter.
+        now: Event time for temporary conversation overrides.
+
+    Returns:
+        Runtime state and a request-local configuration. A background task with
+        multiple possible routes uses installation values, never a sibling's settings.
+    """
+    from ..services import model_scope
+
+    if w:
+        s = need(
+            c,
+            """SELECT s.*,w.revision,w.timezone,g.permits,
+            (SELECT config_json FROM config_version v WHERE v.world_id=s.world_id
+             AND v.namespace='staging' AND v.revision=1) AS staging
+               FROM world_settings s JOIN world w ON w.id=s.world_id
+               JOIN control g ON g.id=1 WHERE world_id=?""",
+            (w,),
+        )
+        if not adapter and contact is None:
+            choices = rows(
+                c, "SELECT adapter FROM platform_enabled WHERE world_id=? LIMIT 2", (w,)
+            )
+            if len(choices) == 1:
+                adapter = choices[0]["adapter"]
+    else:
+        s = {
+            "settings": "{}",
+            "timezone": "Asia/Shanghai",
+            "delivery": 0,
+            **need(c, "SELECT permits,revision FROM control WHERE id=1"),
+        }
+    keys = row_keys(contact) if contact else ["global"]
+    if contact is None and adapter:
+        keys.append(platform_key(adapter))
+    permits = unpack(s.pop("permits"))
+    common = permits.get("role_defaults", {})
+    raw = unpack(s["settings"])
+    data = layers.apply({"timezone": s["timezone"], **raw}, common)
+    data["proactive_delivery"] = (
+        bool(s["delivery"]) if w else bool(common.get("proactive_delivery"))
     )
-    return s, WorldConfig.model_validate(
-        {"timezone": s["timezone"], **unpack(s["settings"])}
-    )
+    prefs = layers.lookup(c, keys)
+    if prefs:
+        data.setdefault("features", list(layers.DEFAULT_FEATURES))
+    sources: dict[str, str] = {}
+    pause = s.get("pause_until", 0)
+    for i, key in enumerate(keys):
+        if key not in prefs:
+            continue
+        changes = prefs[key]["patch"]
+        if i == 2 and changes.get("rules"):
+            before = Rules.model_validate(data.get("rules", {}))
+            local = dict(changes["rules"])
+            local.pop("contacts", None)
+            s["session_rules"] = local
+            s["parent_rules"] = before
+            if now is not None and local.get("expires_at") and local["expires_at"] <= now:
+                changes = {
+                    **changes,
+                    "rules": {"contacts": changes["rules"].get("contacts", {})},
+                }
+                s["expired"] = True
+        pause = max(pause, changes.get("pause_until", 0))
+        data = layers.apply(data, changes)
+        for action in changes.get("rules", {}).get("contacts", {}):
+            sources[action] = ("全局默认", "平台设置", "会话设置", "成员设置")[i]
+    data.pop("primary", None)
+    data.pop("pause_until", None)
+    s["pause_until"] = pause
+    if staged := s.pop("staging", None):
+        # The receipt only applies during unclaimed transfer review. Activation
+        # archives it so runtime settings return to the destination's scope.
+        data.update(unpack(staged))
+    cfg = WorldConfig.model_validate(data)
+    s["delivery"] = int(cfg.proactive_delivery)
+    s["sources"] = sources
+    s["adapter"] = contact.get("adapter", "") if contact else adapter
+    return s, model_scope.apply(c, cfg, keys)
 
 
 def policy_version(s: Row, controls: Row) -> int:
@@ -141,12 +228,12 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
     if t["kind"] == "group" and t["person_id"]:
         a = contact_row(c, w, t["audience_id"])
     controls = need(c, "SELECT * FROM control WHERE id=1")
-    s, cfg = settings(c, w)
+    s, cfg = settings(c, w, contact=t, now=now)
     world_denied = set(unpack(controls["permits"]).get("deny", []))
     effects = {
         action: {
             "allowed": cfg.rules.contacts.get(action, action in DEFAULT_ACTIONS),
-            "source": "角色默认",
+            "source": s["sources"].get(action, "全局默认"),
             "hard": False,
         }
         for action in ACTIONS
@@ -154,9 +241,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
     primary = (
         one(
             c,
-            """SELECT x.*,coalesce(p.proactive,1) AS proactive FROM primary_access x
-               LEFT JOIN primary_policy p ON p.world_id=x.world_id
-               WHERE x.world_id=? AND x.contact_id=?""",
+            "SELECT * FROM primary_access WHERE world_id=? AND contact_id=?",
             (w, contact),
         )
         if t["person_id"]
@@ -173,11 +258,18 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
             if primary[flag] and (key != "relay_receive" or t["kind"] == "private"):
                 effects[key] = {"allowed": True, "source": "主要用户", "hard": False}
     local = {}
+    if a is t:
+        for k, source in s["sources"].items():
+            if source == "会话设置" and k in cfg.rules.contacts:
+                local[k] = {
+                    "effect": "allow" if cfg.rules.contacts[k] else "deny",
+                    "expires_at": None,
+                }
     for action in ACTIONS:
         if action in world_denied or action in cfg.denied:
             effects[action] = {
                 "allowed": False,
-                "source": "全局限制" if action in world_denied else "角色限制",
+                "source": "全局限制" if action in world_denied else "平台或会话限制",
                 "hard": True,
             }
     args = (w, now, t["audience_id"], t["person_id"])
@@ -192,12 +284,12 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
         key = r["action"]
         if key not in effects:
             continue
-        scope = "角色"
+        scope = "平台设置"
         if r["audience_id"]:
             scope = (
-                "当前成员"
-                if r["person_id"]
-                else ("本群" if t["kind"] == "group" else "本次私聊")
+                "本次私聊"
+                if t["kind"] != "group"
+                else ("当前成员" if r["person_id"] else "本群")
             )
         elif r["person_id"]:
             scope = "账号限制"
@@ -214,7 +306,15 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
     grants = {}  # Legacy response field; effective permissions are stored in policy.
     inherited = cfg.rules.model_dump()
     windows = [cfg.rules]
-    for item in [a] if a is t else [a, t]:
+    if local_rules := s.get("session_rules"):
+        # The same session values are visible when a different persona handles the conversation.
+        compact = dict(local_rules)
+        if "per_kind" in compact:
+            compact["per_kind"] = cfg.rules.per_kind
+        a["overrides"] = pack(compact)
+        if not s.get("expired"):
+            windows.insert(0, s["parent_rules"])
+    for item in [t] if a is not t or not s.get("session_rules") else []:
         overrides = unpack(item["overrides"])
         # Per-contact capabilities live in the permission table, with expiry. They never shadow the role's defaults as a nested map.
         overrides.pop("contacts", None)
@@ -249,7 +349,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
             if (
                 default
                 and key not in cfg.rules.contacts
-                and effects[key]["source"] == "角色默认"
+                and effects[key]["source"] in ("全局默认", "平台设置", "会话设置")
             ):
                 effects[key] = {"allowed": True, "source": "参与方式", "hard": False}
     return Access(

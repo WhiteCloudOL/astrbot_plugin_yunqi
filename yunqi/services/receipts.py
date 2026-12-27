@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import secrets
 
-from ..domain.core import Problem, Row, day_bounds
+from ..domain.core import Problem, Row, day_bounds, digest
 from ..domain.delivery import Output
 from ..domain.policy import Access
+from ..domain.scopes import contact_keys, platform_key
 from ..domain.segments import Segment
 from ..storage.database import DB, changed, one, rows, value
 
@@ -15,7 +16,7 @@ REASONS = {
     "host": "本轮由 AstrBot 或其他插件处理语音",
     "user": "用户本轮不希望语音",
     "permission": "对象没有语音许可",
-    "active": "角色或主动联系策略未允许主动语音",
+    "active": "主动联系策略未允许主动语音",
     "night": "当前在语音勿扰时间内",
     "cooldown": "还在语音冷却期",
     "limit": "已达到当天语音上限",
@@ -53,14 +54,19 @@ def prohibited(
         """SELECT count(*) FILTER(WHERE s.submitted_at>=? AND s.submitted_at<?) AS today,
         max(CASE WHEN p.id<>? THEN s.submitted_at END) AS recent
         FROM delivery_plan p JOIN delivery_part s ON s.plan_id=p.id
-        WHERE p.world_id=? AND p.audience_id=? AND p.updated_at>=?
+        WHERE (p.world_id,p.audience_id) IN (
+           SELECT world_id,audience_id FROM audience_endpoint
+           WHERE platform=? AND adapter=? AND bot_account=? AND umo=?
+        ) AND p.updated_at>=?
         AND s.kind='voice' AND s.state IN ('submitted','submitting','unknown')""",
         (
             start,
             end,
             plan,
-            ctx.world,
-            ctx.audience["audience_id"],
+            ctx.contact["platform"],
+            ctx.contact["adapter"],
+            ctx.contact["bot_account"],
+            ctx.contact["umo"],
             min(start, now - settings.cooldown),
         ),
     )
@@ -276,20 +282,60 @@ def recover(c: DB, now: int) -> None:
     )
 
 
+def audition_subject(layers: tuple[str, ...] | list[str], channel: str) -> str:
+    """Group preview counts under their parents without recording routing keys."""
+    return (
+        channel
+        + ":"
+        + "".join(digest("delivery.audition", key) + "/" for key in layers[1:])
+    )
+
+
 def statistics(
-    c: DB, w: str, contact: str, channel: str, now: int, *, group: bool = False
+    c: DB,
+    w: str,
+    contact: str,
+    channel: str,
+    now: int,
+    *,
+    group: bool = False,
+    adapter: str = "",
 ) -> Row:
     """Summarize the last seven days without conflating TTS characters with LLM tokens."""
     clauses = ["p.updated_at>=?"]
     args = [now - 7 * 86400]
-    for field, key in (
-        ("world_id", w),
-        ("audience_id" if group else "contact_id", contact),
-        ("channel", "" if channel == "all" else channel),
-    ):
-        if key:
-            clauses.append("p." + field + "=?")
-            args.append(key)
+    if channel != "all":
+        clauses.append("p.channel=?")
+        args.append(channel)
+    if contact:
+        # Resolve matching logins across roles without exposing another account's activity.
+        clauses.append(
+            """(p.world_id,p.audience_id) IN (
+                SELECT e.world_id,e.audience_id FROM audience_endpoint e
+                JOIN audience_endpoint d USING(platform,adapter,bot_account,umo)
+                JOIN contact t ON t.world_id=d.world_id AND t.audience_id=d.audience_id
+                WHERE t.world_id=? AND t.id=?)"""
+        )
+        args.extend((w, contact))
+        if not group:
+            clauses.append(
+                """(p.world_id,p.contact_id) IN (
+                    SELECT t.world_id,t.id FROM contact t
+                    JOIN person_source s ON s.world_id=t.world_id AND s.id=t.person_id
+                    JOIN person_source f USING(platform,adapter,bot_account,account_id)
+                    JOIN contact h ON h.world_id=f.world_id AND h.person_id=f.id
+                    WHERE h.world_id=? AND h.id=?)"""
+            )
+            args.extend((w, contact))
+    elif adapter:
+        clauses.append(
+            """(p.world_id,p.audience_id) IN (
+                SELECT world_id,audience_id FROM audience_endpoint WHERE adapter=?)"""
+        )
+        args.append(adapter)
+    elif w:
+        clauses.append("p.world_id=?")
+        args.append(w)
     where = " AND ".join(clauses)
     stats = one(
         c,
@@ -327,9 +373,21 @@ def statistics(
     stats["sources"] = [{"name": r["name"], "calls": r["calls"]} for r in sources]
     stats["attempts"] = sources[0]["total"] if sources else 0
     stats["failed"] = max(0, stats["attempts"] - stats["success"] - stats.pop("unfinished"))
+    # Legacy previews have no address. Include them in the installation total
+    # only, never in the history of an arbitrary platform or conversation.
+    path = ["global"]
+    if contact:
+        path = contact_keys(c, w, contact)
+    elif adapter:
+        path.append(platform_key(adapter))
+    pattern = (
+        "*"
+        if channel == "all" and len(path) == 1
+        else (audition_subject(path, "*" if channel == "all" else channel) + "*")
+    )
     stats["auditions"] = value(
         c,
-        "SELECT count(*) FROM audit WHERE action='delivery.audition' AND at>=? AND coalesce(world_id,'')=?",
-        (now - 7 * 86400, w),
+        "SELECT count(*) FROM audit WHERE action='delivery.audition' AND at>=? AND subject GLOB ?",
+        (now - 7 * 86400, pattern),
     )
     return stats

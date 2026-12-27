@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SourcePill from "../ui/SourcePill.vue";
 import HelpTip from "./HelpTip.vue";
 import { computed } from "vue";
 import { api, when, useLoad, zone, type Row } from "../state";
@@ -7,6 +8,7 @@ import ResetButton from "./ResetButton.vue";
 const props = defineProps<{
   rules: Row;
   parent?: Row;
+  source: string;
   modified: (key: string) => boolean;
 }>();
 const emit = defineEmits<{ reset: [key: string] }>();
@@ -32,9 +34,17 @@ const { data, error } = useLoad(
 </script>
 <template>
   <div class="stack">
+    <div class="row between wrap">
+      <strong>勿扰时间</strong>
+      <SourcePill
+        :own="modified('quiet_start') || modified('quiet_end')"
+        :parent="source"
+      />
+    </div>
     <div class="range">
       <TimeWindowEditor
         mode="hours"
+        band="quiet"
         v-model:start="rules.quiet_start"
         v-model:end="rules.quiet_end"
         :tz="tz"
@@ -49,9 +59,17 @@ const { data, error } = useLoad(
         "
       />
     </div>
+    <div class="row between wrap">
+      <strong>允许联系时段</strong>
+      <SourcePill
+        :own="modified('from_time') || modified('to_time')"
+        :parent="source"
+      />
+    </div>
     <div class="range">
       <TimeWindowEditor
         mode="hours"
+        band="allow"
         v-model:start="rules.from_time"
         v-model:end="rules.to_time"
         :tz="tz"
@@ -68,7 +86,7 @@ const { data, error } = useLoad(
     </div>
     <div class="chip-group" role="group" aria-label="允许联系的星期">
       <label v-for="n in 7" :key="n" class="chip"
-        ><input type="checkbox" :value="n" v-model="rules.weekdays" />周{{
+        ><UiInput type="checkbox" :value="n" v-model="rules.weekdays" />周{{
           "一二三四五六日"[n - 1]
         }}</label
       >

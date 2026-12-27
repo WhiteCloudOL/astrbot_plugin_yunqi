@@ -159,6 +159,13 @@ def migrate(path: Path, directory: Path = MIGRATIONS) -> DB:
         for i, name, raw in files[len(done) :]:
             for sql in _statements(raw):
                 c.execute(sql)
+            if name == "037_settings_scopes.sql":
+                from ..domain import layers
+                from ..services import model_scope, output_settings
+
+                model_scope.migrate(c)
+                output_settings.migrate(c)
+                layers.migrate(c)
             if name == "019_learning.sql":
                 # Keep Unicode normalization in Python and the backfill in this transaction.
                 c.executemany(
@@ -294,8 +301,10 @@ class Database:
 
 def restore_file(root: Path, name: str) -> None:
     """Replace an offline database with a separately checked and upgraded copy."""
-    from ..domain.settings import DEFAULT_ACTIONS, LearningOptions, RoleDefaults
-    from ..services import bindings, people, preferences
+    from ..domain import layers
+    from ..domain.scopes import migration_routes, platform_key
+    from ..domain.settings import DEFAULT_ACTIONS, WorldConfig
+    from ..services import bindings, people, preferences, usage
 
     source = root / "backups" / name
     if (
@@ -312,9 +321,14 @@ def restore_file(root: Path, name: str) -> None:
     holds = []
     policies = []
     declined = []
+    local_layers: list[Row] | None = None
+    local_tables: dict[str, list[Row]] = {}
+    old_roles: dict[str, Row] = {}
+    local_revision = 0
     priority_options = []
     priority_exclusions = []
     live_role_sync = []
+    live_platforms = []
     local_roles = {}
     local_permits = {}
     live_prefs = None
@@ -360,6 +374,16 @@ def restore_file(root: Path, name: str) -> None:
                 live_role_sync = rows(
                     current, "SELECT * FROM role_life_sync WHERE revision>0"
                 )
+            if value(
+                current,
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_scope'",
+            ):
+                live_platforms = rows(
+                    current,
+                    """SELECT b.host_key,b.persona_key,p.world_id,p.revision,e.adapter
+                       FROM platform_scope p JOIN current_binding b USING(world_id)
+                       LEFT JOIN platform_enabled e USING(world_id)""",
+                )
             for r in current.execute(
                 "SELECT world_id,settings,pause_until,follow_rename FROM world_settings"
             ):
@@ -372,72 +396,206 @@ def restore_file(root: Path, name: str) -> None:
                 local_roles[r["world_id"]].update(
                     pause_until=r["pause_until"], follow_rename=r["follow_rename"]
                 )
+            if value(current, "SELECT 1 FROM sqlite_master WHERE name='policy_layer'"):
+                local_layers = rows(current, "SELECT * FROM policy_layer")
+                for table in (
+                    "policy_pending",
+                    "model_pending",
+                    "model_choice",
+                    "template_revision",
+                    "delivery_settings",
+                    "quota_rule",
+                ):
+                    local_tables[table] = rows(current, f"SELECT * FROM {table}")
+            local_revision = value(current, "SELECT revision FROM control WHERE id=1")
             local_permits = unpack(value(current, "SELECT permits FROM control WHERE id=1"))
             live_prefs = preferences._read(current)
     try:
         with closing(_connect(source, reader=True)) as c:
+            # Read legacy restrictions before migration moves them to shared scopes.
+            if value(
+                c,
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='world_settings'",
+            ):
+                for record in c.execute("SELECT world_id,settings FROM world_settings"):
+                    role = unpack(record["settings"])
+                    limits = {
+                        k: role[k]
+                        for k in ("denied", "features", "rules", "study")
+                        if k in role
+                    }
+                    if limits:
+                        old_roles[record["world_id"]] = limits
             _snapshot(c, stage)
         with closing(migrate(stage)) as c:
             c.execute("PRAGMA journal_mode=DELETE")
             c.execute("BEGIN IMMEDIATE")
+            # Platform choices are local to the receiving installation. Never
+            # reactivate an adapter merely because an older backup used it.
+            c.execute("DELETE FROM platform_enabled")
+            c.execute("UPDATE platform_scope SET revision=revision+1")
+            for grant in live_platforms:
+                if value(
+                    c,
+                    """SELECT 1 FROM instance_binding WHERE world_id=:world_id
+                           AND host_key=:host_key AND persona_key=:persona_key
+                           AND (:adapter IS NULL OR bound_adapter IN ('',:adapter))""",
+                    grant,
+                ):
+                    c.execute(
+                        """INSERT INTO platform_scope VALUES(:world_id,:revision+1)
+                               ON CONFLICT(world_id) DO UPDATE SET revision=max(revision,excluded.revision)""",
+                        grant,
+                    )
+                    if grant["adapter"]:
+                        c.execute(
+                            "INSERT INTO platform_enabled VALUES(:world_id,:adapter)", grant
+                        )
             restored_permits = unpack(value(c, "SELECT permits FROM control WHERE id=1"))
             global_denials = set(restored_permits.get("deny", [])) | set(
                 local_permits.get("deny", [])
             )
-            # Retain the receiving installation's defaults, including the absence of a preset.
-            defaults = RoleDefaults.model_validate(
-                local_permits.get("role_defaults", {})
-            ).model_dump()
+            # Keep the receiving installation's deliberate scope choices, including clears.
+            permits = {**local_permits, "deny": sorted(global_denials)}
+            if permits.get("role_defaults", {}).get("proactive_delivery"):
+                permits["role_defaults"]["proactive_delivery"] = False
             c.execute(
-                "UPDATE control SET permits=?,paused_until=253402214400,revision=revision+1",
-                (
-                    pack(
-                        {
-                            **local_permits,
-                            "deny": sorted(global_denials),
-                        }
-                    ),
-                ),
+                "UPDATE control SET permits=?,paused_until=253402214400,revision=max(revision,?)+1",
+                (pack(permits), local_revision),
+            )
+            if local_layers is None:
+                local_layers = rows(c, "SELECT * FROM policy_layer")
+            c.execute("DELETE FROM policy_layer")
+            for layer in local_layers:
+                patch = unpack(layer["patch"])
+                if patch.get("proactive_delivery"):
+                    patch["proactive_delivery"] = False
+                c.execute(
+                    """INSERT INTO policy_layer VALUES(
+                       :scope,:adapter,:platform,:bot_account,:umo,:patch,:revision+1)""",
+                    {**layer, "patch": pack(patch)},
+                )
+            worlds = {r["id"] for r in c.execute("SELECT id FROM world")}
+            staged = {
+                r["world_id"]
+                for r in c.execute(
+                    "SELECT world_id FROM config_version WHERE namespace='staging'"
+                )
+            }
+            for table, entries in local_tables.items():
+                c.execute(f"DELETE FROM {table}")
+                if not entries:
+                    continue
+                columns = ",".join(entries[0])
+                args = ",".join(
+                    ":" + k + ("+1" if k == "revision" else "") for k in entries[0]
+                )
+                for item in entries:
+                    if item.get("world_id") and item["world_id"] not in worlds:
+                        continue
+                    if item.get("contact_id") and not value(
+                        c,
+                        "SELECT 1 FROM contact WHERE world_id=:world_id AND id=:contact_id",
+                        item,
+                    ):
+                        continue
+                    c.execute(f"INSERT INTO {table} ({columns}) VALUES({args})", item)
+            c.execute(
+                """UPDATE policy_pending SET patch=json_set(patch,'$.proactive_delivery',json('false'))
+                   WHERE json_extract(patch,'$.proactive_delivery')=1"""
+            )
+            # Restored calls belong to the restored ledger. Rebuild any current
+            # cap introduced since that snapshot against its captured routes.
+            for rule in local_tables.get("quota_rule", []):
+                if rule["period"] != "call":
+                    bucket = usage._bucket(c, rule, now)
+                    c.execute(
+                        "UPDATE quota_bucket SET max_tokens=? WHERE id=?",
+                        (rule["cap"], bucket["id"]),
+                    )
+            adapters: dict[str, set[str]] = {}
+            for route in migration_routes(c):
+                adapters.setdefault(route["world_id"], set()).add(route["adapter"])
+            base = layers.apply(layers.shared(WorldConfig()), layers.defaults(c))
+            base = layers.apply(
+                base, layers.lookup(c, ["global"]).get("global", {}).get("patch", {})
             )
             air = ("off", "watch", "quiet", "natural", "active")
             for record in rows(c, "SELECT world_id,settings FROM world_settings"):
                 world = record["world_id"]
-                config = unpack(record["settings"])
-                local = local_roles.get(world, defaults)
-                config["denied"] = sorted(
-                    set(local.get("denied", [])).union(config.get("denied", []))
-                )
-                config["features"] = [
-                    f for f in config.get("features", []) if f in local.get("features", [])
-                ]
-                config["study"] = bindings.restricted_study(
-                    LearningOptions.model_validate(config.get("study", {})),
-                    LearningOptions.model_validate(local.get("study", {})),
-                ).model_dump()
-                rules = config.setdefault("rules", {})
-                local_rules = local.get("rules", {})
-                old_contacts = rules.get("contacts", {})
-                current_contacts = local_rules.get("contacts", {})
-                rules["contacts"] = {
-                    k: old_contacts.get(k, k in DEFAULT_ACTIONS)
-                    and current_contacts.get(k, k in DEFAULT_ACTIONS)
-                    for k in old_contacts.keys() | current_contacts.keys()
-                }
-                rules["air"] = min(
-                    rules.get("air", "off"), local_rules.get("air", "off"), key=air.index
-                )
-                for key in ("voice", "use_timing"):
-                    rules[key] = bool(rules.get(key) and local_rules.get(key))
+                raw = unpack(record["settings"])
+                cfg = WorldConfig.model_validate(raw)
+                profile = {k: v for k, v in layers.profile(cfg).items() if k in raw}
+                local = local_roles.get(world, {})
                 c.execute(
-                    """UPDATE world_settings SET settings=?,pause_until=max(pause_until,?),
-                    follow_rename=(follow_rename AND ?) WHERE world_id=?""",
+                    """UPDATE world_settings SET settings=?,delivery=0,pause_until=max(pause_until,?),
+                       follow_rename=(follow_rename AND ?),security_version=security_version+1 WHERE world_id=?""",
                     (
-                        pack(config),
+                        pack(profile),
                         local.get("pause_until", 0),
                         local.get("follow_rename", 1),
                         world,
                     ),
                 )
+                if world in staged or (
+                    world not in old_roles and not layers.FIELDS.intersection(local)
+                ):
+                    continue
+                # Older backups may store explicit refusals on roles. Project
+                # only restrictions to verified destinations, never new grants.
+                for adapter in adapters.get(world, {""}):
+                    key = platform_key(adapter)
+                    if adapter:
+                        patch = layers.lookup(c, [key]).get(key, {}).get("patch", {})
+                    else:
+                        patch = unpack(
+                            value(
+                                c,
+                                "SELECT patch FROM policy_pending WHERE world_id=?",
+                                (world,),
+                            )
+                        )
+                    before = {
+                        k: v
+                        for k, v in layers.apply(base, patch).items()
+                        if k in layers.FIELDS
+                    }
+                    source = WorldConfig.model_validate(
+                        layers.apply(before, old_roles.get(world, {}))
+                    )
+                    receiver = WorldConfig.model_validate(
+                        layers.apply(
+                            before,
+                            {k: v for k, v in local.items() if k in layers.FIELDS},
+                        )
+                    )
+                    after = WorldConfig.model_validate(before)
+                    for side in (source, receiver):
+                        after.denied = sorted(set(after.denied).union(side.denied))
+                        after.features = [f for f in after.features if f in side.features]
+                        after.study = bindings.restricted_study(after.study, side.study)
+                        after.rules.air = min(
+                            after.rules.air, side.rules.air, key=air.index
+                        )
+                        after.rules.voice &= side.rules.voice
+                        after.rules.use_timing &= side.rules.use_timing
+                        present, incoming = after.rules.contacts, side.rules.contacts
+                        after.rules.contacts = {
+                            k: present.get(k, k in DEFAULT_ACTIONS)
+                            and incoming.get(k, k in DEFAULT_ACTIONS)
+                            for k in present.keys() | incoming.keys()
+                        }
+                    delta = layers.diff(before, layers.shared(after))
+                    if not delta:
+                        continue
+                    patch = layers.apply(patch, delta, sparse=True)
+                    if adapter:
+                        layers.store(c, key, patch, adapter)
+                    else:
+                        c.execute(
+                            "INSERT OR REPLACE INTO policy_pending VALUES(?,?)",
+                            (world, pack(patch)),
+                        )
             c.executemany(
                 """UPDATE contact SET busy_until=max(busy_until,:busy_until),
                 mute_until=max(mute_until,:mute_until) WHERE world_id=:world_id AND id=:id""",
@@ -448,7 +606,7 @@ def restore_file(root: Path, name: str) -> None:
                 # Never undo a newer installation-wide pause, even for a pre-1.1 snapshot.
                 live = live_prefs[1] if live_prefs else preferences.Preferences()
                 restored = saved[1] if saved else live
-                prefs = restored.model_copy(
+                prefs = (live if live_prefs else restored).model_copy(
                     update={
                         "enabled": live.enabled and restored.enabled,
                         "outbound_guard": live.outbound_guard or restored.outbound_guard,
@@ -475,9 +633,6 @@ def restore_file(root: Path, name: str) -> None:
                         "INSERT INTO config_import VALUES(?,?,?,?)",
                         (schema, "restored", now, next_rev),
                     )
-            c.execute(
-                "UPDATE world_settings SET delivery=0,settings=json_set(settings,'$.delivery_override',json('false'),'$.proactive_delivery',json('false')),security_version=security_version+1"
-            )
             c.execute("""UPDATE binding_head SET state=CASE WHEN EXISTS
                 (SELECT 1 FROM transfer t WHERE t.target=binding_head.world_id AND t.status='staged')
                 THEN 'paused' ELSE 'review' END WHERE state<>'retired'""")

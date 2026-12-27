@@ -100,13 +100,21 @@ class Publisher:
 
         def inspect(c: DB):
             routes = media.publication_routes(c, w, epoch)
-            try:
-                cfg = media.allowed(c, w, "publish")
-            except Problem:
-                return routes, False, False
-            return routes, True, "public_wall" in cfg.features
+            flags = {}
+            for adapter in {"", *(route["adapter"] for route in routes)}:
+                scope, cfg = settings(c, w, adapter=adapter)
+                try:
+                    media.allowed(c, w, "publish", cfg=cfg)
+                    flags[adapter] = (
+                        True,
+                        "public_wall" in cfg.features,
+                        scope["pause_until"],
+                    )
+                except Problem:
+                    flags[adapter] = (False, False, scope["pause_until"])
+            return routes, flags
 
-        routes, permitted, enabled = await self.db.read(inspect)
+        routes, flags = await self.db.read(inspect)
         grouped: dict[Target, list[Row]] = {}
         for row in routes:
             target = Target.from_row(row)
@@ -123,6 +131,10 @@ class Publisher:
             return {
                 "key": target.key,
                 "target": "qzone",
+                "adapter": target.adapter,
+                "permitted": flags[target.adapter][0],
+                "enabled": flags[target.adapter][1],
+                "pause_until": flags[target.adapter][2],
                 "title": f"{target.adapter} · {target.bot_account}",
                 "nickname": info[2],
                 "version": info[1],
@@ -141,8 +153,10 @@ class Publisher:
         return {
             "target": accounts[0]["target"] if len(accounts) == 1 else "wall",
             "available": bool(accounts),
-            "permitted": permitted,
-            "enabled": enabled,
+            "permitted": any(a["permitted"] for a in accounts)
+            if accounts
+            else flags[""][0],
+            "enabled": any(a["enabled"] for a in accounts) if accounts else flags[""][1],
             "accounts": accounts,
             "message": "可发布到 QQ 空间"
             if accounts
@@ -226,18 +240,16 @@ class Publisher:
             if a["asset_id"]:
                 media.asset(c, w, a["asset_id"], now)
             return a
-        s, cfg = settings(c, w)
+        from ..services.creative import permitted_space
+
+        scope = permitted_space(c, w, a, now)
         if (
             a["target"] != "qzone"
-            or "public_wall" not in cfg.features
             or self.guard()
-            or s["pause_until"] > now
+            or scope["pause_until"] > now
             or value(c, "SELECT paused_until FROM control") > now
         ):
             raise Problem("外发未开启或已暂停。")
-        from ..services.creative import permitted_space
-
-        permitted_space(c, w, a, now)
         a["binding"], a["routes"] = self._routes(c, w, b["epoch"], a)
         return a
 
@@ -262,20 +274,23 @@ class Publisher:
         def claim(c: DB):
             timed = one(
                 c,
-                "SELECT expires FROM space_slot WHERE world_id=? AND draft_id=? AND state='running' AND expires>?",
+                """SELECT s.expires,d.publisher_key FROM space_slot s
+                JOIN draft d ON d.world_id=s.world_id AND d.id=s.draft_id
+                WHERE s.world_id=? AND s.draft_id=? AND s.state='running' AND s.expires>?""",
                 (w, ident, clock()),
             )
-            if timed and (
-                self.guard()
-                or value(c, "SELECT paused_until FROM control") > clock()
-                or settings(c, w)[0]["pause_until"] > clock()
-            ):
-                c.execute(
-                    "UPDATE draft SET schedule_at=? WHERE world_id=? AND id=? AND state='scheduled'",
-                    (min(timed["expires"], clock() + 60), w, ident),
-                )
-                return None
             try:
+                if timed and (
+                    self.guard()
+                    or value(c, "SELECT paused_until FROM control") > clock()
+                    or media.space_settings(c, w, timed["publisher_key"])[0]["pause_until"]
+                    > clock()
+                ):
+                    c.execute(
+                        "UPDATE draft SET schedule_at=? WHERE world_id=? AND id=? AND state='scheduled'",
+                        (min(timed["expires"], clock() + 60), w, ident),
+                    )
+                    return None
                 r = self._check(c, w, ident, clock())
             except Problem:
                 c.execute(

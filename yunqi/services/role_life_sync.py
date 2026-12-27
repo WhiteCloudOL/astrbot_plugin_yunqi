@@ -8,7 +8,6 @@ from ..domain.core import Row, Target, digest, pack, unpack
 from ..domain.policy import settings
 from ..storage.database import DB, one, rows, value
 from .air import SENSITIVE
-from .bindings import PERSONA
 
 
 def enabled(c: DB) -> bool:
@@ -32,6 +31,7 @@ def discover(c: DB, now: int) -> None:
         """INSERT OR IGNORE INTO role_life_sync(world_id,kind,local_id)
            SELECT world_id,'event',id FROM life_event e
            WHERE status='finished' AND visibility IN ('character','public') AND ends_at BETWEEN ? AND ?
+             AND EXISTS(SELECT 1 FROM platform_enabled p WHERE p.world_id=e.world_id)
              AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=e.world_id AND s.kind='event' AND s.local_id=e.id)
            ORDER BY ends_at DESC LIMIT 32""",
         (now - 86400, now),
@@ -40,6 +40,7 @@ def discover(c: DB, now: int) -> None:
         """INSERT OR IGNORE INTO role_life_sync(world_id,kind,local_id)
            SELECT world_id,'work',id FROM asset a
            WHERE visibility IN ('public','character') AND source IN ('generate','edit') AND contact_id IS NULL AND created_at BETWEEN ? AND ?
+             AND EXISTS(SELECT 1 FROM platform_enabled p WHERE p.world_id=a.world_id)
              AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=a.world_id AND s.kind='work' AND s.local_id=a.id)
            ORDER BY created_at DESC LIMIT 32""",
         (now - 86400, now),
@@ -49,6 +50,7 @@ def discover(c: DB, now: int) -> None:
            SELECT world_id,'diary',id FROM life_note n
            WHERE kind='diary' AND at BETWEEN ? AND ?
              AND EXISTS (SELECT 1 FROM diary_fact d WHERE d.world_id=n.world_id AND d.note_id=n.id)
+             AND EXISTS(SELECT 1 FROM platform_enabled p WHERE p.world_id=n.world_id)
              AND NOT EXISTS (SELECT 1 FROM role_life_sync s WHERE s.world_id=n.world_id AND s.kind='diary' AND s.local_id=n.id)
            ORDER BY at DESC LIMIT 32""",
         (now - 86400, now),
@@ -118,7 +120,7 @@ def fact(c: DB, source: Row, timezone: str, now: int) -> Row | None:
                JOIN life_event e ON e.world_id=d.world_id AND e.id=d.event_id
                WHERE d.world_id=? AND d.note_id=? AND e.status='finished'
                  AND e.visibility IN ('character','public') AND e.ends_at<=?
-                 AND e.revision=d.event_version ORDER BY e.ends_at,e.id LIMIT 30""",
+                 AND e.revision=d.event_version ORDER BY e.ends_at DESC,e.id DESC LIMIT 30""",
             (*key, now),
         )
         if not events:
@@ -127,16 +129,34 @@ def fact(c: DB, source: Row, timezone: str, now: int) -> Row | None:
         # confirmed source activity facts, never the original free-form body.
         title, at = "生活日记", r["at"]
         visibility = "character"
-        summary = "我在日记中回顾了：" + "；".join(
-            e["milestone"] + ("：" + e["facts"] if e["facts"] else "") for e in events
-        )
+        # Preserve the most recent outcomes, then restore chronological order.
+        # A partial event could lose a cancellation or the outcome of a setback.
+        summary = "我在日记中回顾了："
+        remaining = 2000 - len(summary)
+        entries = []
+        for e in events:
+            entry = e["milestone"] + ("：" + e["facts"] if e["facts"] else "")
+            if len(entry) > remaining:
+                break
+            entries.append(entry)
+            remaining -= len(entry) + 1
+        if not entries:
+            return None
+        summary += "；".join(reversed(entries))
     text = (title, summary, location)
     if not all(isinstance(s, str) for s in text) or any(
         SENSITIVE.search(s) or any(x in s for x in ("[CQ:", "<tool", "<think", "@"))
         for s in text
     ):
         return None
-    if not title.strip() or not summary.strip() or at <= 0:
+    if (
+        not title.strip()
+        or not summary.strip()
+        or at <= 0
+        or len(title) > 120
+        or len(location) > 120
+        or len(summary) > 2000
+    ):
         return None
     return {
         "source_id": source["source_id"] or digest("role-life", key[0], kind, key[1]),
@@ -144,9 +164,9 @@ def fact(c: DB, source: Row, timezone: str, now: int) -> Row | None:
         "visibility": visibility,
         "occurred_at": at,
         "timezone": timezone,
-        "title": title[:120],
-        "summary": summary[:2000],
-        "location": location[:120],
+        "title": title,
+        "summary": summary,
+        "location": location,
         **extra,
     }
 
@@ -157,8 +177,11 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
         return None
     item = one(
         c,
-        """SELECT * FROM role_life_sync WHERE next_at<=? AND suppressed=0
-           ORDER BY next_at,world_id,kind,local_id LIMIT 1""",
+        """SELECT r.* FROM role_life_sync r WHERE r.next_at<=? AND r.suppressed=0
+           AND EXISTS (SELECT 1 FROM platform_enabled p JOIN instance_binding b USING(world_id)
+             WHERE p.world_id=r.world_id AND b.bound_adapter IN ('',p.adapter)
+             AND p.adapter=coalesce(json_extract(r.role,'$.adapter_id'),p.adapter))
+           ORDER BY r.next_at,r.world_id,r.kind,r.local_id LIMIT 1""",
         (now,),
     )
     if not item:
@@ -177,12 +200,7 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
                 if stamp and now < stamp < recheck:
                     recheck = stamp
     old_role = unpack(item["role"])
-    b = one(
-        c,
-        """SELECT b.*,s.group_key FROM current_binding b
-           JOIN binding_scope s USING(world_id) WHERE b.world_id=?""",
-        (w,),
-    )
+    b = one(c, "SELECT * FROM instance_binding WHERE world_id=?", (w,))
     role = None
     payload = None
     if b and b["state"] == "active":
@@ -208,13 +226,16 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
             and "memory" not in cfg.denied
             and "memory" not in denied
         ):
+            # Migration 016 retained the old adapter in a persona home's revision.
+            # Keep previously synced facts on their original login.
+            account = bool(b["bound_adapter"]) or old_role.get("scope") == "bot"
             role = {
                 "persona_name": target.persona_name,
                 "persona_key": target.persona_key,
                 "source_world": w,
-                "scope": "persona" if target.platform == PERSONA else "bot",
+                "scope": "bot" if account else "persona",
             }
-            if target.platform != PERSONA:
+            if account:
                 if not identity.current(target):
                     c.execute(
                         "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
@@ -287,7 +308,9 @@ def current(c: DB, item: Row) -> bool:
     return enabled(c) and bool(
         value(
             c,
-            """SELECT 1 FROM role_life_sync WHERE world_id=? AND kind=? AND local_id=?
+            """SELECT 1 FROM role_life_sync r WHERE world_id=? AND kind=? AND local_id=?
+           AND EXISTS(SELECT 1 FROM platform_enabled p WHERE p.world_id=r.world_id
+             AND p.adapter=coalesce(json_extract(r.role,'$.adapter_id'),p.adapter))
            AND revision=? AND generation=? AND state='pending' AND suppressed=0""",
             (
                 item["world_id"],

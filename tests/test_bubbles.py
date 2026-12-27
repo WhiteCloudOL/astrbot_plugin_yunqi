@@ -137,3 +137,31 @@ def test_common_message_rules_ignore_legacy_scene_overrides(tmp_path):
         assert common.limit == air.limit == 7
         assert common.omit_period and air.omit_period
         assert common.chance == 20 and air.chance == 8
+
+
+def test_message_preview_uses_deterministic_timing_and_preserves_code():
+    """Slider changes use delivery rules without scheduling a real message."""
+    import asyncio
+
+    from yunqi.web import control, forms
+
+    def preview(text, **policy):
+        request = forms.Envelope(
+            params={
+                "sample": text,
+                "policy": {"low": 0.5, "high": 1.5, "omit_period": False, **policy},
+                "energy": 50,
+            }
+        )
+        return asyncio.run(control.call(None, "output_preview", request))["parts"]
+
+    intro = "小杯子画好了。"
+    follow = "窗外的光落在杯沿，看起来有一点像雨后的天空。"
+    sample = intro + "\n\n" + follow
+    parts = preview(sample, limit=2, cps=10)
+    assert [p["text"] for p in parts] == [intro, follow]
+    assert [p["delay"] for p in parts] == [0, 1 + (len(follow) - 12) / 10]
+    assert preview(sample, limit=2, cps=50)[1]["delay"] < parts[1]["delay"]
+    assert len(preview(sample, limit=1)) == 1
+    code = "```py\nprint(1)\n\nprint(2)\n```"
+    assert [p["text"] for p in preview(code)] == [code]

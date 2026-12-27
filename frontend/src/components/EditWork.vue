@@ -14,6 +14,7 @@ import TimeWindowEditor from "./TimeWindowEditor.vue";
 import { computed, ref } from "vue";
 import {
   Paintbrush,
+  Images,
   Heart,
   Download,
   Save,
@@ -117,7 +118,12 @@ const imageWarning = computed(() => {
   return "";
 });
 const restricted = computed(
-  () => open.value && props.publisher?.permitted === false,
+  () =>
+    open.value &&
+    (selected.value?.permitted ?? props.publisher?.permitted) === false,
+);
+const publishingEnabled = computed(
+  () => selected.value?.enabled ?? props.publisher?.enabled,
 );
 const incomplete = computed(
   () =>
@@ -130,10 +136,12 @@ const incomplete = computed(
 const suspended = computed(
   () =>
     ext.value &&
-    (!current.value?.delivery ||
-      state.host.guard ||
-      paused.value ||
-      !props.publisher?.enabled),
+    (state.host.guard ||
+      (selected.value?.pause_until === undefined
+        ? paused.value
+        : Math.max(selected.value.pause_until, state.host.global_pause || 0) >
+          state.clock) ||
+      !publishingEnabled.value),
 );
 function updatePictures(rows: Row[]) {
   for (const p of rows) pictureCatalog.value.set(p.id, p);
@@ -300,6 +308,7 @@ function download() {
 </script>
 <template>
   <Sheet
+    wide
     :title="title"
     :sub="
       item
@@ -311,7 +320,7 @@ function download() {
     @close="emit('close')"
   >
     <Thumb
-      v-if="!wall"
+      v-if="!wall && confirm"
       :id="item.id"
       :revision="item.revision"
       class="media-large"
@@ -373,46 +382,88 @@ function download() {
     </div>
     <template v-else>
       <div v-if="d.restored" class="callout">
-        已恢复草稿。<button class="link" @click="reset()">
+        已恢复草稿。<UiButton class="link" @click="reset()">
           使用最近保存的版本
-        </button>
+        </UiButton>
       </div>
       <template v-if="!wall">
-        <label class="field"
-          >作品名称<input data-focus v-model.trim="f.title" maxlength="120"
-        /></label>
-        <label class="field"
-          >说明<textarea v-model.trim="f.description" maxlength="600" />
-        </label>
-        <div class="field">
-          所属活动<Picker
-            v-if="!item.event"
-            op="events"
-            v-model="f.event"
-            nullable
-            placeholder="独立作品"
-          /><small v-else>已固定原活动，不能更换来源</small>
+        <div class="work-edit">
+          <Thumb
+            :id="item.id"
+            :revision="item.revision"
+            :alt="item.title"
+            class="full-art"
+          />
+          <div class="edit-fields">
+            <label class="field"
+              >作品名称<UiInput
+                data-focus
+                v-model.trim="f.title"
+                maxlength="120"
+            /></label>
+            <label class="field"
+              >说明<UiTextarea
+                v-model.trim="f.description"
+                maxlength="600"
+                rows="4"
+              />
+            </label>
+          </div>
         </div>
-        <label class="field"
-          >可见范围<SearchSelect
-            v-model="f.visibility"
-            @change="visibility"
-            label="可见范围"
-            :options="[
-              { value: 'private', title: '私有，不用于主动分享' },
-              { value: 'contact', title: '指定对象' },
-              {
-                value: 'character',
-                title: '角色生活作品',
-                disabled: !!item.contact,
-              },
-              {
-                value: 'public',
-                title: '可公开使用',
-                disabled: !!item.restricted || !!item.contact,
-              },
-            ]"
-        /></label>
+        <div
+          class="row wrap art-actions"
+          v-if="!d.dirty && (!item.contact || item.reference)"
+        >
+          <UiButton class="secondary" v-if="!item.contact" @click="download">
+            <Download />下载
+          </UiButton>
+          <UiButton
+            class="soft"
+            v-if="item.reference"
+            @click="emit('draw', item)"
+          >
+            <Paintbrush />用这张图编辑
+          </UiButton>
+          <UiButton
+            class="soft"
+            v-if="!item.contact"
+            @click="emit('moment', item)"
+          >
+            <Plus />配图写动态
+          </UiButton>
+        </div>
+        <div class="fields">
+          <div class="field">
+            所属活动<Picker
+              v-if="!item.event"
+              op="events"
+              v-model="f.event"
+              nullable
+              placeholder="独立作品"
+            /><small v-else>已固定原活动，不能更换来源</small>
+          </div>
+          <div class="field">
+            可见范围<SearchSelect
+              v-model="f.visibility"
+              @change="visibility"
+              label="可见范围"
+              :options="[
+                { value: 'private', title: '私有，不用于主动分享' },
+                { value: 'contact', title: '指定对象' },
+                {
+                  value: 'character',
+                  title: '角色生活作品',
+                  disabled: !!item.contact,
+                },
+                {
+                  value: 'public',
+                  title: '可公开使用',
+                  disabled: !!item.restricted || !!item.contact,
+                },
+              ]"
+            />
+          </div>
+        </div>
         <div class="field" v-if="f.visibility === 'contact'">
           指定对象
           <AudiencePicker
@@ -420,37 +471,26 @@ function download() {
             v-if="!item.contact"
             v-model="f.contact"
           />
-          <button class="link" v-else @click="go('people', { id: f.contact })">
+          <UiButton
+            class="link"
+            v-else
+            @click="go('people', { id: f.contact })"
+          >
             查看绑定对象<ChevronRight />
-          </button>
+          </UiButton>
         </div>
         <p class="fine" v-if="item.restricted || item.contact">
           引用过受限资料，不能改为公开。
         </p>
-        <div class="row between">
-          允许用作绘图参考<Toggle v-model="f.reference" label="允许绘图参考" />
-        </div>
-        <div class="row between">
-          收藏作品<Toggle v-model="f.favorite" label="收藏作品" />
-        </div>
-        <div class="row wrap" v-if="!d.dirty">
-          <button class="secondary" v-if="!item.contact" @click="download">
-            <Download />下载
-          </button>
-          <button
-            class="soft"
-            v-if="item.reference"
-            @click="emit('draw', item)"
-          >
-            <Paintbrush />用这张图编辑
-          </button>
-          <button
-            class="soft"
-            v-if="!item.contact"
-            @click="emit('moment', item)"
-          >
-            <Plus />配图写动态
-          </button>
+        <div class="fields work-flags">
+          <div class="row">
+            <Images /> <span class="grow">允许用作绘图参考</span
+            ><Toggle v-model="f.reference" label="允许绘图参考" />
+          </div>
+          <div class="row">
+            <Heart /> <span class="grow">收藏作品</span
+            ><Toggle v-model="f.favorite" label="收藏作品" />
+          </div>
         </div>
         <p class="fine">保存作品变更会取消与上一版本关联的动态审批。</p>
       </template>
@@ -458,7 +498,7 @@ function download() {
         <template v-if="item">
           <div class="row between">
             <span :class="['badge', tint(item.state)]">{{ stage }}</span>
-            <button
+            <UiButton
               class="link"
               :disabled="d.dirty || !!state.busy"
               @click="change('favorite')"
@@ -466,7 +506,7 @@ function download() {
               <Heart :fill="item.favorite ? 'currentColor' : 'none'" />{{
                 item.favorite ? "取消收藏" : "收藏"
               }}
-            </button>
+            </UiButton>
           </div>
           <div class="callout warn" v-if="item.state === 'unknown'">
             发布结果未知。请到平台查看，云栖不会自动重发。
@@ -482,10 +522,18 @@ function download() {
             未能提交。请检查发布账号和配图，保存后重新审核。
           </div>
         </template>
-        <label class="field"
-          >动态正文<textarea
+        <label class="field">
+          <span class="row between"
+            ><strong>动态正文</strong
+            ><small v-if="!readonly"
+              >{{ (f.body || "").length }} / 1500</small
+            ></span
+          >
+          <UiTextarea
+            aria-label="动态正文"
+            placeholder="今天想分享什么？"
             v-model="f.body"
-            rows="6"
+            rows="4"
             maxlength="1500"
             :readonly="readonly"
           />
@@ -504,52 +552,6 @@ function download() {
           </div>
         </template>
         <template v-else>
-          <div class="fields">
-            <label class="field"
-              >发布位置<SearchSelect
-                v-model="f.target"
-                @change="destination"
-                label="发布位置"
-                :options="destinations"
-                :disabled="pictures.length > 1"
-            /></label>
-            <label class="field"
-              >可见范围<SearchSelect
-                v-model="f.visibility"
-                label="可见范围"
-                :options="postVisibility[f.target]"
-            /></label>
-          </div>
-          <small v-if="pictures.length > 1"
-            >多图动态仅支持 QQ 空间。保留一张配图后可切换发布位置。</small
-          >
-          <div v-if="ext" class="field">
-            发布账号
-            <PublisherAccountSelect
-              v-model="f.publisher_key"
-              label="发布账号"
-              :options="choices"
-              placeholder="请选择发布账号"
-              :error="
-                f.publisher_key && !selected && publisher
-                  ? '原账号不可用，请重新选择。'
-                  : undefined
-              "
-            />
-          </div>
-          <div class="field">
-            关联活动<Picker
-              v-model="f.event"
-              op="events"
-              nullable
-              placeholder="不附活动"
-              :filter="
-                (x) =>
-                  !open ||
-                  (x.visibility === 'public' && x.status === 'finished')
-              "
-            />
-          </div>
           <PostPictures
             :pictures="pictures"
             :qzone="qq"
@@ -557,8 +559,59 @@ function download() {
             :warning="imageWarning"
             @update="updatePictures"
           />
-          <TimeWindowEditor mode="instant" v-model:start="f.schedule_at" />
-          <button
+          <div class="post-destination">
+            <h3 class="row"><Clock />发布与排期</h3>
+            <div class="fields">
+              <div class="field">
+                发布位置<SearchSelect
+                  v-model="f.target"
+                  @change="destination"
+                  label="发布位置"
+                  :options="destinations"
+                  :disabled="pictures.length > 1"
+                />
+              </div>
+              <div class="field">
+                可见范围<SearchSelect
+                  v-model="f.visibility"
+                  label="可见范围"
+                  :options="postVisibility[f.target]"
+                />
+              </div>
+            </div>
+            <small v-if="pictures.length > 1"
+              >多图动态仅支持 QQ 空间。保留一张配图后可切换发布位置。</small
+            >
+            <div v-if="ext" class="field">
+              发布账号
+              <PublisherAccountSelect
+                v-model="f.publisher_key"
+                label="发布账号"
+                :options="choices"
+                placeholder="请选择发布账号"
+                :error="
+                  f.publisher_key && !selected && publisher
+                    ? '原账号不可用，请重新选择。'
+                    : undefined
+                "
+              />
+            </div>
+            <div class="field">
+              关联活动<Picker
+                v-model="f.event"
+                op="events"
+                nullable
+                placeholder="不附活动"
+                :filter="
+                  (x) =>
+                    !open ||
+                    (x.visibility === 'public' && x.status === 'finished')
+                "
+              />
+            </div>
+            <TimeWindowEditor mode="instant" v-model:start="f.schedule_at" />
+          </div>
+          <UiButton
             v-if="open && f.event"
             class="soft"
             @click="
@@ -566,72 +619,73 @@ function download() {
             "
           >
             <Sparkles />根据公开活动另拟草稿
-          </button>
+          </UiButton>
           <div
             class="callout warn"
-            v-if="restricted || (ext && publisher?.enabled === false)"
+            v-if="restricted || (ext && publishingEnabled === false)"
           >
             {{
               restricted
-                ? "全局或角色设置限制了公开分享。"
-                : "当前角色尚未开启审核后外发动态，可先保存草稿。"
+                ? "当前设置限制了公开分享。"
+                : "该账号所在平台尚未启用空间发布，可先保存草稿。"
             }}
-            <button class="link" @click="go('space')">
+            <UiButton
+              class="link"
+              @click="
+                go('space', {
+                  endpoint: selected?.adapter,
+                  focus: 'space-enabled',
+                })
+              "
+            >
               发布设置<ChevronRight />
-            </button>
+            </UiButton>
           </div>
           <div class="callout warn" v-else-if="suspended">
             平台发布已暂停，可先保存草稿。
-            <button
-              class="link"
-              v-if="!current?.delivery"
-              @click="go('policy', { focus: 'delivery' })"
-            >
-              主动消息设置<ChevronRight />
-            </button>
           </div>
         </template>
         <div class="row wrap" v-if="item && !d.dirty">
-          <button
+          <UiButton
             class="secondary"
             v-if="item.visibility !== 'private'"
             @click="confirm = 'export'"
           >
             <Download />导出
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             class="link danger-text"
             v-if="!readonly && item.state !== 'revoked'"
             @click="confirm = 'revoke'"
           >
             撤销这条动态
-          </button>
+          </UiButton>
         </div>
       </template>
     </template>
     <template #footer>
-      <button
+      <UiButton
         class="tertiary danger-text"
         v-if="!wall && !confirm"
         @click="confirm = 'remove'"
       >
         <Trash2 />移除
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         class="tertiary danger-text"
         v-else-if="wall && item && item.state !== 'publishing' && !confirm"
         @click="confirm = 'remove_local'"
       >
         <Trash2 />删除本地记录
-      </button>
+      </UiButton>
       <span class="grow" />
-      <button
+      <UiButton
         class="secondary"
         @click="confirm ? (confirm = '') : emit('close')"
       >
         返回
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-if="confirm"
         :class="
           ['remove', 'remove_local', 'revoke'].includes(confirm)
@@ -655,31 +709,115 @@ function download() {
                   ? "保存"
                   : labels[confirm])
         }}
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-else-if="wall && item?.state === 'draft' && !d.dirty"
         class="primary"
         @click="confirm = 'approve'"
         :disabled="!!incomplete || !!state.busy"
       >
         <ShieldCheck />审核
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-else-if="wall && item?.state === 'approved' && !d.dirty"
         class="primary"
         :disabled="!!state.busy || !!incomplete || suspended"
+        v-check-dates
         @click="confirm = 'schedule'"
       >
         <Clock />{{ ext ? "排期发布" : "排到本地墙" }}
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         v-else-if="!readonly"
         class="primary"
+        v-check-dates
         @click="save"
         :disabled="!!state.busy || (wall ? !!incomplete : !f.title)"
       >
         <Save />{{ wall ? "保存草稿" : "保存作品" }}
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>
+<style scoped>
+.work-edit,
+.edit-fields,
+.post-destination {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.work-edit {
+  grid-template-columns: minmax(160px, 34%) minmax(0, 1fr);
+  align-items: stretch;
+}
+.full-art {
+  border-radius: 16px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  background: linear-gradient(145deg, var(--soft), var(--subtle));
+  height: 100%;
+  min-height: 184px;
+}
+.full-art :deep(img) {
+  object-fit: contain;
+  max-height: 240px;
+}
+.edit-fields {
+  gap: 12px;
+}
+.art-actions {
+  gap: 9px;
+}
+.art-actions button {
+  font-size: 14px;
+}
+.post-destination,
+.work-flags > div {
+  padding: 16px;
+  background: var(--subtle);
+  border-radius: 16px;
+}
+.work-flags > div {
+  font-size: 14px;
+  gap: 8px;
+}
+.post-destination h3 {
+  font-size: 16px;
+}
+.post-destination h3 svg,
+.work-flags svg {
+  color: var(--brand);
+  width: 18px;
+  height: 18px;
+  flex: none;
+}
+@media (max-width: 600px) {
+  .work-edit,
+  .work-flags,
+  .post-destination .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .full-art {
+    height: 168px;
+    min-height: 0;
+  }
+  .full-art :deep(img) {
+    max-height: 168px;
+  }
+  .post-destination {
+    padding: 13px;
+  }
+  .work-flags > div {
+    padding: 12px;
+  }
+  .art-actions {
+    gap: 7px;
+  }
+  .art-actions button {
+    flex: auto;
+    font-size: 13px;
+    padding: 10px;
+  }
+}
+</style>

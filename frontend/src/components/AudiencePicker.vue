@@ -5,6 +5,7 @@ import Picker from "./Picker.vue";
 import AudienceLabel from "./AudienceLabel.vue";
 const props = defineProps<{
   kind?: string;
+  adapter?: string;
   op?: "mapping_people";
   field?: string;
   group?: string;
@@ -12,6 +13,7 @@ const props = defineProps<{
   caption?: string;
   filter?: (r: Row) => boolean;
   nullable?: boolean;
+  disabled?: boolean;
 }>();
 const emit = defineEmits<{ change: [contact: Row] }>();
 const value = defineModel<string>({ default: "" });

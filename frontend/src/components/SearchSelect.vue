@@ -51,9 +51,7 @@ const searchable = computed(() => choices.value.length > 7);
 const words = (text: string) => text.normalize("NFKC").toLowerCase();
 const index = computed(() =>
   choices.value.map((o) =>
-    words(
-      [o.title, o.description, o.group, o.keywords].filter(Boolean).join(" "),
-    ),
+    words([o.title, o.description, o.group, o.keywords, o.value].join(" ")),
   ),
 );
 const matches = computed(() => {
@@ -112,7 +110,7 @@ function highlight(at: number, step: 1 | -1 = 1) {
   if (at >= rendered.value) rendered.value = at + batch;
   nextTick(() => {
     const el = list.value;
-    const option = activeId.value && document.getElementById(activeId.value);
+    const option = el?.querySelector<HTMLElement>(".pointed");
     if (!el || !option) return;
     const r = option.getBoundingClientRect();
     const bounds = el.getBoundingClientRect();
@@ -149,11 +147,16 @@ function move(e: KeyboardEvent) {
   const edit = e.target === input.value;
   const n = matches.value.length;
   if (e.key === "Escape") hide();
+  else if (e.target instanceof HTMLButtonElement) return;
   else if (e.key === "Enter" || (!edit && e.key === " "))
     choose(matches.value[cursor.value]);
   else if (e.key === "ArrowDown") highlight(cursor.value + 1);
   else if (e.key === "ArrowUp")
     highlight(cursor.value < 0 ? n - 1 : cursor.value - 1, -1);
+  else if (e.key === "PageDown" && cursor.value >= 0)
+    highlight(Math.min(cursor.value + 6, n - 1), -1);
+  else if (e.key === "PageUp" && cursor.value >= 0)
+    highlight(Math.max(cursor.value - 6, 0));
   else if (!edit && e.key === "Home") highlight(0);
   else if (!edit && e.key === "End") highlight(n - 1, -1);
   else if (
@@ -180,12 +183,19 @@ function move(e: KeyboardEvent) {
   e.stopPropagation();
 }
 
-watch(matches, () => {
+watch([matches, query], ([rows, search], [previous, oldSearch]) => {
   if (!open.value) return;
-  resetCursor();
+  const current = previous[cursor.value];
+  const index =
+    current && search === oldSearch
+      ? rows.findIndex((row) => !row.disabled && row.value === current.value)
+      : -1;
+  if (index < 0) resetCursor();
+  else if (index !== cursor.value) highlight(index);
   nextTick(() => {
+    if (!open.value) return;
     place();
-    if (!panel.value?.contains(document.activeElement))
+    if (open.value && !panel.value?.contains(document.activeElement))
       (input.value || list.value)?.focus({ preventScroll: true });
   });
 });
@@ -198,7 +208,7 @@ watch(
 </script>
 <template>
   <div class="search-select">
-    <button
+    <UiButton
       type="button"
       ref="trigger"
       :class="[
@@ -206,12 +216,11 @@ watch(
         { expanded: open, invalid: error, detailed: hint || $slots.icon },
       ]"
       :disabled="disabled"
-      :aria-label="label + '，' + title"
+      :aria-label="label + '，' + title + (hint ? ' ' + hint : '')"
       :aria-invalid="!!error"
       aria-haspopup="listbox"
       :aria-expanded="open"
       :aria-controls="open ? id : undefined"
-      :aria-describedby="hint ? id + '-sub' : undefined"
       @click="open ? hide() : show()"
       @keydown.down.prevent="show"
       @keydown.up.prevent="show"
@@ -219,21 +228,23 @@ watch(
       <slot name="icon" :option="selected" />
       <span class="value" :class="{ placeholder: !selected }">
         <strong :title="title">{{ title }}</strong>
-        <small v-if="hint" :id="id + '-sub'">{{ hint }}</small>
+        <small v-if="hint">{{ " " + hint }}</small>
       </span>
       <ChevronDown class="arrow" aria-hidden="true" />
-    </button>
+    </UiButton>
     <Teleport v-if="open && host" :to="host">
       <div
         ref="panel"
         popover="manual"
         class="options"
+        role="region"
+        :aria-label="label + '选项'"
         @keydown="move"
         @click.stop
       >
         <div v-if="searchable" class="filter">
           <Search aria-hidden="true" />
-          <input
+          <UiInput
             ref="input"
             v-model="query"
             type="search"
@@ -246,7 +257,7 @@ watch(
             autocomplete="off"
             aria-autocomplete="list"
           />
-          <button
+          <UiButton
             v-if="query"
             type="button"
             class="icon"
@@ -259,7 +270,7 @@ watch(
             "
           >
             <X />
-          </button>
+          </UiButton>
         </div>
         <ul
           ref="list"
@@ -289,14 +300,16 @@ watch(
               :aria-disabled="!!o.disabled"
               :aria-setsize="matches.length"
               :aria-posinset="i + 1"
-              @pointermove="!o.disabled && (cursor = i)"
+              @pointermove="
+                $event.pointerType === 'mouse' && !o.disabled && (cursor = i)
+              "
               @mousedown.prevent
               @click="choose(o)"
             >
               <slot name="option-icon" :option="o" />
               <span class="value">
                 <strong>{{ o.title }}</strong>
-                <small v-if="o.description">{{ o.description }}</small>
+                <small v-if="o.description">{{ " " + o.description }}</small>
               </span>
               <Check v-if="o.value === modelValue" aria-hidden="true" />
             </li>
@@ -343,6 +356,7 @@ button.selectlike {
 }
 .value {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   flex: 1;
   min-width: 0;
   text-align: left;
@@ -356,7 +370,8 @@ button.selectlike {
 }
 .selectlike:not(.detailed) strong {
   white-space: nowrap;
-  overflow: hidden;
+  min-width: 0;
+  overflow: clip;
   text-overflow: ellipsis;
 }
 .detailed strong,
@@ -398,6 +413,8 @@ button.selectlike {
 .options ul {
   list-style: none;
   padding: 0;
+  margin: 0;
+  min-height: 42px;
   outline: none;
   overflow: auto;
   overscroll-behavior: contain;

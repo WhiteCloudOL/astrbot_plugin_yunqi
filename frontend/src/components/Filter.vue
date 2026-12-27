@@ -5,19 +5,19 @@ defineProps<{ placeholder: string }>();
 </script>
 <template>
   <div class="filter">
-    <Search /><input
+    <Search /><UiInput
       v-model="value"
       type="search"
       :aria-label="placeholder"
       :placeholder="placeholder"
       maxlength="120"
-    /><button
+    /><UiButton
       v-if="value"
       class="icon"
       aria-label="清空搜索"
       @click="value = ''"
     >
       <X />
-    </button>
+    </UiButton>
   </div>
 </template>

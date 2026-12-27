@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 
+from active_roles import create_active
 from astrbot.api.message_components import Plain
 from astrbot.core.message.message_event_result import MessageEventResult
 from astrbot.core.provider.entities import LLMResponse
@@ -16,7 +17,7 @@ from yunqi.domain.segments import compose
 from yunqi.domain.settings import Address, Profile
 from yunqi.host import presentation
 from yunqi.jobs.dispatch import Dispatch
-from yunqi.services import bindings, conversation, people
+from yunqi.services import conversation, people
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database
 
@@ -54,7 +55,7 @@ def test_lock_is_optional_until_enabled_and_honors_revocation(tmp_path):
     prompts = Prompts()
 
     def seed(c):
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         s = people.ingest(c, msg)
         initial = conversation.prepare(c, s, msg, prompts)
         assert initial.payload["address"] == "访客" and not initial.locked_name

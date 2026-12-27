@@ -50,7 +50,7 @@ onMounted(() => {
 });
 </script>
 <template>
-  <button
+  <UiButton
     v-bind="$attrs"
     type="button"
     class="dialog-row"
@@ -68,16 +68,22 @@ onMounted(() => {
       summary
     }}</small>
     <ChevronRight />
-  </button>
+  </UiButton>
   <Sheet v-if="visible" :title="title" :wide="wide" center @close="close()">
     <div class="stack tight" ref="body"><slot :close="close" /></div>
     <template #footer>
-      <button type="button" class="secondary" @click="close()">
+      <UiButton type="button" class="secondary" @click="close()">
         {{ record ? "取消" : "关闭" }}
-      </button>
-      <button v-if="record" type="button" class="primary" @click="close(true)">
+      </UiButton>
+      <UiButton
+        v-if="record"
+        type="button"
+        class="primary"
+        v-check-dates
+        @click="close(true)"
+      >
         应用到草稿
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

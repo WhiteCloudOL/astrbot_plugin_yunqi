@@ -15,6 +15,10 @@ export type PublisherOption = {
   title: string;
   description?: string;
   avatarKey?: string;
+  adapter?: string;
+  enabled?: boolean;
+  permitted?: boolean;
+  pause_until?: number;
 };
 
 export function publisherOption(account: Row): PublisherOption {
@@ -29,6 +33,10 @@ export function publisherOption(account: Row): PublisherOption {
     title: account.nickname || account.title,
     description,
     avatarKey: account.avatar_key || undefined,
+    adapter: account.adapter,
+    enabled: account.enabled,
+    permitted: account.permitted,
+    pause_until: account.pause_until,
   };
 }
 

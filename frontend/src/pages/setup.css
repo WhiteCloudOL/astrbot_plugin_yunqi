@@ -1,0 +1,716 @@
+.setup-screen {
+  min-height: 100vh;
+  min-height: 100svh;
+  display: flex;
+  flex-direction: column;
+  padding: 0 clamp(22px, 4vw, 62px) 46px;
+}
+@media (min-width: 768px) {
+  .setup-screen > :deep(.toast) {
+    inset: max(12px, env(safe-area-inset-top)) 0 auto;
+    margin-inline: auto;
+    max-width: min(440px, calc(100% - 360px));
+  }
+}
+.guide-bar,
+.guide-wrap {
+  width: min(100%, 1136px);
+  margin-inline: auto;
+}
+.guide-bar,
+.wordmark,
+.defer,
+.steps button,
+.counter,
+.finish,
+.option-line,
+.model-section h2,
+.note,
+.role-tools,
+.review-card {
+  display: flex;
+  align-items: center;
+}
+.guide-bar {
+  justify-content: space-between;
+  padding-block: 23px 28px;
+  gap: 12px;
+}
+.wordmark {
+  gap: 10px;
+  font-size: 21px;
+  letter-spacing: 0.01em;
+  font-weight: 735;
+}
+.wordmark img {
+  width: 37px;
+  height: 37px;
+  border-radius: 12px;
+}
+.wordmark span {
+  font-size: 15px;
+  color: var(--brand);
+  letter-spacing: 0;
+}
+.guide-bar .icon,
+.defer {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  min-height: 40px;
+}
+.guide-bar .icon {
+  width: 40px;
+  border-radius: 50%;
+}
+.defer {
+  border-radius: 999px;
+  color: var(--muted);
+  padding: 6px 15px;
+  font-size: 14px;
+  gap: 7px;
+}
+.defer svg {
+  height: 15px;
+  width: 15px;
+}
+.guide-bar button:hover {
+  background: var(--tint);
+  color: var(--accent);
+}
+.guide-wrap {
+  display: grid;
+  grid-template-columns: clamp(264px, 25vw, 318px) minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+  margin-block: auto;
+}
+.steps-rail {
+  position: sticky;
+  top: 24px;
+  border-radius: var(--rad);
+  background:
+    linear-gradient(180deg, transparent 0%, var(--surface) 48%), var(--hero);
+  border: 1px solid var(--line);
+  padding: 26px 18px 18px;
+  box-shadow: var(--shadow);
+}
+.welcome {
+  text-align: center;
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 1px 0 12px;
+}
+.welcome strong {
+  font-size: 22px;
+  letter-spacing: 0.02em;
+}
+.welcome img {
+  width: 100%;
+  max-height: 205px;
+  object-fit: contain;
+  position: relative;
+  z-index: 1;
+}
+.star {
+  position: absolute;
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.5;
+  color: var(--brand);
+  opacity: 0.68;
+}
+.star.a {
+  top: 35%;
+  left: 4%;
+}
+.star.b {
+  right: 6%;
+  top: 56%;
+  width: 15px;
+}
+.steps {
+  display: grid;
+  gap: 6px;
+}
+.steps button {
+  padding: 13px 15px;
+  text-align: left;
+  gap: 13px;
+  color: var(--muted);
+  border-radius: 18px;
+  transition:
+    background 0.25s,
+    color 0.25s;
+}
+.steps button:hover {
+  background: var(--subtle);
+}
+.steps .marker {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--subtle);
+  border-radius: 14px;
+  transition:
+    background 0.2s,
+    color 0.2s;
+}
+.marker svg {
+  width: 19px;
+  height: 19px;
+}
+.steps .selected {
+  background: var(--soft);
+  color: var(--brand);
+}
+.steps .selected .marker {
+  background: var(--berry);
+  color: var(--on-berry);
+  box-shadow: 0 4px 12px var(--halo);
+  animation: pop-step 0.36s var(--ease-spring);
+}
+.steps .done .marker {
+  background: var(--mint);
+  color: var(--ok);
+}
+.step-name {
+  display: grid;
+  gap: 3px;
+  flex: 1;
+}
+.step-name strong {
+  font-size: 15px;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  font-weight: 650;
+}
+.selected .step-name strong {
+  color: inherit;
+}
+.step-name small {
+  font-weight: 430;
+  font-size: 12px;
+  color: var(--muted);
+}
+.short-name {
+  display: none;
+}
+.here {
+  width: 16px;
+}
+.guide-panel.card {
+  padding: 0;
+  min-height: 580px;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  align-self: stretch;
+  outline: none;
+  overflow: visible;
+  --gutter: clamp(24px, 3.1vw, 40px);
+}
+.flow {
+  padding: 26px var(--gutter) 20px;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.counter {
+  gap: 14px;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 660;
+  min-height: 34px;
+  margin-bottom: 0;
+}
+.setup-progress {
+  width: 92px;
+  border-radius: 99px;
+  overflow: hidden;
+  height: 5px;
+  background: var(--soft);
+}
+.setup-progress i {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--berry);
+  border-radius: 99px;
+  transform-origin: left;
+  transition: transform 0.4s var(--ease-smooth);
+}
+.counter .link {
+  margin-left: auto;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.counter svg {
+  height: 14px;
+  width: 14px;
+}
+.step-pane {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  animation: appear-step 0.32s var(--ease-smooth);
+}
+.guide-title h1 {
+  font-weight: 730;
+  margin: 0;
+  line-height: 1.45;
+  font-size: clamp(23px, 2vw, 28px);
+}
+.guide-title p,
+.model-section p {
+  margin: 7px 0 0;
+  font-size: 14px;
+  line-height: 1.78;
+  color: var(--muted);
+}
+.note {
+  font-size: 13px;
+  color: var(--muted);
+  gap: 7px;
+  line-height: 1.8;
+  flex-wrap: wrap;
+}
+.note svg {
+  width: 16px;
+  color: var(--brand);
+}
+.role-tools {
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.role-tools span {
+  color: var(--muted);
+}
+.role-tools strong {
+  color: var(--ink);
+}
+.model-section {
+  border-top: 1px solid var(--line);
+  padding-top: 20px;
+  gap: 14px;
+}
+.model-section h2 {
+  font-size: 17px;
+  gap: 9px;
+}
+.model-section h2 svg {
+  color: var(--brand);
+  width: 18px;
+}
+.model-section :deep(.stack:has(> .field)) {
+  gap: 8px;
+}
+.model-section :deep(.restore-value:disabled) {
+  display: none;
+}
+.guide-panel :deep(.card.presets) {
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background: none;
+}
+.option-list {
+  display: grid;
+}
+.option-line {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+  gap: 14px;
+}
+.option-line:last-child {
+  padding-bottom: 0;
+}
+.option-line strong,
+.review-card strong {
+  font-weight: 640;
+  font-size: 15px;
+}
+.option-line small,
+.review-card small {
+  display: block;
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.65;
+  margin-top: 4px;
+  font-weight: 430;
+}
+.mini-icon {
+  border-radius: 13px;
+  width: 39px;
+  height: 39px;
+  background: var(--tint);
+  color: var(--brand);
+}
+.mini-icon.model,
+.mini-icon.learning {
+  background: var(--lilac-bg);
+  color: var(--lilac);
+}
+.mini-icon.auto_plan,
+.mini-icon.interaction {
+  background: var(--mint);
+  color: var(--ok);
+}
+.mini-icon.yunjian_enabled {
+  background: var(--sky-bg);
+  color: var(--sky);
+}
+.review-list {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.review-card {
+  gap: 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 14px 16px;
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  transition:
+    background 0.2s,
+    border-color 0.2s;
+}
+.review-card:hover {
+  border-color: var(--berry);
+  background: var(--subtle);
+}
+.review-card > svg {
+  color: var(--brand);
+  width: 16px;
+  height: 16px;
+}
+.effects {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.effects .badge {
+  font-weight: 480;
+  font-size: 12px;
+}
+.finish {
+  margin-top: auto;
+  padding: 17px var(--gutter);
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 0 0 var(--rad) var(--rad);
+}
+@media (min-height: 420px) {
+  .finish {
+    position: sticky;
+    bottom: 0;
+    z-index: 4;
+    box-shadow: 0 -10px 25px -18px
+      color-mix(in srgb, var(--ink) 30%, transparent);
+  }
+}
+.finish button {
+  min-height: 44px;
+  font-size: 15px;
+  padding-inline: 21px;
+  gap: 9px;
+}
+.finish .primary {
+  margin-left: auto;
+}
+.save-note {
+  font-size: 13px;
+  color: var(--muted);
+}
+.guide-panel :deep(.empty) {
+  margin: auto;
+}
+@keyframes pop-step {
+  from {
+    transform: scale(0.85);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+@keyframes appear-step {
+  from {
+    transform: translateY(6px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+@media (min-width: 881px) and (max-height: 690px) {
+  .steps-rail {
+    position: static;
+  }
+  .welcome img {
+    max-height: 146px;
+  }
+  .guide-bar {
+    padding-block: 14px;
+  }
+  .guide-panel.card {
+    min-height: 510px;
+  }
+}
+@media (max-width: 880px) {
+  .setup-screen {
+    padding-inline: 20px;
+  }
+  .guide-wrap,
+  .guide-bar {
+    max-width: 750px;
+    margin-block: 0;
+  }
+  .guide-wrap {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+  .guide-bar {
+    padding-block: 17px;
+  }
+  .steps-rail {
+    position: static;
+    display: flex;
+    align-items: center;
+    border: none;
+    padding: 0;
+    box-shadow: none;
+    background: none;
+    gap: 14px;
+    min-width: 0;
+  }
+  .welcome {
+    display: none;
+  }
+  .steps {
+    flex: 1;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    padding: 5px;
+    gap: 5px;
+  }
+  .steps button {
+    flex: 1;
+    justify-content: center;
+    padding: 9px 5px;
+    gap: 5px;
+    border-radius: 16px;
+  }
+  .steps .marker {
+    width: 26px;
+    height: 26px;
+    border-radius: 10px;
+  }
+  .marker svg {
+    width: 15px;
+    height: 15px;
+  }
+  .here,
+  .step-name small {
+    display: none;
+  }
+  .step-name {
+    flex: initial;
+  }
+  .step-name strong {
+    font-size: 14px;
+  }
+  .guide-panel.card {
+    min-height: 500px;
+  }
+}
+@media (max-width: 730px) {
+  .steps .step-name {
+    display: none;
+  }
+  .short-name {
+    display: inline;
+    font-weight: 620;
+  }
+}
+@media (max-width: 620px) {
+  .setup-screen {
+    padding-inline: 12px;
+    padding-bottom: 20px;
+  }
+  .guide-bar {
+    padding: 13px 4px 16px;
+  }
+  .guide-bar .icon {
+    min-height: 36px;
+    width: 36px;
+  }
+  .guide-bar .row {
+    gap: 8px;
+  }
+  .wordmark {
+    gap: 7px;
+    font-size: 18px;
+  }
+  .wordmark span {
+    font-size: 13px;
+  }
+  .wordmark img {
+    width: 32px;
+    height: 32px;
+  }
+  .defer {
+    padding-inline: 11px;
+    font-size: 13px;
+    min-height: 36px;
+  }
+  .step-name,
+  .defer svg {
+    display: none;
+  }
+  .steps {
+    gap: 2px;
+    padding: 4px;
+  }
+  .short-name {
+    display: block;
+    font-size: 13px;
+    font-weight: 620;
+  }
+  .guide-wrap {
+    gap: 12px;
+  }
+  .guide-panel.card {
+    --gutter: 17px;
+  }
+  .flow {
+    padding-block: 14px;
+    gap: 7px;
+  }
+  .guide-title h1 {
+    font-size: 21px;
+  }
+  .guide-title p,
+  .model-section p {
+    font-size: 13px;
+  }
+  .step-pane {
+    gap: 16px;
+  }
+  .finish {
+    padding-block: 12px max(12px, env(safe-area-inset-bottom));
+    gap: 8px;
+  }
+  .finish button {
+    min-height: 43px;
+    padding-inline: 13px;
+    gap: 5px;
+    font-size: 14px;
+  }
+  .save-note,
+  .option-line small,
+  .review-card small {
+    font-size: 12px;
+  }
+  .option-line,
+  .review-card {
+    gap: 10px;
+  }
+  .review-card {
+    align-items: start;
+    padding: 12px;
+  }
+  .mini-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 11px;
+  }
+  .mini-icon svg {
+    width: 16px;
+    height: 16px;
+  }
+  .option-line strong,
+  .review-card strong {
+    font-size: 14px;
+  }
+  .note {
+    font-size: 12px;
+  }
+  .effects {
+    gap: 4px;
+  }
+}
+.finish .skip-options {
+  font-size: 13px;
+  margin: 0 0 0 auto;
+  padding: 0 4px;
+  min-height: 40px;
+}
+.finish .skip-options + .primary {
+  margin-left: 2px;
+}
+@media (max-width: 465px) {
+  .steps button {
+    flex-direction: column;
+    padding: 6px 3px;
+    gap: 4px;
+  }
+  .steps .marker {
+    height: 22px;
+    width: 22px;
+  }
+  .short-name {
+    font-size: 12px;
+  }
+  .finish {
+    gap: 6px;
+  }
+  .finish button {
+    padding-inline: 10px;
+  }
+  .finish .skip-options {
+    font-size: 12px;
+  }
+}
+@media (max-width: 355px) {
+  .finish button svg {
+    display: none;
+  }
+}
+@media (max-width: 365px) {
+  .guide-panel.card {
+    --gutter: 13px;
+  }
+  .steps button {
+    gap: 3px;
+  }
+  .steps .marker {
+    width: 22px;
+    height: 22px;
+  }
+  .wordmark span {
+    display: none;
+  }
+  .review-card > svg {
+    display: none;
+  }
+  .setup-progress {
+    width: 52px;
+  }
+}

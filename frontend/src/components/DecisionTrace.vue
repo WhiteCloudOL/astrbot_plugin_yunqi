@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref } from "vue";
 import {
   Check,
   Clock,
@@ -10,6 +11,8 @@ import {
 } from "@lucide/vue";
 import { go, time, when, day, type Row } from "../state";
 import { tint, reasons } from "../labels";
+import PlanContact from "./PlanContact.vue";
+const contact = ref<Row | null>(null);
 defineProps<{
   items: Row[];
   short?: boolean;
@@ -38,7 +41,7 @@ function open(x: Row) {
   if (x.job_id) go("outreach", { id: x.job_id });
   else if (x.decision)
     go("calendar", { id: x.id, date: day(x.event_start || x.at) });
-  else if (x.contact_id) go("people", { id: x.contact_id });
+  else if (x.contact_id) contact.value = x;
 }
 </script>
 <template>
@@ -80,6 +83,12 @@ function open(x: Row) {
       </div>
     </li>
   </ul>
+  <PlanContact
+    v-if="contact"
+    :contact="contact.contact_id"
+    :label="contact.label"
+    @close="contact = null"
+  />
 </template>
 <style scoped>
 .inline {

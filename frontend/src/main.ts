@@ -5,4 +5,5 @@ import "./shell.css";
 import "./content.css";
 import "./mobile.css";
 
-createApp(App).mount("#app");
+import { installControls } from "./ui";
+createApp(App).use(installControls).mount("#app");

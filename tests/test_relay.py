@@ -7,12 +7,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 from astrbot.api.message_components import Plain
 
 from yunqi.domain.core import Incoming, Problem, Target, clock, pack, uid
 from yunqi.domain.policy import access
 from yunqi.host import commands
-from yunqi.services import bindings, people
+from yunqi.services import people
 from yunqi.services.relay import Relay
 from yunqi.storage.database import Database, rows
 
@@ -48,7 +49,7 @@ async def channel(root, origin="", group=""):
     )
 
     def setup(c):
-        w = bindings.create(c, BOT, "", "Asia/Shanghai", now)
+        w = create_active(c, BOT, "", "Asia/Shanghai", now)
         c.execute(
             "UPDATE world_settings SET settings=?",
             (pack({"rules": {"quiet_start": "00:00", "quiet_end": "00:00"}}),),

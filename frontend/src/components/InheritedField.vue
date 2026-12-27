@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SourcePill from "../ui/SourcePill.vue";
 import ResetButton from "./ResetButton.vue";
 import HelpTip from "./HelpTip.vue";
 defineProps<{
@@ -13,10 +14,11 @@ defineEmits<{ reset: [] }>();
 </script>
 <template>
   <div class="inherit">
-    <div class="row between">
+    <div class="row wrap">
       <b
         >{{ title }}<HelpTip v-if="help" :text="help" :label="title + '帮助'"
       /></b>
+      <SourcePill v-if="custom !== undefined" :own="custom" :parent="source" />
     </div>
     <div class="inherited-control">
       <div class="inherited-value"><slot /></div>

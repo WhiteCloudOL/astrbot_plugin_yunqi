@@ -17,6 +17,21 @@ def supported_event(event: Any) -> bool:
     return event.get_platform_name() != "webchat"
 
 
+def provider_trigger(cfg: Any) -> str:
+    """Return the extra provider prefix after AstrBot consumes host prefixes.
+
+    Args:
+        cfg: Effective host configuration for this conversation.
+
+    Returns:
+        The remaining prefix, or an empty string for unrestricted activation.
+    """
+    trigger = cfg.get("provider_settings", {}).get("wake_prefix") or ""
+    for prefix in cfg.get("wake_prefix") or ():
+        trigger = trigger.removeprefix(prefix)
+    return trigger
+
+
 def plugin_allowed(cfg: Any, name: str = PLUGIN) -> bool:
     """Match the host's waking stage and event handler registry.
 

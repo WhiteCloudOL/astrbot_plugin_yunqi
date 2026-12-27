@@ -36,7 +36,7 @@ export function useSelectPanel(detailed: () => boolean, focus: () => void) {
       width - 2 * margin,
       Math.max(r.width, detailed() ? 294 : 192),
     );
-    const limit = Math.min(352, Math.max(124, available), height - 2 * margin);
+    const limit = Math.min(352, Math.max(144, available), height - 2 * margin);
     menu.style.width = w + "px";
     menu.style.maxHeight = limit + "px";
     menu.style.left =
@@ -80,7 +80,7 @@ export function useSelectPanel(detailed: () => boolean, focus: () => void) {
     visibility?.disconnect();
     cancelAnimationFrame(frame);
     frame = 0;
-    panel.value?.hidePopover?.();
+    if (panel.value?.isConnected) panel.value.hidePopover?.();
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("focusin", outside, true);
     document.removeEventListener("scroll", layout, true);
@@ -97,7 +97,7 @@ export function useSelectPanel(detailed: () => boolean, focus: () => void) {
     host.value = button.closest("dialog[open]") ?? document.body;
     open.value = true;
     await nextTick();
-    if (!panel.value || !open.value) return;
+    if (!panel.value?.isConnected || !open.value) return;
     panel.value.showPopover?.();
     place();
     if (!open.value) return;

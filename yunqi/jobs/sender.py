@@ -84,6 +84,7 @@ class Sender:
         self.rt = manager.rt
         self.plan = plan
         self.event = event
+        self.result = event.get_result() if event is not None else None
         self.verify = verify
         self.now = now
 
@@ -127,6 +128,7 @@ class Sender:
         if self.event:
             if (
                 not supported_event(self.event)
+                or self.event.get_result() is not self.result
                 or self.event.is_stopped()
                 or self.event.get_extra("agent_stop_requested")
                 or self.event.unified_msg_origin != p.umo
@@ -381,7 +383,7 @@ class Sender:
                         )
                     else:
                         base = self.event.get_result()
-                        if base is None:
+                        if base is None or base is not self.result:
                             await self.record(i, "failed")
                             return self.incomplete()
                         result = await self.event.send(base.derive(parts))

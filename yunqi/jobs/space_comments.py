@@ -8,7 +8,6 @@ from astrbot.api import logger
 
 from ..adapters import qzone
 from ..domain.core import Problem, clock, day_bounds, digest
-from ..domain.policy import settings
 from ..services import media
 from ..services.bindings import binding
 from ..services.prompts import public_voice
@@ -32,20 +31,20 @@ def _claim(c: DB, now: int):
     work = []
     for row in rows(
         c,
-        """SELECT s.world_id FROM world_settings s JOIN binding_head h USING(world_id)
-          WHERE h.state='active' AND (json_extract(settings,'$.creative.space_read_own')=1 OR
-          json_extract(settings,'$.creative.space_read_friends')=1 OR json_array_length(settings,'$.creative.space_watch')>0
-          OR EXISTS(SELECT 1 FROM space_scan x WHERE x.world_id=s.world_id))""",
+        """SELECT s.world_id,h.epoch,json_extract(s.settings,'$.creative.space_account') AS account
+           FROM world_settings s JOIN enabled_binding h USING(world_id)
+           WHERE h.state='active' AND (account!='' OR EXISTS
+           (SELECT 1 FROM space_scan x WHERE x.world_id=s.world_id))""",
     ):
-        w = row["world_id"]
-        epoch = binding(c, w)["epoch"]
-        p = settings(c, w)[1].creative
-        stamp = _stamp(p, epoch)
-        if not p.space_account or not (
-            p.space_read_own or p.space_read_friends or p.space_watch
-        ):
+        w, epoch = row["world_id"], row["epoch"]
+        try:
+            p = media.space_settings(c, w, row["account"] or "")[1].creative
+        except Problem:
+            p = None
+        if not p or not (p.space_read_own or p.space_read_friends or p.space_watch):
             c.execute("DELETE FROM space_scan WHERE world_id=?", (w,))
             continue
+        stamp = _stamp(p, epoch)
         scan = one(c, "SELECT * FROM space_scan WHERE world_id=?", (w,))
         if not scan or scan["stamp"] != stamp:
             c.execute(
@@ -162,12 +161,13 @@ async def _scan(rt, w, epoch, p, since, stats):
 
     def check(c: DB):
         binding(c, w, epoch)
-        s, cfg = settings(c, w)
-        media.allowed(c, w, "publish")
+        s, cfg = media.space_settings(c, w)
+        media.allowed(c, w, "publish", cfg=cfg)
         if (
             rt.guard()
             or rt.model_guard()
             or cfg.creative != p
+            or s["adapter"] != target.adapter
             or "public_wall" not in cfg.features
             or s["pause_until"] > clock()
             or value(c, "SELECT paused_until FROM control") > clock()
@@ -191,7 +191,9 @@ async def _scan(rt, w, epoch, p, since, stats):
     except Problem:
         return
     profile = await rt.db.read(
-        lambda c: media.public_source(c, w, "", "", clock())["fields"]["public_voice"]
+        lambda c: media.public_source(c, w, "", "", clock(), adapter=target.adapter)[
+            "fields"
+        ]["public_voice"]
     )
     voice = (
         profile
@@ -255,7 +257,7 @@ async def _scan(rt, w, epoch, p, since, stats):
                 "space_comment",
                 {"public_voice": voice, "thread": thread},
                 epoch=epoch,
-                umo=await rt.session(w, epoch),
+                endpoint=target.adapter,
                 check=check,
             )
             text = out["text"].strip()

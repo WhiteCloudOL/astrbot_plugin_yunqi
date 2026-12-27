@@ -3,9 +3,12 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+from active_roles import create_active
+
 from yunqi.adapters.yunjian import Ticket, Yunjian
 from yunqi.domain.core import Incoming, Target, clock, digest, pack, uid
-from yunqi.services import bindings, outreach, people, preferences
+from yunqi.services import outreach, people, preferences
 from yunqi.storage.database import Database, value
 
 
@@ -15,7 +18,7 @@ def test_legacy_opt_in_is_migrated_once_and_withdrawal_retires_jobs(tmp_path):
 
     def legacy(c):
         target = Target("test", "local", "instance", "bot", "existing", "云")
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         c.execute(
             "UPDATE world_settings SET settings=?,delivery=1 WHERE world_id=?",
             (pack({"features": ["memory"]}), w),
@@ -111,13 +114,14 @@ def test_default_connection_is_enabled_and_missing_is_silent(tmp_path):
     assert adapter.probe()["status"] == "disabled" and len(calls) == 2
 
 
-def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
-    """Group replies cannot import private records, including malformed provider rows."""
+@pytest.mark.parametrize("case", ["scope", "whole_facts"])
+def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path, case):
+    """Revalidate scope and never render a partial correction or a wrongly attributed plan."""
     now = clock()
     target = Target("test", "local", "instance", "bot", "existing", "云")
 
     def seed(c):
-        bindings.create(c, target, "", "Asia/Shanghai", now)
+        create_active(c, target, "", "Asia/Shanghai", now)
         private = people.ingest(
             c,
             Incoming(
@@ -160,6 +164,8 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
         "source_session_id": "instance:GroupMessage:group",
         "group_id": "group",
     }
+    rescheduled = "原定周五去摄影展，" + "讨论行程。" * 75 + "最后改到下周一，还没去。"
+    corrected = "以为已经报名，" + "确认详情。" * 300 + "最终没有报名。"
 
     def item(ident, source):
         return {
@@ -241,6 +247,21 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
             return {"items": result}
 
         def items(self, event):
+            if case == "whole_facts":
+                return [
+                    {
+                        **item(1, private_source),
+                        "text": rescheduled,
+                        "plan_status": "pending",
+                        "target_time": {
+                            "at": 1893456000,
+                            "precision": "day",
+                            "timezone": "America/Los_Angeles",
+                        },
+                    },
+                    {**item(2, private_source), "text": corrected, "subject": "reported"},
+                    {**item(3, private_source), "text": "旧记录" * 500},
+                ]
             if self.newer and event.get_group_id():
                 return [
                     item(1, private_source),
@@ -283,8 +304,24 @@ def test_group_and_persona_recall_revalidate_only_permitted_sources(tmp_path):
                     get_group_id=lambda: scope.group,
                 )
 
+            if case == "whole_facts":
+                [match] = await adapter.recall(
+                    event(private), private, "摄影", automatic=True
+                )
+                assert match["text"] == rescheduled
+                assert (
+                    match["subject"] == "当前发言者本人"
+                    and match["plan_status"] == "pending"
+                )
+                lines = (await adapter.lookup(event(private), private, "摄影")).splitlines()
+                assert rescheduled in lines[1] and "计划中" in lines[1]
+                assert "2029-12-31（仅日期）" in lines[1] and "00:00" not in lines[1]
+                assert corrected in lines[2] and "转述" in lines[2]
+                assert "未显示" in lines[3] and "旧记录" not in lines[3]
+                return
             assert len(await adapter.recall(event(group), group, "摄影")) == 1
             assert calls[-1] == {"group_id": "group", "source_session_id": group.umo}
+            assert "其他群友自述" in await adapter.lookup(event(group), group, "摄影")
             assert not await adapter.recall(event(group), group, "摄影", automatic=True)
             assert calls[-1]["user_id"] == "one"
             assert len(await adapter.recall(event(private), private, "摄影")) == 1

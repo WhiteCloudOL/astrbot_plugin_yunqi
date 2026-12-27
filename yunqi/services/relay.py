@@ -119,7 +119,7 @@ def _resolve(
         c,
         """SELECT t.id,t.audience_id,a.group_id,t.generation
         FROM contact t JOIN audience a ON a.world_id=t.world_id AND a.id=t.audience_id
-        JOIN routed_audience d ON d.world_id=t.world_id AND d.audience_id=t.audience_id
+        JOIN enabled_audience d ON d.world_id=t.world_id AND d.audience_id=t.audience_id
         LEFT JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
         WHERE t.world_id=? AND d.epoch=? AND d.state='active' AND t.hidden=0
           AND d.platform=? AND d.adapter=? AND d.bot_account=? AND (?='' OR a.kind=?)

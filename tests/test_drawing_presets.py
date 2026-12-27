@@ -7,6 +7,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 from PIL import Image
 
 from yunqi.adapters.images import Files, Images, ImageSettings
@@ -25,7 +26,7 @@ from yunqi.domain.decisions import assess, job_row
 from yunqi.domain.policy import settings
 from yunqi.domain.settings import CreativePolicy, Profile, ScenePreset, WorldConfig
 from yunqi.jobs import background, leases
-from yunqi.services import bindings, creative, initiative, life, media, people
+from yunqi.services import creative, initiative, life, media, people
 from yunqi.services.prompts import Prompts
 from yunqi.storage import portable
 from yunqi.storage.database import Database, migrate, need
@@ -33,7 +34,7 @@ from yunqi.web import forms, operations
 
 
 def world(c, now, suffix="one"):
-    return bindings.create(
+    return create_active(
         c, Target("test", "local", "bot", suffix, suffix, "Cloud"), "", "Asia/Shanghai", now
     )
 
@@ -188,11 +189,18 @@ def test_space_cover_is_independent_and_falls_back_to_text(tmp_path, configured)
     """A completed public activity can create a cover or publish text without standalone drawing."""
     now = clock()
     with closing(migrate(tmp_path / "space.sqlite")) as c:
-        w = world(c, now)
+        target = Target("test", "aiocqhttp", "bot", "123456", "one", "Cloud")
+        w = create_active(c, target, "", "Asia/Shanghai", now)
+        assert people.ingest(
+            c,
+            Incoming(
+                target, "bot:FriendMessage:42", "42", "Visitor", "", "", uid(), now, "Hello"
+            ),
+        )
         cfg = WorldConfig(
             features=["public_wall"],
             creative=CreativePolicy(
-                auto_draw=False, auto_space=True, space_image=True, space_account="a" * 64
+                auto_draw=False, auto_space=True, space_image=True, space_account=target.key
             ),
         )
         save_config(c, w, cfg, now)
@@ -492,7 +500,7 @@ def test_model_selected_drawing_uses_verified_event_and_reserves_quota(tmp_path)
         try:
 
             def seed(c):
-                w = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                w = create_active(c, target, "", "Asia/Shanghai", now - 3600)
                 scope = people.ingest(c, inc)
                 own = work(c, w, now, "a")
                 save_config(

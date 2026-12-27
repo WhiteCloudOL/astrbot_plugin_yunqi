@@ -22,6 +22,37 @@ from ..services.conversation import Turn, stage_for
 from ..services.delivery import MANAGED, PLAN, Halt, MessagePlan, host_reason
 
 ACTIVE = "yunqi.host_first.v1"
+DELIVERY = "yunqi.delivery.v1"
+FINAL = "yunqi.host_final.v1"
+
+
+@dataclass(slots=True, repr=False)
+class _Final:
+    """Bind a completed native turn to its final chain without copying the body."""
+
+    size: int
+    fingerprint: str
+    buffered: bool
+    result: Any = None
+
+    def matches(self, body: str) -> bool:
+        """Allow a buffered preamble only when the exact final answer follows."""
+        return (self.buffered or len(body) == self.size) and digest(
+            body[-self.size :]
+        ) == self.fingerprint
+
+
+class _SubmittedText(str):
+    """Keep an optional in-process receipt out of AstrBot's extras diagnostics."""
+
+    def __repr__(self) -> str:
+        return "<submitted text>"
+
+
+def _share(event: Any, result: Any, text: str = "") -> None:
+    if result is not None and event.get_extra("yunjian.delivery.v1") is True:
+        # Without a complete receipt the host chain is only a preamble or a prefix.
+        event.set_extra(DELIVERY, (id(result), _SubmittedText(text)))
 
 
 def _stream(event: Any, cfg: dict) -> bool:
@@ -279,6 +310,35 @@ async def discard(rt: Runtime, event: Any) -> None:
 
 async def done(rt: Runtime, event: Any, run_context: Any, response: Any) -> None:
     """Capture the committed conversation leaf while the host still owns its session lock."""
+    turn = event.get_extra(TURN)
+    owner = getattr(run_context, "context", None)
+    if (
+        isinstance(turn, Turn)
+        and turn.activation == rt.activation
+        and getattr(owner, "event", None) is event
+        and getattr(getattr(owner, "agent_session", None), "runtime", None) == "astrbot"
+        and getattr(owner, "send_to_user", False)
+        and getattr(run_context, "run_end_reason", None) == "completed"
+        and getattr(response, "role", None) == "assistant"
+        and not getattr(response, "is_chunk", False)
+        and not getattr(response, "tools_call_name", None)
+    ):
+        chain = getattr(response, "result_chain", None)
+        text = (
+            "".join(item.text for item in chain.chain if isinstance(item, Plain))
+            if chain
+            else response.completion_text or ""
+        )
+        if text:
+            settings = rt.context.get_config(turn.scope.umo).get("provider_settings", {})
+            event.set_extra(
+                FINAL,
+                _Final(
+                    len(text),
+                    digest(text),
+                    bool(settings.get("buffer_intermediate_messages")),
+                ),
+            )
     p = event.get_extra(PLAN)
     if not isinstance(p, MessagePlan) or p.phase not in ("chosen", "cancelled"):
         return
@@ -289,12 +349,35 @@ async def done(rt: Runtime, event: Any, run_context: Any, response: Any) -> None
     if p.original:
         p.snapshot = await rt.delivery.history.capture(event, run_context, response)
         p.final_ready = True
+    elif p.phase == "chosen":
+        # A tool-only or media-only completion has no segmentable reply. It
+        # must not retain an outstanding plan until the long generation TTL.
+        await rt.delivery.end(p, "delegated")
 
 
 def pending(event: Any) -> bool:
-    """Never consume a tool preamble as the final response of a managed turn."""
+    """Skip tool preambles and host failures, including unsegmented native replies."""
     plan = event.get_extra(PLAN)
-    return isinstance(plan, MessagePlan) and plan.phase == "chosen" and not plan.final_ready
+    if isinstance(plan, MessagePlan) and plan.phase == "chosen" and not plan.final_ready:
+        _share(event, event.get_result())
+        return True
+    if (
+        isinstance(event.get_extra(TURN), Turn)
+        and event.get_extra("_agent_chat_model") is not None
+    ):
+        final, result = event.get_extra(FINAL), event.get_result()
+        if not final or not result:
+            _share(event, result)
+            return True
+        if final.result is not result:
+            text = "".join(part.text for part in result.chain if isinstance(part, Plain))
+            if not final.matches(text):
+                _share(event, result)
+                return True
+            # The native decorator applies its mention, prefix or segmentation
+            # to this same object before the success hook runs.
+            final.result = result
+    return False
 
 
 def _delegate(event: Any, p: MessagePlan, result: Any, cfg: dict) -> bool:
@@ -387,6 +470,7 @@ async def decorate(rt: Runtime, event: Any) -> None:
         result.chain[:] = first
         rt.delivery.handoff(p)
         event.set_extra(ACTIVE, result)
+        _share(event, result)
     except BaseException as exc:
         # A stopped or stale plan must not fall through to the host with the full reply.
         result.chain.clear()
@@ -418,6 +502,7 @@ async def resume(rt: Runtime, event: Any) -> Evidence | None:
     sender = Sender(rt.delivery, p, event=event)
     turn = event.get_extra(TURN)
     state = "unknown"
+    confirmed = ""
     try:
         if p.parts[0].kind != "voice":
             if not all(
@@ -426,6 +511,22 @@ async def resume(rt: Runtime, event: Any) -> Evidence | None:
                 if not isinstance(item, (At, Reply))
             ):
                 return Evidence("", False, True)
+            # A later decorator can mutate the original Plain in place, without
+            # changing its identity. Never resume a replaced or blocked reply.
+            header = p.parts[0]
+            actual = "".join(
+                item.text for item in header.components if isinstance(item, Plain)
+            )
+            prefix = (
+                rt.context.get_config(p.umo)
+                .get("platform_settings", {})
+                .get("reply_prefix")
+                or ""
+            )
+            expected = (header.visible, prefix + header.visible)
+            if actual not in expected and actual.removeprefix("\n") not in expected:
+                return Evidence("", False, True)
+            confirmed = actual
         elif first.chain:
             return Evidence("", False, True)
         await sender.record(0, "submitted")
@@ -448,6 +549,20 @@ async def resume(rt: Runtime, event: Any) -> Evidence | None:
         for s in sent
         for item in s.components
     )
-    return Evidence(
-        "\n\n".join(s.visible for s in sent if s.visible), image, state != "submitted"
-    )
+    text = "\n\n".join(s.visible for s in sent if s.visible)
+    if (
+        event.get_extra("yunjian.delivery.v1") is True
+        and state == "submitted"
+        and len(sent) == len(p.parts)
+        and text
+        and all(
+            part.kind != "voice"
+            and all(isinstance(item, (Plain, At, Reply)) for item in part.components)
+            for part in sent
+        )
+        and all(isinstance(item, (Plain, At, Reply)) for item in first.chain)
+        and "".join(item.text for item in first.chain if isinstance(item, Plain))
+        == confirmed
+    ):
+        _share(event, first, text)
+    return Evidence(text, image, state != "submitted")

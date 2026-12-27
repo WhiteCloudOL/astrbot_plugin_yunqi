@@ -3,18 +3,23 @@
 import asyncio
 import base64
 import io
+from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
+from active_roles import create_active, enable
 from aiocqhttp.exceptions import ActionFailed
 from PIL import Image
 
 from yunqi.adapters.images import Files, Images, ImageSettings
 from yunqi.adapters.publishing import Publisher
-from yunqi.domain.core import Incoming, Target, clock, pack, uid, zone
+from yunqi.domain import layers
+from yunqi.domain.core import Incoming, Target, clock, pack, uid, unpack, zone
+from yunqi.domain.scopes import platform_key
 from yunqi.jobs import background, space_comments
 from yunqi.services import bindings, media, people, space
-from yunqi.storage.database import Database, one
+from yunqi.storage.database import Database, migrate, one, value
 
 
 class Peer:
@@ -70,7 +75,7 @@ def test_publication_requires_reviewed_sources_and_an_exact_login(tmp_path):
         files.append(media.store_image(tmp_path, buf.getvalue()))
 
     def prepare(c):
-        w = bindings.create(c, target, "", "Asia/Shanghai", now)
+        w = create_active(c, target, "", "Asia/Shanghai", now)
         c.execute(
             "UPDATE world_settings SET delivery=0,settings=? WHERE world_id=?",
             (pack({"features": ["public_wall"]}), w),
@@ -284,7 +289,7 @@ class SpacePeer(Peer):
         return await super().call_action(action, **params)
 
     def setup(self, c):
-        w = bindings.create(c, self.target, "", "Asia/Shanghai", self.at)
+        w = create_active(c, self.target, "", "Asia/Shanghai", self.at)
         people.ingest(
             c,
             Incoming(
@@ -331,6 +336,63 @@ class SpacePeer(Peer):
             session=self.session,
             wake=asyncio.Event(),
         )
+
+
+def test_space_schedule_and_scan_follow_selected_platform(tmp_path):
+    """A migrated role stores the login, while its publishing preferences live on an adapter."""
+    now = int(datetime(2026, 12, 21, 8, tzinfo=zone("Asia/Shanghai")).timestamp())
+    first = SpacePeer().target
+    second = replace(first, adapter="second", bot_account="10002")
+    with closing(migrate(tmp_path / "routes.sqlite")) as c:
+        profile = bindings.profile_target(
+            first.host_key, first.persona_key, first.persona_name
+        )
+        w = bindings.create(c, profile, "", "Asia/Shanghai", now)
+        enable(c, w, first.adapter, second.adapter)
+        for target in (first, second):
+            people.ingest(
+                c,
+                Incoming(
+                    target,
+                    f"{target.adapter}:FriendMessage:one",
+                    "one",
+                    "访客",
+                    "",
+                    "",
+                    uid(),
+                    now,
+                    "你好",
+                ),
+            )
+        change_account = "UPDATE world_settings SET settings=? WHERE world_id=?"
+        c.execute(change_account, (pack({"creative": {"space_account": second.key}}), w))
+        layers.store(
+            c,
+            platform_key(second.adapter),
+            {
+                "features": {"public_wall": True},
+                "creative": {
+                    "space_timed": True,
+                    "space_read_own": True,
+                    "space_image": False,
+                    "space_interval": 41,
+                },
+            },
+            second.adapter,
+        )
+        space.tick(c, now)
+        scans = space_comments._claim(c, now)
+        assert len(scans) == 1 and scans[0][2].space_account == second.key
+        assert value(c, "SELECT next_at FROM space_scan") == now + 41 * 60
+        due = value(c, "SELECT due FROM space_slot")
+        space.tick(c, due)
+        job = value(c, "SELECT payload FROM background_task WHERE kind='moment'")
+        assert unpack(job)["publisher_key"] == second.key
+        c.execute(change_account, (pack({"creative": {"space_account": first.key}}), w))
+        space.tick(c, due)
+        assert value(c, "SELECT state FROM space_slot") == "cancelled"
+        assert not space_comments._claim(c, due)
+        assert not value(c, "SELECT 1 FROM space_scan")
 
 
 def test_timed_space_reserves_once_and_retries_the_same_draft(tmp_path, monkeypatch):

@@ -6,9 +6,11 @@ from contextlib import closing
 from shutil import copyfile
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Conflict, Incoming, Target, pack
-from yunqi.services import air, bindings, people
+from yunqi.domain.scopes import platform_key
+from yunqi.services import air, people
 from yunqi.services.prompts import Prompts, estimate, prune_duplicates, public_voice
 from yunqi.services.usage import normalize_usage
 from yunqi.storage.database import MIGRATIONS, Database, migrate, value
@@ -130,7 +132,7 @@ def test_cached_prompt_revisions_follow_saves_and_restore(tmp_path):
         await db.open()
         try:
             world = await db.write(
-                lambda c: bindings.create(
+                lambda c: create_active(
                     c,
                     Target("test", "demo", "bot", "account", "persona", "角色"),
                     "",
@@ -249,7 +251,7 @@ def test_prompt_upgrade_and_scoped_reset(tmp_path):
     target = Target("demo", "local", "bot", "login", "stable", "小云")
     now = 1798000000
     with closing(migrate(path, old)) as c:
-        world = bindings.create(c, target, "", "Asia/Shanghai", now)
+        world = create_active(c, target, "", "Asia/Shanghai", now)
         group = people.ingest(
             c, Incoming(target, "bot:GroupMessage:g", "one", "", "g", "", "msg", now)
         ).audience
@@ -277,5 +279,11 @@ def test_prompt_upgrade_and_scoped_reset(tmp_path):
             prompts.save(c, world, group, "air", saved["revision"], "过期草稿", now)
         other = prompts.save(c, world, group, "group_line", 0, "本群接话", now)
         prompts.reset(c, world, "", other["guard"], now)
+        explicit = prompts.preview(c, world, "group_line", group)
+        assert explicit["instructions"] == "本群接话"
+        prompts.reset(c, world, group, explicit["guard"], now)
+        inherited = prompts.preview(c, world, "air", group)
+        assert inherited["instructions"] == "群友语气"
+        prompts.reset(c, world, ["global", platform_key("bot")], inherited["guard"], now)
         for slot in ("air", "group_line"):
             assert prompts.active(c, world, group)[slot][0] == prompts.default[slot]

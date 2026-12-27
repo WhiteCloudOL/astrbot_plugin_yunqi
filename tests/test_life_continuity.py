@@ -6,6 +6,7 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Problem, Target, day_bounds, pack, zone
 from yunqi.domain.settings import (
@@ -15,7 +16,7 @@ from yunqi.domain.settings import (
     WorldConfig,
 )
 from yunqi.jobs import background
-from yunqi.services import bindings, life, planner
+from yunqi.services import life, planner
 from yunqi.storage.database import Database, migrate, value
 
 ROLE = Target("test", "local", "instance", "bot", "stable", "云")
@@ -26,7 +27,7 @@ NOW = int(datetime(2026, 1, 3, 0, 45, tzinfo=zone(TZ)).timestamp())
 def test_prerequisites_complete_before_adjacent_activities(tmp_path):
     """Existing activities can become dependants of a later-created prerequisite."""
     with closing(migrate(tmp_path / "schedule.sqlite")) as c:
-        w = bindings.create(c, ROLE, "", TZ, NOW)
+        w = create_active(c, ROLE, "", TZ, NOW)
         child = life.Event(title="装帧", start=NOW + 180, end=NOW + 300)
         second = life.event(c, w, child, NOW)
         first = life.event(
@@ -104,7 +105,7 @@ def test_one_day_plan_and_after_midnight_diary_use_role_dates(tmp_path):
         return {"text": "试了新颜色，洗好画笔。", "refs": ["e0", "e1"]}
 
     def seed(c):
-        w = bindings.create(c, ROLE, "", TZ, NOW)
+        w = create_active(c, ROLE, "", TZ, NOW)
         c.execute(
             "UPDATE world_settings SET settings=? WHERE world_id=?",
             (pack({"sleep": "00:45"}), w),
@@ -163,7 +164,7 @@ def test_one_day_plan_and_after_midnight_diary_use_role_dates(tmp_path):
 def test_daily_plan_queues_at_midnight_and_catches_up_without_contacts(tmp_path):
     """A role can plan while asleep, with no route, once per local day."""
     with closing(migrate(tmp_path / "schedule.sqlite")) as c:
-        w = bindings.create(c, ROLE, "", TZ, NOW)
+        w = create_active(c, ROLE, "", TZ, NOW)
         start, end = day_bounds(NOW, TZ)
         assert background.cycles(c, w, NOW)
         assert (
@@ -208,7 +209,7 @@ def test_regeneration_protects_manual_and_locked_events(tmp_path):
         return life._stamp(date(2026, 1, 3), h, TZ)
 
     def seed(c):
-        w = bindings.create(c, ROLE, "", TZ, NOW)
+        w = create_active(c, ROLE, "", TZ, NOW)
 
         def add(title, start, end, *, automatic=True, locked=False):
             return life.event(
@@ -387,7 +388,7 @@ def test_daily_plan_adapts_to_remaining_waking_hours(tmp_path):
         db = Database(tmp_path)
         await db.open()
         try:
-            w = await db.write(lambda c: bindings.create(c, ROLE, "", TZ, now))
+            w = await db.write(lambda c: create_active(c, ROLE, "", TZ, now))
             process = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: now)
             assert (await process.run(w, 1, "plan", {}, ""))["count"] == 2
         finally:

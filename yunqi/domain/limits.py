@@ -6,6 +6,7 @@ from datetime import date, datetime, time, timedelta
 
 from ..storage.database import DB, one, rows
 from .core import FOREVER, Row, day_bounds, digest, zone
+from .scopes import row_keys
 
 
 def period(rule: Row, now: int) -> tuple[int, int]:
@@ -28,17 +29,29 @@ def period(rule: Row, now: int) -> tuple[int, int]:
     return 0, FOREVER
 
 
+def person_key(row: Row) -> str:
+    """Keep a person's aggregate distinct from the same user on another login."""
+    return "person:" + digest(
+        row["platform"], row["adapter"], row["bot_account"], row["account_id"]
+    )
+
+
 def matches(rule: Row, req: Row) -> bool:
+    """Check a task discriminator after selecting applicable scope keys."""
     if (rule["metric"] == "injection") != (req["category"] == "injection"):
         return False
-    dim = rule["dimension"]
-    return dim in ("global", "world") or rule["selector"] == req.get(
-        {
-            "contact": "contact_id",
-            "person": "person_id",
-            "member": "contact_id",
-            "group": "audience_id",
-        }.get(dim, dim)
+    return rule["dimension"] in ("global", "person") or rule["selector"] == req.get(
+        rule["dimension"]
+    )
+
+
+def scoped_rules(c: DB, keys: list[str]) -> list[Row]:
+    """Intersect all applicable levels, independently of the active persona."""
+    terms = ",".join("?" for _ in keys)
+    return rows(
+        c,
+        f"SELECT * FROM quota_rule WHERE scope IN ({terms}) ORDER BY dimension,selector",
+        keys,
     )
 
 
@@ -71,24 +84,18 @@ def blocked(
     """Stop known exhausted calls. Provider resolution and exact reservation still run later."""
     if not modules:
         return False
-    keys = {
-        "category": "plugin",
-        "model": model,
-        "contact_id": contact["id"],
-        "person_id": contact["person_id"],
-        "audience_id": contact["audience_id"],
-    }
-    for rule in rows(
-        c,
-        """SELECT * FROM quota_rule WHERE (world_id IS NULL OR world_id=?)
-           AND cap IS NOT NULL AND metric!='injection' AND (dimension!='model' OR selector=?)""",
-        (w, model),
-    ):
+    scopes = row_keys(contact)
+    if contact.get("account_id") and len(scopes) >= 3:
+        scopes.append(person_key(contact))
+    keys = {"category": "plugin", "model": model}
+    for rule in scoped_rules(c, scopes):
+        if rule["cap"] is None or rule["mode"] == "notify":
+            continue
         if not any(matches(rule, {**keys, "module": m}) for m in modules):
             continue
         if rule["cap"] == 0 or rule["mode"] == "strict":
             return True
-        if rule["mode"] != "notify" and rule["period"] != "call":
+        if rule["period"] != "call":
             b = counter(c, rule, now)
             if b and b["used"] + b["reserved"] >= rule["cap"]:
                 return True

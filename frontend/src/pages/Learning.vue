@@ -1,9 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch, onBeforeUnmount } from "vue";
 import {
-  Check,
   Clock3,
-  Eye,
   Languages,
   MessageCircle,
   PencilLine,
@@ -11,7 +9,6 @@ import {
   Quote,
   ListRestart,
   ShieldCheck,
-  X,
 } from "@lucide/vue";
 import {
   action,
@@ -24,6 +21,7 @@ import {
   type Row,
 } from "../state";
 import { status } from "../labels";
+import ReviewButtons from "../components/ReviewButtons.vue";
 import LearningPreferences from "../components/LearningPreferences.vue";
 import AudiencePicker from "../components/AudiencePicker.vue";
 import Filter from "../components/Filter.vue";
@@ -49,6 +47,8 @@ const kind = ref<string>(
 const filter = ref<string>(
   Object.hasOwn(labels, state.args.status) ? state.args.status : "",
 );
+if ((kind.value || filter.value) && !state.args.focus && !state.args.id)
+  state.args.focus = "learning-list";
 const audience = ref("");
 const scope = ref<Row>({});
 const list = useList("phrases", () => ({
@@ -182,57 +182,41 @@ watch(
   },
 );
 </script>
+
 <template>
   <div class="stack learn">
-    <LearningPreferences @saved="refresh" />
-    <section class="card journal">
-      <header class="journal-head">
-        <div class="segmented kinds" role="group" aria-label="词条分类">
-          <button
-            type="button"
-            v-for="(title, k) in categories"
-            :key="k"
-            :class="{ active: kind === k }"
-            :aria-pressed="kind === k"
-            @click="kind = k"
-          >
-            {{ title
-            }}<small v-if="summary">{{
-              k ? summary[k] : summary.expression + summary.jargon
-            }}</small>
-          </button>
-        </div>
-        <div class="row actions">
-          <button type="button" class="secondary" @click="showPermissions">
-            <ShieldCheck />会话权限
-          </button>
-          <button
-            type="button"
-            class="primary"
-            :disabled="!!state.busy"
-            @click="edit()"
-          >
-            <Plus />新增词条
-          </button>
-        </div>
-      </header>
-      <div v-if="summary" class="facts">
-        <button
+    <LearningPreferences :pending="summary?.pending" @saved="refresh" />
+    <header id="learning-list" tabindex="-1" class="journal-head">
+      <div v-rail class="segmented kinds" role="group" aria-label="词条分类">
+        <UiButton
           type="button"
-          :aria-pressed="filter === 'pending'"
-          @click="filter = filter === 'pending' ? '' : 'pending'"
+          v-for="(title, k) in categories"
+          :key="k"
+          :class="{ active: kind === k }"
+          :aria-pressed="kind === k"
+          @click="kind = k"
         >
-          <Clock3 />待审核 <b>{{ summary.pending }}</b>
-        </button>
-        <span v-if="summary.last_seen"
-          >最近学习 {{ when(summary.last_seen) }}</span
-        >
-        <span
-          >累计参考 {{ summary.hits }} 次<HelpTip
-            label="参考次数"
-            text="按词条被选入对话参考的次数累计。实际回复是否采用，取决于当轮语境。"
-        /></span>
+          {{ title
+          }}<small v-if="summary">{{
+            k ? summary[k] : summary.expression + summary.jargon
+          }}</small>
+        </UiButton>
       </div>
+      <div class="row actions">
+        <UiButton type="button" class="secondary" @click="showPermissions">
+          <ShieldCheck />会话权限
+        </UiButton>
+        <UiButton
+          type="button"
+          class="primary"
+          :disabled="!!state.busy"
+          @click="edit()"
+        >
+          <Plus />新增词条
+        </UiButton>
+      </div>
+    </header>
+    <section class="card journal">
       <div class="queries">
         <Filter v-model="list.search" placeholder="搜索词条、释义或例句" />
         <AudiencePicker
@@ -244,7 +228,7 @@ watch(
           @change="scope = $event"
         />
         <SearchSelect v-model="filter" label="审核状态" :options="options" />
-        <button
+        <UiButton
           v-if="limited"
           type="button"
           class="link clear"
@@ -253,15 +237,30 @@ watch(
           @click="reset"
         >
           <ListRestart aria-hidden="true" /><span>清除筛选</span>
-        </button>
+        </UiButton>
       </div>
-      <div
-        v-if="available.length"
-        class="review-bar"
-        :class="{ selected: selected.length }"
-      >
+    </section>
+    <div class="review-bar" :class="{ selected: selected.length }">
+      <div class="facts" v-if="summary && !selected.length">
+        <UiButton
+          type="button"
+          :aria-pressed="filter === 'pending'"
+          @click="filter = filter === 'pending' ? '' : 'pending'"
+        >
+          <Clock3 />待审核 <b>{{ summary.pending }}</b>
+        </UiButton>
+        <span v-if="summary.last_seen"
+          >最近学习 {{ when(summary.last_seen) }}</span
+        >
+        <span
+          >累计参考 {{ summary.hits }} 次<HelpTip
+            label="参考次数"
+            text="按词条被选入对话参考的次数累计。实际回复是否采用，取决于当轮语境。"
+        /></span>
+      </div>
+      <div v-if="available.length" class="row choose">
         <label class="check">
-          <input
+          <UiInput
             type="checkbox"
             :checked="all"
             :indeterminate="!!selected.length && !all"
@@ -270,172 +269,135 @@ watch(
           />
           {{
             selected.length ? "已选 " + selected.length + " 条" : "全选待审核项"
-          }}
-        </label>
-        <div class="row wrap" v-if="selected.length">
-          <button
-            type="button"
-            class="reject"
-            :disabled="!!state.busy"
-            @click="review(selected, 'reject')"
-          >
-            <X />拒绝
-          </button>
-          <button
-            type="button"
-            class="read"
-            v-if="jargonOnly"
-            :disabled="!!state.busy"
-            @click="review(selected, 'understand')"
-          >
-            <Eye />仅理解
-          </button>
-          <button
-            type="button"
-            class="accept"
-            :disabled="!!state.busy"
-            @click="review(selected, 'accept')"
-          >
-            <Check />接受
-          </button>
-        </div>
-        <small v-if="selected.length > 100">每批 100 条，分批处理</small>
-        <HelpTip
+          }} </label
+        ><HelpTip
           v-if="!selected.length"
           label="审核操作"
           text="接受后允许在原会话中使用，置信度至少为 80%。拒绝会禁用词条。模型参考和实际使用仍需会话授权。"
         />
       </div>
-      <ul class="entries">
-        <li
-          v-for="r in list.rows"
-          :key="r.id"
-          :class="{ marked: selection.has(r.id) }"
+      <div v-if="selected.length" class="row wrap">
+        <small v-if="selected.length > 100">每批 100 条，分批处理</small>
+        <ReviewButtons
+          :jargon="jargonOnly"
+          :disabled="!!state.busy"
+          @review="review(selected, $event)"
+        />
+      </div>
+    </div>
+    <ul class="entries" v-if="list.rows.length">
+      <li
+        v-for="r in list.rows"
+        :key="r.id"
+        class="card term-card"
+        :class="{ marked: selection.has(r.id) }"
+      >
+        <header>
+          <span :class="['glyph', r.kind]">
+            <Languages v-if="r.kind === 'jargon'" /><Quote v-else />
+            {{ r.kind === "jargon" ? "黑话" : "表达" }}
+          </span>
+          <span
+            :class="[
+              'badge',
+              expired(r) ? 'quiet' : colors[r.state] || 'quiet',
+            ]"
+            >{{ expired(r) ? "已过期" : labels[r.state] }}</span
+          >
+          <span class="audience truncate" :title="r.scope_name"
+            ><MessageCircle />{{ r.scope_name }}</span
+          >
+          <UiInput
+            v-if="pending(r)"
+            type="checkbox"
+            v-model="selection"
+            :value="r.id"
+            :aria-label="'选择' + r.term"
+            :disabled="!!state.busy"
+          />
+        </header>
+        <UiButton
+          type="button"
+          class="entry"
+          :disabled="!!state.busy"
+          @click="edit(r)"
+          :title="'编辑' + r.term"
         >
-          <div class="select-slot" v-if="available.length">
-            <input
-              v-if="pending(r)"
-              type="checkbox"
-              v-model="selection"
-              :value="r.id"
-              :aria-label="'选择' + r.term"
+          <strong>{{ r.term }}</strong>
+          <span class="gloss">{{ r.meaning }}</span>
+          <span v-if="r.example" class="example"
+            ><Quote aria-hidden="true" />{{ r.example }}</span
+          >
+          <span v-if="r.triggers?.length" class="contexts">
+            <span v-for="word in r.triggers.slice(0, 4)" :key="word">{{
+              word
+            }}</span>
+            <small v-if="r.triggers.length > 4"
+              >+{{ r.triggers.length - 4 }}</small
+            >
+          </span>
+        </UiButton>
+        <div class="meta">
+          <span v-if="r.review === 'model'">模型审核</span>
+          <span v-else-if="r.review === 'human'">人工审核</span>
+          <span>{{
+            r.sources
+              ? r.sources + " 条证据"
+              : r.review === "manual"
+                ? "手动添加"
+                : "暂无证据"
+          }}</span>
+          <span v-if="r.speakers">{{ r.speakers }} 人</span>
+          <span>参考 {{ r.hits }} 次</span>
+          <span v-if="r.expires && !expired(r)"
+            >{{ when(r.expires) }} 到期</span
+          >
+        </div>
+        <footer>
+          <div class="confidence">
+            <span
+              >置信度 <b>{{ Math.round(r.confidence * 100) }}%</b></span
+            >
+            <span class="confidence-track" aria-hidden="true"
+              ><span :style="{ width: r.confidence * 100 + '%' }"
+            /></span>
+          </div>
+          <div class="row-buttons">
+            <UiButton
+              type="button"
+              class="edit"
+              :title="'编辑' + r.term"
+              :aria-label="'编辑' + r.term"
+              @click="edit(r)"
               :disabled="!!state.busy"
+            >
+              <PencilLine /><span v-if="!pending(r)">编辑</span>
+            </UiButton>
+            <ReviewButtons
+              v-if="pending(r)"
+              :jargon="r.kind === 'jargon'"
+              :disabled="!!state.busy"
+              @review="review([r], $event)"
             />
           </div>
-          <button
-            type="button"
-            class="entry"
-            :disabled="!!state.busy"
-            @click="edit(r)"
-            :aria-label="'编辑' + r.term"
-          >
-            <span
-              :class="['glyph', r.kind]"
-              :aria-label="r.kind === 'jargon' ? '黑话' : '表达'"
-              ><Languages v-if="r.kind === 'jargon'" /><Quote v-else
-            /></span>
-            <span class="content">
-              <span class="term">
-                <b>{{ r.term }}</b>
-                <span
-                  :class="[
-                    'badge',
-                    expired(r) ? 'quiet' : colors[r.state] || 'quiet',
-                  ]"
-                  >{{ expired(r) ? "已过期" : labels[r.state] }}</span
-                >
-                <small v-if="r.review === 'model'">模型审核</small>
-                <small v-else-if="r.review === 'human'">人工审核</small>
-              </span>
-              <span class="clamp gloss">{{ r.meaning }}</span>
-              <span v-if="r.triggers?.length" class="contexts">
-                <span v-for="word in r.triggers.slice(0, 4)" :key="word">{{
-                  word
-                }}</span>
-                <small v-if="r.triggers.length > 4"
-                  >+{{ r.triggers.length - 4 }}</small
-                >
-              </span>
-              <span class="meta">
-                <span><MessageCircle />{{ r.scope_name }}</span>
-                <span>{{
-                  r.sources
-                    ? r.sources + " 条证据"
-                    : r.review === "manual"
-                      ? "手动添加"
-                      : "暂无证据"
-                }}</span>
-                <span v-if="r.speakers">{{ r.speakers }} 人</span>
-                <span>参考 {{ r.hits }} 次</span>
-                <span v-if="r.expires && !expired(r)"
-                  >{{ when(r.expires) }} 到期</span
-                >
-              </span>
-            </span>
-            <span class="confidence">
-              <small>置信度</small><b>{{ Math.round(r.confidence * 100) }}%</b>
-              <span class="confidence-track" aria-hidden="true"
-                ><span :style="{ width: r.confidence * 100 + '%' }"
-              /></span>
-            </span>
-          </button>
-          <div class="row-buttons">
-            <template v-if="pending(r)">
-              <button
-                type="button"
-                class="accept"
-                :disabled="!!state.busy"
-                @click="review([r], 'accept')"
-              >
-                <Check />接受
-              </button>
-              <button
-                v-if="r.kind === 'jargon'"
-                type="button"
-                class="read"
-                :disabled="!!state.busy"
-                @click="review([r], 'understand')"
-              >
-                <Eye />仅理解
-              </button>
-              <button
-                type="button"
-                class="reject"
-                :disabled="!!state.busy"
-                @click="review([r], 'reject')"
-              >
-                <X />拒绝
-              </button>
-            </template>
-            <button
-              type="button"
-              :class="pending(r) ? 'icon' : 'edit'"
-              :disabled="!!state.busy"
-              :title="'编辑' + r.term"
-              :aria-label="'修改' + r.term"
-              @click="edit(r)"
-            >
-              <PencilLine /><template v-if="!pending(r)">编辑</template>
-            </button>
-          </div>
-        </li>
-      </ul>
-      <More
-        :list="list"
-        :empty="limited ? '没有符合筛选条件的词条' : '暂无学习记录'"
+        </footer>
+      </li>
+    </ul>
+    <More
+      :list="list"
+      :empty="limited ? '没有符合筛选条件的词条' : '暂无学习记录'"
+    >
+      <UiButton v-if="limited" class="secondary" @click="reset">
+        显示全部词条
+      </UiButton>
+      <UiButton
+        v-else-if="summary && !summary.enabled"
+        class="secondary"
+        @click="showPermissions"
       >
-        <button v-if="limited" class="secondary" @click="reset">
-          显示全部词条
-        </button>
-        <button
-          v-else-if="summary && !summary.enabled"
-          class="secondary"
-          @click="showPermissions"
-        >
-          <ShieldCheck />会话权限
-        </button>
-      </More>
-    </section>
+        <ShieldCheck />会话权限
+      </UiButton>
+    </More>
     <PhraseEditor
       v-if="editor"
       :key="
@@ -451,424 +413,454 @@ watch(
     />
   </div>
 </template>
+
 <style scoped>
+.learn:has(.save-dock.dirty) {
+  padding-bottom: 84px;
+}
 .learn {
   container: learn / inline-size;
+  gap: 16px;
+  font-variant-numeric: tabular-nums;
 }
-.journal {
+.journal-head,
+.actions,
+.facts,
+.review-bar,
+.row-buttons,
+.term-card header,
+.term-card footer,
+.glyph,
+.audience,
+.meta,
+.contexts,
+.confidence > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   min-width: 0;
 }
 .journal-head,
-.facts,
-.actions,
-.meta,
-.meta > span,
-.term,
-.contexts,
 .review-bar,
-.row-buttons,
-.row-buttons button,
-.review-bar button,
-.facts button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.term-card footer,
+.confidence > span:first-child {
+  justify-content: space-between;
 }
 .journal-head,
-.review-bar {
-  justify-content: space-between;
-  gap: 12px;
+.review-bar,
+.facts,
+.actions,
+.term-card footer,
+.contexts,
+.meta {
   flex-wrap: wrap;
+}
+.kinds {
+  outline: 1px solid var(--line);
+  outline-offset: -1px;
+  background: var(--surface);
+  border-radius: 999px;
 }
 .kinds button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  min-width: 95px;
+  min-height: 38px;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 550;
 }
 .kinds small {
-  font-variant-numeric: tabular-nums;
+  font-size: 12px;
   color: inherit;
-  font-weight: 500;
-  opacity: 0.86;
 }
-.facts {
-  color: var(--muted);
-  margin: 10px 0 14px;
-  font-size: 13px;
-  gap: 6px 18px;
-  flex-wrap: wrap;
-}
-.facts button {
-  padding: 3px 8px;
-  min-height: 30px;
-  background: var(--peach);
-  color: var(--orange);
-  border-radius: 8px;
-}
-.facts button[aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1px var(--orange);
-}
-.facts button svg {
-  width: 15px;
-  height: 15px;
+.journal {
+  display: grid;
+  gap: 14px;
+  padding: 18px 23px;
 }
 .queries {
   display: grid;
-  grid-template-columns:
-    minmax(0, 1.7fr) minmax(0, 1fr) minmax(156px, 1fr)
-    auto;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.85fr) auto;
+  gap: 12px;
   align-items: center;
+}
+.queries:not(:has(.clear)) {
+  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 0.85fr);
+}
+.queries .clear {
+  font-size: 13px;
 }
 .queries > * {
   min-width: 0;
 }
-.clear {
-  font-size: 13px;
-  justify-content: center;
+.queries :deep(.selectlike),
+.queries :deep(.filter) {
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  min-height: 42px;
+}
+.queries :deep(.filter:focus-within) {
+  border-color: var(--berry);
+}
+.queries :deep(.filter input:focus) {
+  box-shadow: none;
 }
 .review-bar {
-  margin: 14px 0 4px;
-  border-radius: 12px;
-  padding: 6px 10px;
-  background: var(--subtle);
-  font-size: 13px;
-  justify-content: flex-start;
-  gap: 6px;
+  padding: 0 5px;
+  min-height: 35px;
 }
 .review-bar.selected {
   position: sticky;
-  top: 10px;
-  z-index: 2;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--shade) 26%, transparent);
-  background: var(--soft);
-  justify-content: space-between;
+  top: calc(var(--mast-height, 74px) + 9px);
+  z-index: 8;
+  box-shadow: var(--shadow);
+  padding: 10px 14px;
+  border: 1px solid var(--berry);
+  background: var(--surface);
+  border-radius: 18px;
 }
-.review-bar label {
+.facts {
+  gap: 5px 16px;
   font-size: 13px;
-  min-height: 30px;
-}
-.entries {
-  list-style: none;
-  margin: 8px 0 0;
-  padding: 0;
-}
-.entries > li {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 17px 8px;
-  border-bottom: 1px solid var(--line);
-  transition: background 0.16s ease;
-  min-width: 0;
-}
-.entries > li:last-child {
-  border-bottom: none;
-}
-.entries > li.marked {
-  background: var(--selected);
-}
-.entries > li:focus-within {
-  background: var(--hover);
-}
-.select-slot {
-  display: flex;
-  justify-content: center;
-  flex: 0 0 20px;
-}
-.entry {
-  flex: 1;
-  min-width: 0;
-  display: grid;
-  align-items: start;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 13px;
-  text-align: left;
-  padding: 0;
-}
-.glyph {
-  background: var(--soft);
-  color: var(--accent);
-  border-radius: 13px;
-  width: 41px;
-  height: 41px;
-  display: grid;
-  place-items: center;
-}
-.glyph.jargon {
-  color: var(--ok);
-  background: var(--mint);
-}
-.glyph svg {
-  height: 20px;
-  width: 20px;
-}
-.content {
-  min-width: 0;
-  display: grid;
-  gap: 6px;
-  overflow-wrap: anywhere;
-}
-.term,
-.contexts,
-.meta {
-  flex-wrap: wrap;
-}
-.term b {
-  font-size: 16px;
-  font-weight: 650;
-  line-height: 1.55;
-}
-.term .badge {
-  font-size: 12px;
-  min-height: 23px;
-  padding: 2px 8px;
-}
-.gloss {
-  color: var(--ink);
-  line-height: 1.6;
-  font-size: 14px;
-}
-.meta,
-.contexts,
-.term small,
-.confidence small {
   color: var(--muted);
-  font-size: 12px;
 }
-.meta {
-  gap: 4px 13px;
+.facts > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
 }
-.meta > span {
-  gap: 4px;
-  max-width: 100%;
+.facts button {
+  min-height: 32px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--peach);
+  color: var(--orange);
+  font-size: 13px;
+  gap: 6px;
 }
-.meta svg {
-  height: 13px;
-  width: 13px;
-  flex: none;
+.facts button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px currentColor;
 }
-.contexts {
+.facts button svg,
+.term-card header svg,
+.row-buttons svg {
+  width: 16px;
+  height: 16px;
+}
+.choose {
   gap: 5px;
 }
-.contexts > span {
-  background: var(--subtle);
-  border-radius: 6px;
-  padding: 3px 7px;
-}
-.confidence {
-  align-self: center;
-  display: grid;
-  min-width: 67px;
-  margin-inline: 6px;
-  gap: 4px;
-  font-variant-numeric: tabular-nums;
-}
-.confidence b {
-  font-size: 15px;
-  font-weight: 600;
-}
-.confidence-track,
-.confidence-track > span {
-  display: block;
-  height: 4px;
-  background: var(--line);
-  border-radius: 5px;
-}
-.confidence-track > span {
-  background: var(--accent);
-}
-.row-buttons {
-  gap: 6px;
-  justify-content: flex-end;
-}
-.row-buttons button,
-.review-bar button {
-  padding: 7px 10px;
+.choose label {
   font-size: 13px;
-  border-radius: 9px;
-  min-height: 36px;
-  gap: 4px;
-  white-space: nowrap;
-}
-.row-buttons button svg,
-.review-bar button svg {
-  height: 15px;
-  width: 15px;
-}
-.accept {
-  color: var(--ok);
-  background: var(--mint);
-}
-.reject {
-  color: var(--red);
-  background: var(--pink);
-}
-.read {
-  color: var(--accent);
-  background: var(--soft);
-}
-.review-bar .read {
-  background: var(--surface);
-}
-.edit {
-  background: var(--subtle);
+  font-weight: 500;
   color: var(--muted);
 }
+.entries {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.term-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 22px;
+  min-width: 0;
+  transition:
+    border-color 0.2s,
+    box-shadow 0.23s;
+  scroll-margin-block: calc(var(--mast-height, 74px) + 95px) 115px;
+}
+.term-card.marked,
+.term-card:focus-within {
+  border-color: var(--berry);
+}
+.term-card.marked {
+  box-shadow: inset 0 0 0 2px var(--soft);
+}
+.term-card header {
+  gap: 8px;
+}
+.glyph,
+.term-card .badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 27px;
+  line-height: 1.45;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+.glyph.expression {
+  background: var(--soft);
+  color: var(--brand);
+}
+.glyph.jargon {
+  background: var(--lilac-bg);
+  color: var(--lilac);
+}
+.audience {
+  margin-left: auto;
+  color: var(--muted);
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.audience svg {
+  flex: none;
+}
+.term-card input {
+  margin-left: 3px;
+}
+.entry {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  white-space: normal;
+  color: var(--ink);
+  text-align: left;
+  line-height: 1.6;
+  padding: 0;
+  border-radius: 12px;
+}
+.entry strong {
+  font-size: 18px;
+  line-height: 1.48;
+  font-weight: 670;
+}
+.entry strong,
+.gloss,
+.example {
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.gloss,
+.example {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 450;
+}
+.gloss {
+  -webkit-line-clamp: 3;
+}
+.example {
+  font-size: 13px;
+  padding-left: 10px;
+  border-left: 2px solid var(--berry);
+  color: var(--muted);
+  -webkit-line-clamp: 2;
+}
+.example svg {
+  width: 13px;
+  height: 13px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.contexts {
+  gap: 6px;
+  margin-top: 3px;
+}
+.contexts > span {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  padding: 4px 10px;
+  color: var(--lilac);
+  background: var(--lilac-bg);
+  border-radius: 999px;
+  overflow-wrap: anywhere;
+}
+.contexts small,
+.meta {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+}
+.meta {
+  margin-top: auto;
+  line-height: 1.5;
+  gap: 5px 12px;
+}
+.term-card footer {
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 13px;
+}
+.confidence {
+  display: grid;
+  gap: 6px;
+  min-width: 92px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.confidence b {
+  color: var(--ink);
+  font-weight: 650;
+}
+.confidence-track {
+  height: 5px;
+  border-radius: 999px;
+  background: var(--line);
+}
+.confidence-track span {
+  display: block;
+  border-radius: inherit;
+  height: 100%;
+  background: var(--berry);
+}
+.row-buttons {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.row-buttons .edit {
+  gap: 5px;
+  min-height: 34px;
+  min-width: 34px;
+  padding: 7px 9px;
+  border-radius: 12px;
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 550;
+}
 @media (hover: hover) {
-  .entry:hover b {
-    color: var(--accent);
+  .term-card:hover {
+    border-color: color-mix(in srgb, var(--berry) 60%, var(--line));
   }
-  .row-buttons button:hover,
-  .review-bar button:hover {
-    box-shadow: inset 0 0 0 1px currentColor;
-  }
-}
-@container learn (min-width:861px) {
-  .entries:has(.accept) .row-buttons {
-    flex-basis: 191px;
-  }
-  .entries:has(.read) .row-buttons {
-    flex-basis: 274px;
+  .entry:hover strong,
+  .edit:hover {
+    color: var(--brand);
   }
 }
-@container learn (max-width:860px) {
-  .entries > li {
-    flex-wrap: wrap;
-    gap: 10px;
+@container learn (max-width:900px) {
+  .entries {
+    gap: 14px;
+  }
+  .term-card {
+    padding: 17px;
+  }
+  .term-card footer {
+    align-items: stretch;
+  }
+  .confidence {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    flex: 1 0 100%;
+  }
+  .confidence-track {
+    flex: 1;
   }
   .row-buttons {
-    flex-basis: 100%;
     margin-left: auto;
   }
-  .queries {
-    grid-template-columns: 1fr 1fr;
+  .queries .clear span {
+    display: none;
+  }
+}
+@container learn (max-width:745px) {
+  .entries {
+    grid-template-columns: 1fr;
+  }
+  .journal {
+    padding: 16px;
+  }
+  .term-card {
+    gap: 12px;
+  }
+  .journal-head .kinds button {
+    min-width: 80px;
+  }
+  .queries,
+  .queries:not(:has(.clear)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
   }
   .queries :deep(.filter) {
     grid-column: 1/-1;
   }
-  .queries {
-    position: relative;
+  .queries:has(.clear) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 33px;
   }
-  .queries:has(> .clear) :deep(.filter) {
-    margin-right: 43px;
+  .queries:has(.clear) :deep(.filter) {
+    grid-column: 1/3;
   }
-  .queries > .clear {
-    position: absolute;
-    right: 0;
-    top: 1px;
-    width: 37px;
-    height: 38px;
-    color: var(--muted);
-    background: var(--subtle);
-    border-radius: 10px;
-  }
-  .queries > .clear > span {
-    display: none;
-  }
-  .queries > .clear > svg {
-    width: 18px;
-    height: 18px;
-  }
-}
-@container learn (max-width:535px) {
-  .journal-head,
-  .actions,
-  .kinds {
-    width: 100%;
-  }
-  .kinds {
-    display: flex;
-  }
-  .kinds button,
-  .actions button {
-    flex: 1;
-    justify-content: center;
-    gap: 4px;
-    padding-inline: 6px;
-    font-size: 13px;
-  }
-  .queries {
-    gap: 8px;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .facts {
-    justify-content: space-between;
-    gap: 6px 8px;
-    margin: 8px 0;
-  }
-  .facts > span:first-of-type:not(:last-child) {
-    display: none;
-  }
-  .journal-head {
-    gap: 8px;
-  }
-  .actions button {
+  .queries .clear {
+    grid-row: 1;
+    grid-column: 3;
     min-height: 36px;
   }
+  .queries:has(.clear) :deep(.search-select):last-of-type {
+    grid-column: 2/-1;
+  }
   .review-bar {
-    margin: 8px 0 0;
-    padding-block: 4px;
+    padding-inline: 1px;
   }
-  .entries > li {
-    padding: 16px 0;
-    gap: 9px;
-  }
-  .select-slot {
-    align-self: flex-start;
-    margin-top: 4px;
-  }
-  .glyph {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-  }
-  .glyph svg {
-    width: 15px;
-    height: 15px;
-  }
-  .entry {
-    grid-template-columns: auto minmax(0, 1fr);
-    gap: 7px;
-  }
-  .confidence {
-    grid-column: 2;
-    display: flex;
-    align-items: center;
-    margin: 0;
-    gap: 7px;
-  }
-  .confidence b {
-    font-size: 12px;
-  }
-  .confidence-track {
-    width: 52px;
-  }
-  .row-buttons {
-    gap: 4px;
-  }
-  .row-buttons button,
-  .review-bar button {
-    font-size: 13px;
-    padding: 7px;
-    gap: 3px;
-    min-height: 40px;
-  }
-  .row-buttons button.icon {
-    padding: 4px;
-    width: 32px;
+  .facts {
+    gap: 5px 11px;
   }
 }
-@container learn (max-width:345px) {
+@container learn (max-width:540px) {
+  .journal-head .kinds,
+  .journal-head .actions {
+    display: flex;
+    width: 100%;
+  }
+  .journal-head .kinds button,
+  .journal-head .actions button {
+    flex: 1;
+  }
+  .journal-head .actions button {
+    min-height: 40px;
+    font-size: 14px;
+  }
+  .review-bar.selected {
+    padding: 10px;
+    gap: 8px;
+  }
+  .review-bar.selected .row.wrap {
+    margin-left: auto;
+  }
+  .facts > span:nth-child(2) {
+    order: 3;
+  }
+  .facts > span:last-child {
+    order: 2;
+  }
+  .term-card .badge,
+  .glyph {
+    padding: 5px 8px;
+  }
+  .term-card header {
+    gap: 6px;
+  }
+  .term-card .audience {
+    font-size: 12px;
+  }
   .row-buttons {
-    flex-wrap: wrap;
-    justify-content: space-between;
+    width: 100%;
+    justify-content: flex-end;
   }
-  .row-buttons button {
-    padding: 7px 5px;
+  .row-buttons .edit {
+    margin-right: auto;
   }
-  .row-buttons button:not(.icon) svg {
-    display: none;
+  .entry strong {
+    font-size: 17px;
+  }
+  .journal {
+    gap: 10px;
   }
 }
 </style>

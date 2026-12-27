@@ -1,5 +1,13 @@
 import { clone, type Row } from "./state";
 
+export const presetContacts = [
+  "private",
+  "group_open",
+  "observe",
+  "group_reply",
+  "air_model",
+];
+
 export function applyPreset(
   config: Row,
   source: Row,
@@ -28,13 +36,7 @@ export function applyPreset(
   for (const key of catalog.preset_fields) next.rules[key] = source.rules[key];
   const settings = source.contacts || source.rules?.contacts;
   if (settings) {
-    for (const key of [
-      "private",
-      "group_open",
-      "observe",
-      "group_reply",
-      "air_model",
-    ]) {
+    for (const key of presetContacts) {
       if (Object.hasOwn(settings, key))
         next.rules.contacts[key] = settings[key];
       else delete next.rules.contacts[key];

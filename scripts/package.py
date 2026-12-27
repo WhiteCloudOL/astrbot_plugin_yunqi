@@ -26,6 +26,7 @@ FILES = (
     "requirements.txt",
     "LICENSE",
     "README.md",
+    "README.webp",
     "NOTICE.md",
     "logo.png",
 )

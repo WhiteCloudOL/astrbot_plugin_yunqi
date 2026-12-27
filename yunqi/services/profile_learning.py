@@ -21,6 +21,7 @@ from ..domain.settings import Profile
 from ..storage.database import DB, audit
 from . import people
 from .air import SENSITIVE
+from .learning import Sample
 
 PERSONAL = re.compile(
     r"我(?:最|平时|最近|现在|一直|以前)?(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得|是|叫|学|工作|读|上班|在|玩|有|不太)|我(?:不|更)希望|平常我|我的(?:兴趣|爱好|工作|职业|生日|专业)|i (?:like|love|prefer|work|study|usually|enjoy|dislike|am)",
@@ -39,9 +40,7 @@ class ProfileSamples:
     """Bound short-lived evidence per verified member or group, independently of slang learning."""
 
     def __init__(self):
-        self.windows: OrderedDict[tuple, tuple[int, list[tuple[str, str]], int]] = (
-            OrderedDict()
-        )
+        self.windows: OrderedDict[tuple, tuple[int, list[Sample], int]] = OrderedDict()
 
     def clear(self, world: str = "") -> None:
         if not world:
@@ -51,9 +50,12 @@ class ProfileSamples:
                 if key[0] == world:
                     self.windows.pop(key)
 
-    def collect(
-        self, s: Scope, inc: Incoming, *, group: bool = False
-    ) -> list[tuple[str, str]]:
+    def retract(self, source: str) -> None:
+        """Remove a withdrawn line from individual and group windows."""
+        for _, samples, _ in self.windows.values():
+            samples[:] = [item for item in samples if item.fingerprint != source]
+
+    def collect(self, s: Scope, inc: Incoming, *, group: bool = False) -> list[Sample]:
         if (
             inc.command
             or inc.bot
@@ -65,12 +67,12 @@ class ProfileSamples:
         start, samples, last = self.windows.pop(key, (inc.at, [], 0))
         if inc.at - start > 1800:
             start, samples = inc.at, []
-        sample = (s.subject, inc.text[:240])
-        if sample not in samples:
+        sample = Sample(s.subject, inc.fingerprint, inc.at, inc.text[:240])
+        if not any(x.contact == sample.contact and x.text == sample.text for x in samples):
             samples.append(sample)
         samples = samples[-10:]
         enough = (
-            len(samples) >= 5 and len({member for member, _ in samples}) >= 2
+            len(samples) >= 5 and len({item.contact for item in samples}) >= 2
             if group
             else worthwhile(inc.text) or len(samples) >= 4
         )

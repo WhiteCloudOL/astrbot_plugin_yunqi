@@ -21,13 +21,18 @@ const list = computed(() =>
 );
 const value = computed(() => props.picks[props.purpose] || "");
 const inherited = computed(() => {
-  const scope = props.global ? "全局" : "角色";
+  const scope = props.global ? "全局" : props.catalog.scopeName || "本范围";
   const chain = rule.value.order as string[];
   const tables: [[string, Row, string[]], ...[string, Row, string[]][]] = [
     [scope, props.picks, chain.slice(1)],
   ];
-  if (!props.global && !props.audition)
+  if (!props.global && !props.audition) {
+    for (const parent of props.catalog.parents || []) {
+      if (parent.source !== "全局")
+        tables.push([parent.source, parent.models || {}, chain]);
+    }
     tables.push(["全局", props.catalog.defaults || {}, chain]);
+  }
   for (const [name, table, keys] of tables) {
     const k = keys.find((k) => table[k]);
     if (k) return { title: "继承" + name + modules[k], id: table[k] };
@@ -57,7 +62,11 @@ const options = computed(() => {
     disabled: p.disabled,
     description:
       p.description ||
-      (props.audition ? "本次试听" : props.global ? "全局指定" : "角色指定") +
+      (props.audition
+        ? "本次试听"
+        : props.global
+          ? "全局指定"
+          : (props.catalog.scopeName || "本范围") + "指定") +
         " · " +
         p.model,
   }));

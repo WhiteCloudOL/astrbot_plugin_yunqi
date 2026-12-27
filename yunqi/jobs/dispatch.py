@@ -24,7 +24,6 @@ from ..domain.core import (
     clock,
     digest,
     normalize,
-    pack,
     speaker_identity,
     unpack,
     zone,
@@ -168,7 +167,7 @@ class Dispatch:
         opts = unpack(j["details"])
 
         async def generate(
-            slot: str, data: Row, deadline: int = 48, *, cue: str = ""
+            slot: str, data: Row, deadline: int = 48, *, cue: str = "", voice: str = ""
         ) -> Row:
             selected = []
             if slot in ("group_line", "outreach") and ctx.allows("reference"):
@@ -194,6 +193,7 @@ class Dispatch:
                 deadline=deadline,
                 budget_until=budget_until,
                 output_hint=plan.prompt if slot in ("outreach", "group_line") else "",
+                persona=voice,
                 check=check,
             )
             if selected:
@@ -211,7 +211,12 @@ class Dispatch:
             item = await self.memory.resolve(j, "generate")
             if not item:
                 return Decision("reconfirm", action="stop")
-            return (await generate("memory_followup", item))["text"]
+            # The authorized item remains the sole source of facts. Share no
+            # contact profile, transcript, host examples or other memory here.
+            voice = persona_context(
+                ctx.config, include={"voice", "social_style", "boundaries"}, limit=400
+            )
+            return (await generate("memory_followup", item, voice=voice))["text"]
         if opts.get("approved_text"):
             return opts["approved_text"]
         fields = {
@@ -250,16 +255,20 @@ class Dispatch:
             check(c)
             activity = one(
                 c,
-                """SELECT milestone FROM life_event WHERE world_id=? AND status='ongoing'
+                """SELECT milestone FROM life_event e WHERE world_id=? AND status='ongoing'
                 AND starts_at<=? AND ends_at>? AND (visibility='public' OR (visibility='character' AND ?=0))
+                AND NOT EXISTS(SELECT 1 FROM audience_experience a WHERE a.world_id=e.world_id
+                    AND a.project_id=e.project_id AND a.contact_id=? AND a.role='declined')
                 ORDER BY starts_at DESC LIMIT 1""",
-                (j["world_id"], now, now, int(bool(j["group"]))),
+                (j["world_id"], now, now, int(bool(j["group"])), j["contact_id"]),
             )
             public = bool(j["group"])
             details = {}
             if not public:
-                details["心情"] = life.state(c, w, now)["mood"][:120]
-            if activity:
+                mood = life.state(c, w, now)["mood"][:120]
+                if mood and not forbidden(c, ctx, mood):
+                    details["心情"] = mood
+            if activity and not forbidden(c, ctx, activity["milestone"]):
                 details["当前公开活动" if public else "当前活动"] = activity["milestone"][
                     :120
                 ]
@@ -289,12 +298,17 @@ class Dispatch:
                         details["近期倾向"] = f"{routine}。近来常做，提及时别说成每天如此。"
             return details
 
-        state = await self.db.read(current_life) if kind != "group_reply" else {}
+        state = (
+            await self.db.read(current_life)
+            if kind not in ("group_reply", "care", "promise") and ctx.allows("reference")
+            else {}
+        )
         fact = {
             "topic": j["topic"],
             "角色当地": {key: val for key, val in local.items() if key != "天气"},
-            "生活状态": state,
         }
+        if state:
+            fact["生活状态"] = state
         if ctx.allows("reference"):
             recipient = {
                 "platform": j["target"].platform,
@@ -472,6 +486,10 @@ class Dispatch:
             fact.update(
                 activity=event["milestone"], status=event["status"], result=event["facts"]
             )
+            if event.get("ends_at"):
+                fact["活动结束时间"] = datetime.fromtimestamp(
+                    event["ends_at"], zone(ctx.config.timezone)
+                ).strftime("%Y-%m-%d %H:%M")
             if previous := j.get("prior"):
                 fact["previous_progress"] = previous
                 fact["continuation"] = (
@@ -505,7 +523,7 @@ class Dispatch:
                 # A scheduler's idle-contact label is not a topic from the chat.
                 fact.pop("topic")
                 if j["group"]:
-                    fact.pop("生活状态")
+                    fact.pop("生活状态", None)
         weather_focus = (
             focus
             if contextual
@@ -516,11 +534,12 @@ class Dispatch:
         if "天气" in local and local_context.WEATHER_TOPIC.search(weather_focus):
             fact["角色当地"]["天气"] = local["天气"]
         prompts = await self.db.read(
-            lambda c: self.providers.prompts.active(
-                c, w, ctx.contact["audience_id"] if j["group"] else ""
-            )
+            lambda c: self.providers.prompts.active(c, w, ctx.contact["id"])
         )
         profile = unpack(ctx.contact["profile"]) if ctx.allows("reference") else {}
+        boundaries = ctx.config.boundaries
+        if j["group"]:
+            boundaries = public_voice("", boundaries)
         if kind == "group_reply":
             window = self.air.line(jid, j["generation"])
             if not window:
@@ -533,9 +552,9 @@ class Dispatch:
                 prompts["host.proactive_purpose.group_reply"][0],
                 prompts["host.dialogue.group"][0],
                 ctx.rules.persona_style,
-                ctx.config.boundaries,
+                boundaries,
                 profile.get("group_rules"),
-                pack(profile_hints) if profile_hints else "",
+                {"群聊背景": profile_hints} if profile_hints else "",
                 window["tone"],
             ]
             contribution = {"身份范围": window.get("identity_scope", {})}
@@ -662,10 +681,12 @@ class Dispatch:
                 }[result["action"]]
         style = [
             ctx.rules.persona_style,
-            ctx.config.boundaries,
+            boundaries,
             profile.get("boundaries"),
             profile.get("attitude"),
-            pack(profile_hints) if profile_hints and not j["group"] else "",
+            {"对方资料与联系偏好": profile_hints}
+            if profile_hints and not j["group"]
+            else "",
             "从对话里选一句值得接的话，沿着其中的细节说。没有自然的落点就留空。"
             if contextual
             else "不催促回复，也不因对方沉默而责备或施压。",
@@ -677,11 +698,17 @@ class Dispatch:
             if stage:
                 style += [
                     stage.get("style") or prompts["host.relationship." + stage["tone"]][0],
-                    stage.get("initiative"),
-                    stage.get("joke"),
-                    stage.get("disclosure"),
-                    stage.get("care"),
-                    stage.get("boundary"),
+                    {
+                        label: stage[key]
+                        for key, label in (
+                            ("initiative", "主动程度"),
+                            ("joke", "玩笑分寸"),
+                            ("disclosure", "分享分寸"),
+                            ("care", "关心方式"),
+                            ("boundary", "交往边界"),
+                        )
+                        if stage.get(key)
+                    },
                 ]
             if j["address"]["name"]:
                 style.append(

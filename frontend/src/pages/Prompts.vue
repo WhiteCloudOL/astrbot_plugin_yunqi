@@ -1,13 +1,26 @@
 <script setup lang="ts">
 import HelpTip from "../components/HelpTip.vue";
 import Sheet from "../components/Sheet.vue";
+import SettingsHeading from "../components/SettingsHeading.vue";
+import Filter from "../components/Filter.vue";
 import SearchSelect from "../components/SearchSelect.vue";
-import AudiencePicker from "../components/AudiencePicker.vue";
-import { ref, computed, watch, defineAsyncComponent } from "vue";
-import { Undo2, Play, ChevronRight, RotateCcw } from "@lucide/vue";
+import SettingScope from "../components/SettingScope.vue";
+import { useModelScope } from "../modelScope";
+import { ref, computed, watch, nextTick, defineAsyncComponent } from "vue";
+import {
+  Undo2,
+  Play,
+  ChevronRight,
+  RotateCcw,
+  Library,
+  NotebookPen,
+  Braces,
+  ChevronsUpDown,
+} from "@lucide/vue";
 import DraftActions from "../components/DraftActions.vue";
 import {
   state,
+  ready,
   api,
   action,
   useDraft,
@@ -20,13 +33,27 @@ import { kinds } from "../labels";
 import Feedback from "../components/Feedback.vue";
 
 const Trial = defineAsyncComponent(() => import("../components/Trial.vue"));
-const scope = ref(""),
-  slot = ref<string>(state.args.slot || "outreach"),
+const {
+  level,
+  levels,
+  endpoint,
+  contact,
+  selected,
+  params,
+  scopeId: scope,
+  prompt,
+  scopeName,
+} = useModelScope();
+const inherited = computed(() => level.value !== "global");
+const slot = ref<string>(state.args.slot || "outreach"),
   confirming = ref(false),
   test = ref(false);
 const list = useLoad(() => api("prompts", {}, true));
 const { data, error, loading, reload } = useLoad(
-  () => api("prompt", { scope: scope.value, slot: slot.value }, true),
+  async () =>
+    selected.value
+      ? api("prompt", { ...params.value, slot: slot.value }, true)
+      : { select: true },
   () => [slot.value, scope.value],
 );
 const d = useDraft();
@@ -111,6 +138,52 @@ const fields: Record<string, string> = {
   plan_status: "跟进状态",
   event_at: "事件时间",
 };
+const query = ref("");
+const tasks = ref<HTMLElement>();
+const comparing = ref<"" | "instructions" | "inherited">("");
+const marked = ref(new Set<string>());
+const options = computed(() =>
+  [true, false].flatMap((background) =>
+    (list.data.value?.slots || [])
+      .filter((r: Row) => r.background === background)
+      .map((r: Row) => ({
+        value: r.id,
+        title: title(r),
+        group: background ? "独立任务" : "常规指令与对话",
+      })),
+  ),
+);
+const matches = computed(() => {
+  const word = query.value.trim().toLowerCase();
+  return options.value.filter((item) =>
+    (item.title + " " + item.value + " " + item.group)
+      .toLowerCase()
+      .includes(word),
+  );
+});
+watch([slot, scope, list.data], () => {
+  comparing.value = "";
+  nextTick(() => {
+    const panel = tasks.value;
+    const active = panel?.querySelector<HTMLElement>("[aria-pressed=true]");
+    if (!panel || !active) return;
+    const top = active.offsetTop;
+    if (
+      top < panel.scrollTop ||
+      top + active.offsetHeight > panel.scrollTop + panel.clientHeight
+    )
+      panel.scrollTop = Math.max(0, top - panel.clientHeight / 3);
+  });
+});
+watch(
+  () => [d.form.scope, d.form.slot, d.dirty],
+  () => {
+    if (!d.form.slot) return;
+    const id = d.form.scope + "/" + d.form.slot;
+    if (d.dirty) marked.value.add(id);
+    else marked.value.delete(id);
+  },
+);
 function reset(fresh = true) {
   const x = data.value!;
   d.open(
@@ -125,13 +198,14 @@ function reset(fresh = true) {
   );
 }
 watch(data, (x) => {
-  if (x) reset(false);
+  if (x?.slot) reset(false);
 });
 function save() {
   action(
     async () => {
-      const saved = await api("prompt_save", d.form);
-      if (slot.value === saved.slot && scope.value === saved.scope) {
+      const { scope: editing, ...values } = d.form;
+      const saved = await api("prompt_save", { ...params.value, ...values });
+      if (slot.value === saved.slot && scope.value === editing) {
         d.discard();
         data.value = saved;
       }
@@ -145,21 +219,43 @@ async function resetAll() {
   const guard = data.value.guard;
   await action(
     async () => {
-      await api("prompt_reset", { scope: scope.value, guard, confirm: true });
+      await api("prompt_reset", { ...params.value, guard, confirm: true });
       confirming.value = false;
       d.discard();
-      clearDrafts(scope.value ? "prompt/" + scope.value + "/" : "prompt/");
+      clearDrafts("prompt/" + scope.value + "/");
+      for (const k of marked.value)
+        if (k.startsWith(scope.value + "/")) marked.value.delete(k);
       reload(false);
       state.version++;
     },
-    scope.value ? "本群提示词已全部恢复继承" : "当前角色的提示词已全部恢复默认",
+    inherited.value
+      ? "当前" + scopeName.value + "提示词已恢复继承"
+      : "全局提示词已恢复默认",
   );
 }
 </script>
 <template>
-  <div class="policy-layout">
-    <section class="card stack">
-      <h2>提示词模板</h2>
+  <div class="library">
+    <section class="card scope-heading stack tight">
+      <SettingScope
+        v-model:level="level"
+        v-model:endpoint="endpoint"
+        v-model:contact="contact"
+        kind=""
+        :levels="levels"
+        :disabled="!!state.busy"
+      >
+        <HelpTip
+          label="提示词优先级"
+          text="会话未单独调整时使用平台设置，平台未调整时沿用全局。具体群成员还可沿用所在群聊的提示词。"
+        />
+      </SettingScope>
+      <small>切换任务或设置范围时会保留未保存的草稿。</small>
+    </section>
+    <section class="card stack panel">
+      <SettingsHeading :icon="Library" title="提示词模板" tone="lilac">
+        <small v-if="options.length">{{ matches.length }} 项</small>
+      </SettingsHeading>
       <Feedback
         v-if="!list.data.value"
         :loading="list.loading.value"
@@ -167,153 +263,433 @@ async function resetAll() {
         @retry="list.reload()"
       />
       <template v-else>
-        <label class="field"
-          >任务类型<SearchSelect
-            v-model="slot"
-            label="任务类型"
-            :options="
-              [true, false].flatMap((background) =>
-                list.data
-                  .value!.slots.filter((r: Row) => r.background === background)
-                  .map((r: Row) => ({
-                    value: r.id,
-                    title: title(r),
-                    group: background ? '独立任务' : '常规指令与对话',
-                  })),
-              )
-            "
-        /></label>
-        <div class="field">
-          <span
-            >生效范围<HelpTip
-              label="任务说明优先级"
-              text="群聊优先使用本群设置，未单独设置时沿用角色设置。角色默认使用内置提示词。"
-          /></span>
-          <AudiencePicker
-            kind="group"
-            v-model="scope"
-            field="audience"
-            nullable
-            placeholder="当前角色的全部会话"
-          />
-        </div>
-        <div v-if="data?.fields.length">
-          <h3>
-            可用资料<HelpTip
-              label="资料来源"
-              text="云栖按授权自动填入资料。任务说明使用普通文字即可。"
-            />
-          </h3>
-          <div class="fact wrap" v-for="k in data.fields" :key="k">
-            <code>{{ k }}</code><small>{{ fields[k] }}</small>
+        <div class="desktop stack tight">
+          <Filter v-model="query" placeholder="搜索提示词、任务…" />
+          <div class="tasks" role="group" aria-label="任务类型" ref="tasks">
+            <template v-for="(item, i) in matches" :key="item.value">
+              <h3 v-if="!i || matches[i - 1]?.group !== item.group">
+                {{ item.group }}
+              </h3>
+              <UiButton
+                :aria-pressed="slot === item.value"
+                @click="slot = item.value"
+              >
+                <span>{{ item.title }}</span>
+                <i
+                  v-if="marked.has(scope + '/' + item.value)"
+                  title="未保存"
+                  aria-label="未保存"
+                />
+                <ChevronRight v-if="slot === item.value" />
+              </UiButton>
+            </template>
+            <p v-if="!matches.length" class="fine">没有找到匹配的任务</p>
           </div>
         </div>
-        <button
-          v-if="current?.background"
-          class="link"
-          @click="go('usage', { module: slot })"
-        >
-          查看实际用量<ChevronRight />
-        </button>
+        <div class="mobile field">
+          <span>任务类型</span>
+          <SearchSelect v-model="slot" label="任务类型" :options="options" />
+        </div>
       </template>
     </section>
-    <section class="card stack">
+    <section class="card stack editor" id="prompt-editor" tabindex="-1">
       <Feedback
-        v-if="!data || d.form.slot !== slot || d.form.scope !== scope"
+        v-if="!selected"
+        :empty="prompt"
+        description="选好范围后即可查看当前生效的提示词。"
+      />
+      <Feedback
+        v-else-if="
+          !data?.slot || d.form.slot !== slot || d.form.scope !== scope
+        "
         :error="error"
         :loading="loading"
-        @retry="reload"
+        @retry="reload()"
       />
       <template v-else>
-        <div class="row between wrap">
-          <h2>{{ current ? title(current) : slot }}</h2>
-          <button
-            class="secondary"
+        <SettingsHeading
+          :icon="NotebookPen"
+          :title="current ? title(current) : slot"
+        >
+          <span class="badge" :class="{ good: !d.dirty, warm: d.dirty }">
+            {{
+              d.dirty
+                ? d.form.draft
+                  ? "有未保存的改动"
+                  : inherited
+                    ? "将沿用" + data.origin + "版本"
+                    : "将恢复内置模板"
+                : data.custom
+                  ? "已自定义"
+                  : inherited
+                    ? "沿用" + data.origin + "版本"
+                    : "使用内置提示词"
+            }}
+          </span>
+        </SettingsHeading>
+        <div class="editor-body">
+          <div class="row between wrap">
+            <div
+              class="segmented"
+              role="group"
+              aria-label="查看任务说明"
+              v-rail
+            >
+              <UiButton
+                :class="{ active: !comparing }"
+                :aria-pressed="!comparing"
+                @click="comparing = ''"
+                >任务说明</UiButton
+              >
+              <UiButton
+                :class="{ active: comparing === 'instructions' }"
+                :aria-pressed="comparing === 'instructions'"
+                @click="comparing = 'instructions'"
+                >保存版本</UiButton
+              >
+              <UiButton
+                :class="{ active: comparing === 'inherited' }"
+                :aria-pressed="comparing === 'inherited'"
+                @click="comparing = 'inherited'"
+                >{{ data.origin }}版本</UiButton
+              >
+            </div>
+            <small
+              >{{ (comparing ? data[comparing] : d.form.draft)?.length || 0 }} /
+              4000</small
+            >
+          </div>
+          <UiTextarea
+            v-if="!comparing"
+            aria-label="任务说明"
+            rows="11"
+            maxlength="4000"
+            v-model="d.form.draft"
+            :placeholder="
+              inherited ? '保存后沿用上级设置' : '保存后使用内置提示词'
+            "
+          />
+          <UiTextarea
+            v-else
+            readonly
+            rows="11"
+            :aria-label="
+              comparing === 'inherited'
+                ? data.origin + '任务说明'
+                : '已保存的任务说明'
+            "
+            :value="data[comparing]"
+          />
+          <p v-if="data.validation" class="fine">{{ data.validation }}</p>
+        </div>
+        <details class="variables" v-if="data.fields.length">
+          <summary>
+            <Braces />可用资料 · {{ data.fields.length }} 项
+            <small>由云栖自动填入</small><ChevronsUpDown />
+          </summary>
+          <p class="fine">任务说明中写清要求即可，不需要手动填入这些资料。</p>
+          <div class="references">
+            <span v-for="k in data.fields" :key="k"
+              ><code>{{ k }}</code
+              ><small>{{ fields[k] || "任务资料" }}</small></span
+            >
+          </div>
+        </details>
+        <div class="row wrap actions">
+          <UiButton
+            v-if="data.custom"
+            class="link"
+            @click="
+              d.form.draft = '';
+              comparing = '';
+            "
+            ><Undo2 />{{ inherited ? "恢复继承" : "恢复默认" }}</UiButton
+          >
+          <UiButton
+            v-if="ready && current?.background"
+            class="link"
+            @click="go('usage', { module: slot })"
+            >查看实际用量<ChevronRight
+          /></UiButton>
+          <UiButton
+            class="secondary test"
+            v-if="ready && current?.background && slot !== 'memory_followup'"
+            @click="test = true"
+            :disabled="!d.form.draft"
+            ><Play />测试模型</UiButton
+          >
+        </div>
+        <div class="reset">
+          <UiButton
+            class="link"
             type="button"
             :disabled="!!state.busy"
             @click="confirming = true"
+            ><RotateCcw />{{
+              inherited
+                ? "当前" + scopeName + "全部恢复继承"
+                : "全局全部恢复默认"
+            }}</UiButton
           >
-            <RotateCcw />{{ scope ? "本群全部恢复继承" : "全部恢复默认" }}
-          </button>
-        </div>
-        <label class="field"
-          ><span
-            >任务说明
-            <small>{{
-              data.custom
-                ? "已自定义"
-                : scope
-                  ? "继承角色设置"
-                  : "使用内置提示词"
-            }}</small></span
-          ><textarea
-            rows="12"
-            v-model="d.form.draft"
-            maxlength="4000"
-            :placeholder="scope ? '保存后沿用角色设置' : '保存后使用内置提示词'"
+          <DraftActions
+            :draft="d"
+            :revision="data.revision"
+            label="保存提示词"
+            @save="save"
+            @reset="reset()"
           />
-        </label>
-        <p v-if="data.validation" class="fine">{{ data.validation }}</p>
-        <div class="row wrap">
-          <button v-if="data.custom" class="link" @click="d.form.draft = ''">
-            <Undo2 />{{ scope ? "恢复继承" : "恢复默认" }}
-          </button>
-          <span class="grow" />
-          <button
-            class="secondary"
-            v-if="current?.background && slot !== 'memory_followup'"
-            @click="test = true"
-            :disabled="!d.form.draft"
-          >
-            <Play />测试模型
-          </button>
         </div>
-        <DraftActions
-          :draft="d"
-          :revision="data.revision"
-          label="保存提示词"
-          @save="save"
-          @reset="reset()"
-        />
       </template>
     </section>
   </div>
   <Sheet
     v-if="confirming"
-    :title="scope ? '本群全部恢复继承？' : '全部恢复默认？'"
+    :title="
+      inherited ? '当前' + scopeName + '全部恢复继承？' : '全局全部恢复默认？'
+    "
     center
     @close="confirming = false"
   >
     <p>
       {{
-        scope
-          ? "本群所有任务将沿用角色提示词。"
-          : "当前角色及其所有群聊的全部任务将使用内置提示词。"
-      }}该范围内已保存的自定义提示词和未保存的草稿都会清除。
+        inherited
+          ? "仅将所选" + scopeName + "的任务恢复为上级提示词。"
+          : "将全局提示词恢复为内置模板。"
+      }}
+      当前范围的自定义说明和未保存草稿都会清除，其他范围单独保存的提示词会保留。
     </p>
     <template #footer>
-      <button class="secondary" data-focus @click="confirming = false">
+      <UiButton class="secondary" data-focus @click="confirming = false">
         取消
-      </button>
-      <button class="primary" :disabled="!!state.busy" @click="resetAll">
-        {{ scope ? "确认恢复继承" : "确认恢复默认" }}
-      </button>
+      </UiButton>
+      <UiButton class="primary" :disabled="!!state.busy" @click="resetAll">
+        {{ inherited ? "确认恢复继承" : "确认恢复默认" }}
+      </UiButton>
     </template>
   </Sheet>
   <Trial
     v-if="test"
     :slot="slot"
-    :group="scope"
+    :group="params.contact"
+    :endpoint="params.endpoint"
     :instruction="d.form.draft"
     @close="test = false"
   />
 </template>
+
 <style scoped>
-.field small {
-  margin-left: 8px;
-  font-weight: 400;
+.scope-heading {
+  grid-column: 1 / -1;
+  padding-block: 16px;
 }
-textarea {
-  line-height: 1.7;
+.scope-heading small {
+  color: var(--muted);
+}
+.editor {
+  min-height: 30rem;
+}
+.library {
+  display: grid;
+  grid-template-columns: minmax(266px, 29%) minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+.panel {
+  position: sticky;
+  top: calc(var(--mast-height, 74px) + 16px);
+  gap: 16px;
+}
+.panel .filter {
+  width: 100%;
+  max-width: 100%;
+}
+.tasks {
+  position: relative;
+  overflow-y: auto;
+  max-height: clamp(275px, calc(100dvh - 285px), 473px);
+  padding: 2px 6px 4px 2px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 3px;
+}
+.tasks h3 {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 550;
+  padding: 10px 8px 5px;
+}
+.tasks button {
+  min-height: 38px;
+  padding: 6px 12px;
+  gap: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-radius: 15px;
+  font-size: 14px;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.tasks i {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--berry);
+  margin-left: auto;
+}
+.tasks button[aria-pressed="true"] {
+  font-weight: 650;
+  background: var(--tint);
+  color: var(--brand);
+}
+.tasks button:hover {
+  background: var(--subtle);
+  color: var(--brand);
+}
+.tasks svg {
+  flex: none;
+  width: 15px;
+}
+.editor {
+  min-width: 0;
+  container: editor/inline-size;
+}
+.editor-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.editor-body .segmented {
+  width: fit-content;
+}
+.editor-body textarea {
+  width: 100%;
+  font-size: 15px;
+  line-height: 1.9;
+  min-height: 260px;
+  padding: 15px 17px;
+  border-radius: 16px;
+  resize: vertical;
+  tab-size: 2;
+}
+.editor-body textarea[readonly] {
+  background: var(--subtle);
+}
+.editor-body small {
+  font-variant-numeric: tabular-nums;
+}
+.variables {
+  background: var(--subtle);
+  border-radius: 16px;
+  padding: 1px 15px;
+}
+.variables summary {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 600;
+  min-height: 47px;
+}
+.variables summary::-webkit-details-marker {
+  display: none;
+}
+.variables summary small {
+  font-weight: 450;
+}
+.variables summary svg {
+  width: 17px;
+  color: var(--brand);
+}
+.variables summary svg:last-child {
+  margin-left: auto;
+  color: var(--muted);
+}
+.references {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 163px), 1fr));
+  padding: 12px 0 16px;
+}
+.references span {
+  display: grid;
+  gap: 4px;
+  padding: 10px 13px;
+  border-radius: 13px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.references code {
+  color: var(--lilac);
+  font-size: 13px;
+}
+.references small {
+  font-size: 13px;
+}
+.test {
+  margin-left: auto;
+}
+.actions:empty {
+  display: none;
+}
+.reset {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  row-gap: 9px;
+}
+.reset > .link {
+  color: var(--muted);
+  font-size: 13px;
+}
+.reset .callout {
+  width: 100%;
+}
+.mobile {
+  display: none;
+}
+@media (max-width: 1040px), (max-height: 675px) {
+  .library {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .panel {
+    position: static;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .panel .setting-title {
+    grid-column: 1/-1;
+  }
+  .desktop {
+    display: none;
+  }
+  .mobile {
+    display: grid;
+  }
+}
+@media (max-width: 600px) {
+  .panel {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+}
+@container editor (max-width:455px) {
+  .segmented button {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+  .variables summary small {
+    display: none;
+  }
+  .editor-body textarea {
+    font-size: 14px;
+    padding: 10px 12px;
+  }
 }
 </style>

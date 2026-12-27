@@ -481,7 +481,7 @@ def advance(c: DB, now: int) -> list[tuple[str, str]]:
     finished = []
     for r in rows(
         c,
-        """SELECT e.* FROM life_event e JOIN binding_head h ON e.world_id=h.world_id
+        """SELECT e.* FROM life_event e JOIN enabled_binding h ON e.world_id=h.world_id
           WHERE next_tick<=? AND next_tick IS NOT NULL AND h.state='active'
           ORDER BY next_tick,e.starts_at,e.id LIMIT 32""",
         (now,),

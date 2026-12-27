@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 
 from ..storage.database import DB, need, one, rows, value
-from .core import Problem, Row, day_bounds, digest, normalize, unpack, zone
+from .core import Problem, Row, day_bounds, digest, mentions_topic, normalize, unpack, zone
 from .limits import blocked
 from .policy import Access, access, allowed_time, relation, settings
 
@@ -69,6 +69,7 @@ REASONS = {
     "consent": "本人更新了许可",
     "revoked": "已撤回相关授权",
     "reconfirm": "旧授权已失效，需要本人在原私聊重新确认",
+    "platform_off": "当前角色未在此平台启用",
     "eligible": "当前条件允许联系",
     "simulation": "旧版记录，未发送",
     "generated": "已准备好文案，等待最后检查",
@@ -251,7 +252,7 @@ class ContactIntensity:
                 personal = unpack(ctx.contact["profile"]).get("interest", [])
                 if len(ctx.windows) > 1 and "topics" in unpack(ctx.contact["overrides"]):
                     personal = [*personal, *ctx.rules.topics]
-                if any(normalize(term) in vocabulary for term in personal):
+                if any(mentions_topic(vocabulary, term) for term in personal):
                     return None
         return Decision("low_familiarity", action="stop", source="当前会话关系")
 
@@ -549,7 +550,7 @@ def interest(c: DB, ctx: Access, project: str | None, vocabulary: str) -> tuple[
         else None
     )
     words = (*unpack(t["profile"]).get("interest", []), *ctx.rules.topics)
-    matches = any(normalize(word) in vocabulary for word in words)
+    matches = any(mentions_topic(vocabulary, word) for word in words)
     return (role or "") if role == "declined" or ctx.allows("relation") else "", matches
 
 
@@ -585,7 +586,7 @@ def prior_progress(c: DB, ctx: Access, event: Row) -> Row | None:
         return None
     text = normalize(previous["activity"] + " " + previous["result"])
     if forbidden(c, ctx, text) or any(
-        rule.topics and not any(normalize(term) in text for term in rule.topics)
+        rule.topics and not any(mentions_topic(text, term) for term in rule.topics)
         for rule in ctx.windows
     ):
         return None
@@ -606,7 +607,7 @@ def share_gate(
     if role == "declined":
         return Decision("declined", action="stop")
     if forbidden(c, ctx, vocabulary + " " + event["facts"]) or any(
-        rule.topics and not any(normalize(word) in vocabulary for word in rule.topics)
+        rule.topics and not any(mentions_topic(vocabulary, word) for word in rule.topics)
         for rule in ctx.windows
     ):
         return Decision("topic", action="stop")
@@ -649,7 +650,7 @@ def share_gate(
             stage["contact"] == "never"
             or (
                 stage["topics"]
-                and not any(normalize(word) in vocabulary for word in stage["topics"])
+                and not any(mentions_topic(vocabulary, word) for word in stage["topics"])
             )
             or (stage["contact"] == "shared" and not shared)
         ):
@@ -814,6 +815,8 @@ def assess(
     if not ctx.settings["delivery"]:
         return Decision("delivery_off", action="stop", source="主动消息")
     t = ctx.contact
+    if not t["platform_enabled"]:
+        return Decision("platform_off", action="stop", source="平台与人设")
     group = t["kind"] == "group"
     if group and value(
         c,
@@ -942,7 +945,7 @@ def assess(
             return Decision("asset", now + 900, source="等待自主绘图")
     for rule in ctx.windows:
         if any(normalize(x) in topic for x in rule.blocked) or (
-            rule.topics and not any(normalize(x) in topic for x in rule.topics)
+            rule.topics and not any(mentions_topic(topic, x) for x in rule.topics)
         ):
             return Decision("topic", now + 3600, source="话题限制")
     if any(normalize(x) in topic for x in unpack(t["profile"]).get("avoidance", [])):

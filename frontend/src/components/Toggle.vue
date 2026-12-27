@@ -3,7 +3,7 @@ const value = defineModel<boolean>({ required: true });
 defineProps<{ label: string; disabled?: boolean }>();
 </script>
 <template>
-  <button
+  <UiButton
     type="button"
     class="toggle"
     role="switch"
@@ -13,5 +13,5 @@ defineProps<{ label: string; disabled?: boolean }>();
     @click="value = !value"
   >
     <span />
-  </button>
+  </UiButton>
 </template>

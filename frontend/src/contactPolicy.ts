@@ -33,17 +33,48 @@ export function capabilities(kind?: string) {
 export const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 
-// A draft keeps its original parent snapshot, so a concurrent defaults change
-// cannot turn unchanged inherited values into contact overrides on save.
-export function contactRules(form: Row) {
+// A contact receives resolved limits and the exact set of categories it owns.
+export function contactDraft(p: Row) {
+  return {
+    base: p.inherited,
+    pinned: Object.keys(p.rules).filter(
+      (k) => k !== "per_kind" || !p.kind_pins,
+    ),
+    kindPins: p.kind_pins,
+    rules: { ...p.inherited, ...p.rules },
+  };
+}
+
+// Compare with the original parent so an unrelated edit never pins a newer inherited limit.
+export function contactRuleChanges(form: Row, original: Row) {
   const rules: Row = {};
+  let kindPins: string[] | undefined;
   for (const [key, value] of Object.entries(form.rules || {})) {
-    if (
-      key === "contacts" ||
-      (!form.pinned.includes(key) && same(value, form.base[key]))
-    )
-      continue;
-    rules[key] = value;
+    if (key === "per_kind" && form.kindPins) {
+      const current = form.rules.per_kind;
+      const parent = form.base.per_kind;
+      kindPins = [
+        ...new Set<string>([
+          ...form.kindPins,
+          ...Object.keys({ ...parent, ...current }).filter(
+            (k) => parent[k] !== current[k],
+          ),
+        ]),
+      ].sort();
+      if (kindPins.length) rules[key] = current;
+    } else if (
+      key !== "contacts" &&
+      (form.pinned.includes(key) || !same(value, form.base[key]))
+    ) {
+      rules[key] = value;
+    }
   }
-  return rules;
+  const names = Object.keys(rules);
+  if (
+    names.length === Object.keys(original.rules).length &&
+    names.every((k) => same(rules[k], original.rules[k])) &&
+    same(kindPins, original.kind_pins ?? undefined)
+  )
+    return;
+  return { rules, kind_pins: kindPins };
 }

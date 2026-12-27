@@ -5,11 +5,13 @@ from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from types import SimpleNamespace
 
+from active_roles import create_active
+
 from yunqi.domain.core import Target, clock, pack, zone
 from yunqi.domain.policy import calendar_window
 from yunqi.domain.regions import cities
 from yunqi.domain.settings import Rules, WorldConfig
-from yunqi.services import bindings, local_context
+from yunqi.services import local_context
 from yunqi.storage.database import Database
 
 
@@ -68,7 +70,7 @@ def test_weather_uses_only_opted_in_city_centers_and_expires(tmp_path, monkeypat
     def seed(c):
         for name, city in (("A", "330100"), ("B", "330100"), ("C", "110000")):
             target = Target("test", "local", "instance", "bot", name, name)
-            w = bindings.create(c, target, "", "Asia/Shanghai", now)
+            w = create_active(c, target, "", "Asia/Shanghai", now)
             c.execute(
                 "UPDATE world_settings SET settings=? WHERE world_id=?",
                 (pack({"weather_city": city}), w),

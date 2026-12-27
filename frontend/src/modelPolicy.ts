@@ -18,10 +18,19 @@ export function modelPolicy(
   const rule = catalog.rules[purpose];
   const chain: string[] = rule?.order || [];
   const layers: [string, Row, ModelPolicy][] = [
-    [global ? "全局" : "角色", picks, policy],
+    [global ? "全局" : catalog.scopeName || "本范围", picks, policy],
   ];
-  if (!global)
+  if (!global) {
+    for (const parent of catalog.parents || []) {
+      if (parent.source !== "全局")
+        layers.push([
+          parent.source,
+          parent.models || {},
+          parent.model_policy || {},
+        ]);
+    }
     layers.push(["全局", catalog.defaults || {}, catalog.default_policy || {}]);
+  }
 
   let primary = "";
   let attempts: number | undefined;

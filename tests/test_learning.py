@@ -6,11 +6,12 @@ from dataclasses import replace
 from shutil import copyfile
 
 import pytest
+from active_roles import create_active
 
 from yunqi.domain.core import Conflict, Incoming, Problem, Target, clock, pack, uid
 from yunqi.domain.outputs import parse
 from yunqi.domain.policy import access
-from yunqi.services import bindings, conversation, learning, lexicon, people
+from yunqi.services import conversation, learning, lexicon, people
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import MIGRATIONS, Database, migrate, value
 from yunqi.web import views
@@ -38,7 +39,7 @@ def test_upgrade_keeps_rejected_senses_blocked(tmp_path):
             copyfile(sql, old / sql.name)
     path = tmp_path / "yunqi.sqlite"
     with closing(migrate(path, old)) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", now - 120)
         # Seed only the old identity rows. The current conversation hook needs
         # the primary-user view added after this fixture's schema version.
         s = people.ingest(
@@ -73,7 +74,7 @@ def test_group_switches_and_withdrawal_keep_manual_entries(tmp_path):
     """Filter learned senses before disambiguation and retain authored group rules."""
     now = clock()
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", now - 120)
         s = people.ingest(
             c,
             Incoming(
@@ -147,7 +148,7 @@ def test_qq_group_wake_collects_only_clean_self_mentions_and_expires_idle_text(t
     now = clock()
     target = replace(TARGET, platform="aiocqhttp", bot_account="987654")
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, target, "", "Asia/Shanghai", now - 120)
+        w = create_active(c, target, "", "Asia/Shanghai", now - 120)
         learner = learning.Learning(None, None)
         inc = Incoming(
             target,
@@ -180,7 +181,7 @@ def test_review_is_atomic_and_changes_immediately_affect_recall(tmp_path):
     """Reject stale bulk edits and remove corrected or expired words from a hot cache."""
     now = clock()
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now - 120)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", now - 120)
         s, inc = _ingest(c, "今晚画稿能开窑吗", now)
 
         def phrase(meaning, cue):
@@ -239,7 +240,7 @@ def test_negative_context_overrides_literal_style_triggers_and_jargon_exclusions
     """A negated success must not prompt celebration, even with a literal match."""
     now = clock()
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
-        w = bindings.create(c, TARGET, "", "Asia/Shanghai", now)
+        w = create_active(c, TARGET, "", "Asia/Shanghai", now)
         s, _ = _ingest(c, "开窑成功了", now)
         ctx = access(c, w, s.subject, now)
         for kind, term, meaning, avoid in (
@@ -275,7 +276,7 @@ def test_learning_is_scoped_and_never_overwrites_a_human_decision(tmp_path, auto
         now = clock()
         try:
             w = await db.write(
-                lambda c: bindings.create(c, TARGET, "", "Asia/Shanghai", now - 200)
+                lambda c: create_active(c, TARGET, "", "Asia/Shanghai", now - 200)
             )
             if automatic:
                 await db.write(
@@ -368,6 +369,8 @@ def test_learning_is_scoped_and_never_overwrites_a_human_decision(tmp_path, auto
                 lambda c: views.library(c, w, "phrases", views.ListQuery())
             )
             assert result["summary"]["pending"] == (0 if automatic else 2)
+            assert result["summary"]["pending_expression"] == int(not automatic)
+            assert result["summary"]["pending_jargon"] == int(not automatic)
             states = {r["kind"]: r["state"] for r in result["items"]}
             assert states == (
                 {"expression": "disabled", "jargon": "use"}
@@ -375,6 +378,26 @@ def test_learning_is_scoped_and_never_overwrites_a_human_decision(tmp_path, auto
                 else {"expression": "pending", "jargon": "pending"}
             )
             assert "宣布今天" not in pack(result)
+
+            # A source withdrawal invalidates auto-derived candidates, preserving human decisions.
+            def check_withdrawal(c):
+                c.execute("SAVEPOINT check_source")
+                if not automatic:
+                    c.execute("UPDATE phrase SET expires_at=? WHERE kind='jargon'", (now,))
+                    cfg = access(c, w, scope.subject, now).config
+                    counts = lexicon.summary(c, w, cfg, now)
+                    assert counts["pending_expression"] == counts["pending"] == 1
+                    assert counts["pending_jargon"] == 0
+                conversation.retract(c, (entries[0].fingerprint,))
+                remaining = [
+                    tuple(row) for row in c.execute("SELECT kind,state FROM phrase")
+                ]
+                assert remaining == ([("expression", "disabled")] if automatic else [])
+                # Exercise the separate consent revocation against the same original rows.
+                c.execute("ROLLBACK TO check_source")
+                c.execute("RELEASE check_source")
+
+            await db.write(check_withdrawal)
             await db.write(
                 lambda c: people.consent(c, w, scope.subject, "learn", False, now)
             )

@@ -15,7 +15,7 @@ const caption = computed(
 );
 </script>
 <template>
-  <button
+  <UiButton
     :class="['restore-value', { group }]"
     type="button"
     :disabled="disabled"
@@ -24,7 +24,7 @@ const caption = computed(
     @click.stop.prevent="emit('reset')"
   >
     <RotateCcw aria-hidden="true" /><span v-if="group">{{ label }}</span>
-  </button>
+  </UiButton>
 </template>
 <style scoped>
 .restore-value {

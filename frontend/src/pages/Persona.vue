@@ -2,6 +2,17 @@
 import { computed, ref, watch } from "vue";
 import {
   Plus,
+  IdCard,
+  Heart,
+  Leaf,
+  MessagesSquare,
+  CloudSun,
+  CakeSlice,
+  MapPin,
+  Moon,
+  CalendarRange,
+  BookHeart,
+  Drama,
   ChevronRight,
   CalendarDays,
   PencilLine,
@@ -10,6 +21,8 @@ import {
 } from "@lucide/vue";
 import { useWorld } from "../world";
 import { current, state, go, worldTitle, clone, type Row } from "../state";
+import DayBand from "../ui/DayBand.vue";
+import RoleAvatar from "../components/RoleAvatar.vue";
 import RegionPicker from "../components/RegionPicker.vue";
 import HelpTip from "../components/HelpTip.vue";
 import Feedback from "../components/Feedback.vue";
@@ -33,7 +46,14 @@ const {
 const tab = ref(
   ["stages", "templates"].includes(state.args.focus)
     ? "stages"
-    : ["anchors", "plan-settings"].includes(state.args.focus)
+    : [
+          "anchors",
+          "plan-settings",
+          "hours",
+          "persona-sleep",
+          "persona-wake",
+          "fixed-items",
+        ].includes(state.args.focus)
       ? "anchors"
       : "profile",
 );
@@ -48,7 +68,6 @@ const groups = {
   living: profileSections.living.keys,
   weather: ["calendar_mode", "weather_city"],
   expression: profileSections.expression.keys,
-  context: ["chat_life_context", "chat_preference_context", "persona_hint"],
   hours: ["sleep", "wake"],
   routine: [
     "travel_minutes",
@@ -62,6 +81,40 @@ const groups = {
   templates: ["templates"],
 };
 type Group = keyof typeof groups;
+const sections = [
+  { key: "profile", title: profileSections.profile.title, icon: IdCard },
+  { key: "traits", title: profileSections.traits.title, icon: Heart },
+  { key: "living", title: profileSections.living.title, icon: Leaf },
+  {
+    key: "expression",
+    title: profileSections.expression.title,
+    icon: MessagesSquare,
+  },
+  { key: "weather", title: "日历与天气", icon: CloudSun },
+] as const;
+const selected = ref<(typeof sections)[number]["key"]>(
+  sections.find(
+    ({ key }) =>
+      key === state.args.focus ||
+      groups[key].some((field) => "persona-" + field === state.args.focus),
+  )?.key || "profile",
+);
+const changedGroups = computed(() => {
+  const source = draft.original.config;
+  if (!source || !c.value) return new Set<Group>();
+  return new Set(
+    (Object.keys(groups) as Group[]).filter((name) =>
+      groups[name].some(
+        (k) => JSON.stringify(c.value[k]) !== JSON.stringify(source[k]),
+      ),
+    ),
+  );
+});
+const groupsByTab = {
+  profile: sections.map((s) => s.key),
+  anchors: ["hours", "routine", "anchors"],
+  stages: ["stages", "templates"],
+} as const;
 const collections: Record<string, string> = {
   anchors: "固定事项",
   stages: "关系阶段",
@@ -134,80 +187,94 @@ watch(c, () => {
     :error="error"
     @retry="reload()"
   />
-  <section v-else class="card stack narrow persona">
-    <div class="row between wrap">
-      <h2>{{ worldTitle(current) }}</h2>
-      <div class="row wrap">
-        <button
+  <section v-else class="stack persona">
+    <header class="card profile-head">
+      <div class="row profile-title">
+        <RoleAvatar
+          :label="worldTitle(current)"
+          :account="current?.avatar_key"
+        />
+        <div class="grow">
+          <h2>{{ c.label || worldTitle(current) }}</h2>
+          <div class="row wrap identity-tags">
+            <span v-if="c.birthday"><CakeSlice />{{ c.birthday }}</span>
+            <span v-if="c.home"><MapPin />{{ c.home }}</span>
+            <span><Clock3 />{{ c.timezone }}</span>
+          </div>
+        </div>
+      </div>
+      <div class="row profile-actions">
+        <UiButton
           class="secondary"
           :disabled="current?.state !== 'active' || !!state.busy"
           @click="importing = true"
         >
           <Sparkles />从人设生成
-        </button>
-        <button class="link" @click="go('binding')">
-          平台接入<ChevronRight />
-        </button>
+        </UiButton>
+        <UiButton class="link" @click="go('binding')"
+          >平台接入<ChevronRight
+        /></UiButton>
       </div>
-    </div>
-    <div class="segmented sections" role="group" aria-label="角色档案">
-      <button
+    </header>
+    <div v-rail class="segmented sections" role="group" aria-label="角色档案">
+      <UiButton
         v-for="(name, k) in tabs"
         :key="k"
         :class="{ active: tab === k }"
         :aria-pressed="tab === k"
         @click="tab = k"
       >
-        {{ name }}
-      </button>
+        {{ name
+        }}<i
+          v-if="groupsByTab[k].some((group) => changedGroups.has(group))"
+          class="changed"
+          aria-label="已改动"
+        />
+      </UiButton>
     </div>
-    <div v-show="tab === 'profile'" class="stack">
-      <section class="stack tight unit">
-        <div class="row between">
-          <h3>对话与表达</h3>
-          <ResetButton
-            group
-            label="恢复默认"
-            :disabled="!changed('context')"
-            @reset="restore('context')"
-          />
+    <div v-show="tab === 'profile'" class="profile-content">
+      <nav class="card profile-groups" aria-label="基础档案分组">
+        <div v-rail class="chapter-list">
+          <UiButton
+            v-for="s of sections"
+            :key="s.key"
+            :class="{ active: selected === s.key }"
+            :aria-pressed="selected === s.key"
+            @click="selected = s.key"
+          >
+            <component :is="s.icon" />
+            {{ s.title }}
+            <i
+              class="changed"
+              aria-label="已改动"
+              v-if="changedGroups.has(s.key)"
+            />
+          </UiButton>
+          <UiButton
+            class="link context-jump"
+            @click="go('privacy', { focus: 'feature-chat_life_context' })"
+            ><Sparkles />对话与表达</UiButton
+          >
         </div>
-        <PersonaField
-          v-bind="profile"
-          name="chat_life_context"
-          title="自动参考日程与生活状态"
-          kind="toggle"
-          help="闲聊时参考当前时间、日程和生活状态。群聊仅使用可公开的角色活动。"
-        />
-        <PersonaField
-          v-bind="profile"
-          name="chat_preference_context"
-          title="自动参考兴趣与喜好"
-          kind="toggle"
-          help="让角色结合自己的兴趣、喜好及生活习惯自然交流。"
-        />
-        <PersonaField
-          v-bind="profile"
-          name="persona_hint"
-          title="优化角色表达"
-          kind="toggle"
-          help="结合性格、语气、社交风格和场景示例调整表达。"
-        />
-        <button class="link" @click="go('privacy', { level: 'world' })">
-          角色能力与互动预设<ChevronRight />
-        </button>
-      </section>
+      </nav>
       <section
         v-for="(section, name) in profileSections"
         :key="name"
-        class="stack tight unit"
+        :id="name"
+        v-show="name === selected"
+        tabindex="-1"
+        class="stack card tight unit"
       >
         <div class="row between">
-          <h3>{{ section.title }}</h3>
+          <h3 class="row">
+            <component :is="sections.find((s) => s.key === name)?.icon" />{{
+              section.title
+            }}
+          </h3>
           <ResetButton
             group
             label="恢复默认"
-            :title="'恢复' + section.title + '默认设置'"
+            :title="section.title + ' · 恢复默认设置'"
             :disabled="!changed(name)"
             @reset="restore(name)"
           />
@@ -215,6 +282,8 @@ watch(c, () => {
         <div class="fields expanded">
           <PersonaField
             v-for="key in section.keys"
+            :id="'persona-' + key"
+            tabindex="-1"
             :key="key"
             v-bind="profile"
             v-bind:class="{ span: profileFields[key].span }"
@@ -230,13 +299,18 @@ watch(c, () => {
           />
         </div>
       </section>
-      <section class="stack tight unit">
+      <section
+        v-show="selected === 'weather'"
+        class="card stack tight unit"
+        id="weather"
+        tabindex="-1"
+      >
         <div class="row between">
-          <h3>日历与天气</h3>
+          <h3 class="row"><CloudSun />日历与天气</h3>
           <ResetButton
             group
             label="恢复默认"
-            title="恢复日历和天气的默认设置"
+            title="日历与天气 · 恢复默认设置"
             :disabled="!changed('weather')"
             @reset="restore('weather')"
           />
@@ -273,11 +347,20 @@ watch(c, () => {
         />
       </section>
     </div>
-    <div v-if="tab === 'anchors'" class="stack" id="anchors" tabindex="-1">
-      <section class="stack tight unit">
+    <div
+      v-if="tab === 'anchors'"
+      class="schedule-settings"
+      id="anchors"
+      tabindex="-1"
+    >
+      <section
+        class="card stack tight unit sleep-hours"
+        id="hours"
+        tabindex="-1"
+      >
         <div class="row between">
-          <h3>
-            日常作息<HelpTip
+          <h3 class="row">
+            <Moon />日常作息<HelpTip
               label="作息时区"
               :text="
                 '按角色时区 ' + c.timezone + ' 规划，结束时间较早时按次日处理。'
@@ -292,14 +375,24 @@ watch(c, () => {
             @reset="restore('hours')"
           />
         </div>
+        <DayBand
+          title="休息"
+          :labels="['休息时间', '起床时间']"
+          v-model:start="c.sleep"
+          v-model:end="c.wake"
+        />
         <div class="fields">
           <PersonaField
+            :id="'persona-sleep'"
+            tabindex="-1"
             v-bind="profile"
             name="sleep"
             title="休息时间"
             kind="time"
           />
           <PersonaField
+            :id="'persona-wake'"
+            tabindex="-1"
             v-bind="profile"
             name="wake"
             title="起床时间"
@@ -307,13 +400,13 @@ watch(c, () => {
           />
         </div>
       </section>
-      <section class="stack tight unit" id="plan-settings" tabindex="-1">
+      <section class="card stack tight unit" id="plan-settings" tabindex="-1">
         <div class="row between">
-          <h3>自动规划</h3>
+          <h3 class="row"><CalendarRange />自动规划</h3>
           <ResetButton
             group
             label="恢复默认"
-            title="恢复自动规划默认设置"
+            title="自动规划 · 恢复默认设置"
             :disabled="!changed('routine')"
             @reset="restore('routine')"
           />
@@ -357,16 +450,16 @@ watch(c, () => {
           help="根据角色的清醒时段决定日常活动的疏密程度。"
           :options="{ relaxed: '舒缓', balanced: '均衡', full: '充实' }"
         />
-        <button
+        <UiButton
           class="link"
           @click="go('privacy', { focus: 'feature-planner' })"
         >
           管理自动规划与日记<ChevronRight />
-        </button>
+        </UiButton>
       </section>
-      <section class="stack tight unit">
+      <section class="card stack tight unit" id="fixed-items" tabindex="-1">
         <div class="row between wrap">
-          <h3>固定事项 · {{ c.anchors.length }}</h3>
+          <h3 class="row"><CalendarDays />固定事项 · {{ c.anchors.length }}</h3>
           <div class="row">
             <ResetButton
               group
@@ -375,16 +468,19 @@ watch(c, () => {
               :disabled="!changed('anchors')"
               @reset="restore('anchors')"
             />
-            <button
+            <UiButton
               class="secondary"
               :disabled="c.anchors.length >= 36"
               @click="details?.open('anchors')"
             >
               <Plus />添加事项
-            </button>
+            </UiButton>
           </div>
         </div>
-        <button
+        <p v-if="!c.anchors.length" class="empty-hours">
+          在这里添加上课、通勤等每周重复的安排。
+        </p>
+        <UiButton
           v-for="(a, i) in c.anchors"
           :key="i"
           class="item"
@@ -403,14 +499,14 @@ watch(c, () => {
             }}{{ a.end }}</span
           >
           <PencilLine />
-        </button>
+        </UiButton>
       </section>
     </div>
-    <div v-if="tab === 'stages'" class="stack">
-      <section id="stages" class="stack tight unit" tabindex="-1">
+    <div v-if="tab === 'stages'" class="stage-settings">
+      <section id="stages" class="card stack tight unit" tabindex="-1">
         <div class="row between wrap">
-          <h3>
-            关系阶段<HelpTip
+          <h3 class="row">
+            <BookHeart />关系阶段<HelpTip
               label="关系阶段说明"
               text="熟悉、信任和共同经历决定关系分值。调整阶段边界时会同步更新相邻范围。"
             />
@@ -430,7 +526,7 @@ watch(c, () => {
             :style="{ flexGrow: s.end - s.start + 1 }"
           />
         </div>
-        <button
+        <UiButton
           v-for="(s, i) in c.stages"
           :key="s.key"
           class="item stage"
@@ -444,19 +540,19 @@ watch(c, () => {
             }}</small>
           </span>
           <PencilLine />
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           class="secondary"
           @click="details?.open('stages')"
           :disabled="c.stages.length >= 20 || c.stages.at(-1).start >= 100"
         >
           <Plus />拆分最后一个阶段
-        </button>
+        </UiButton>
       </section>
-      <section id="templates" class="stack tight unit" tabindex="-1">
+      <section id="templates" class="card stack tight unit" tabindex="-1">
         <div class="row between wrap">
-          <h3>
-            关系预设<HelpTip
+          <h3 class="row">
+            <Drama />关系预设<HelpTip
               label="关系预设说明"
               text="在用户与群聊的关系页选择预设，应用熟悉、信任和共同经历的初始值。"
             />
@@ -469,16 +565,16 @@ watch(c, () => {
               :disabled="!changed('templates')"
               @reset="restore('templates')"
             />
-            <button
+            <UiButton
               class="secondary"
               :disabled="Object.keys(c.templates).length >= 24"
               @click="details?.open('templates')"
             >
               <Plus />添加预设
-            </button>
+            </UiButton>
           </div>
         </div>
-        <button
+        <UiButton
           class="item"
           v-for="(t, k) in c.templates"
           :key="k"
@@ -492,7 +588,7 @@ watch(c, () => {
             >
           </span>
           <PencilLine />
-        </button>
+        </UiButton>
       </section>
     </div>
     <p role="alert" class="danger-text" v-if="invalid">{{ invalid }}</p>
@@ -529,36 +625,296 @@ watch(c, () => {
           confirm === "stages"
             ? "将当前关系阶段替换为默认阶段。"
             : "将清空当前自定义的" + collections[confirm] + "。"
-        }}保存角色设置后生效。
+        }}保存角色档案后生效。
       </p>
       <template #footer>
-        <button class="secondary" @click="confirm = undefined">取消</button>
-        <button class="destructive" @click="restore(confirm)">
+        <UiButton class="secondary" @click="confirm = undefined">取消</UiButton>
+        <UiButton class="destructive" @click="restore(confirm)">
           恢复到草稿
-        </button>
+        </UiButton>
       </template>
     </Sheet>
   </section>
 </template>
 <style scoped>
 .persona {
+  gap: var(--gap);
   container: persona / inline-size;
 }
-.sections {
+.profile-head {
   display: flex;
-  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 19px var(--pad);
+  background: linear-gradient(
+    102deg,
+    color-mix(in srgb, var(--tint) 76%, var(--surface)),
+    var(--surface) 68%,
+    color-mix(in srgb, var(--cream) 36%, var(--surface))
+  );
+}
+.profile-head .profile-title {
+  flex: 1;
+  gap: 15px;
+  min-width: min(270px, 100%);
+}
+.profile-title .avatar {
+  width: 62px;
+  height: 62px;
+  border: 3px solid var(--surface);
+  box-shadow: 0 3px 9px #95134c10;
+}
+.profile-title h2 {
+  font-size: 21px;
+  line-height: 1.35;
+}
+.identity-tags {
+  gap: 4px 12px;
+  margin-top: 5px;
+  color: var(--muted);
+}
+.identity-tags span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.identity-tags svg {
+  width: 15px;
+  height: 15px;
+  color: var(--brand);
+}
+.sections {
+  align-self: center;
+  display: flex;
+  width: min(100%, 615px);
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 58%, var(--subtle));
   gap: 4px;
+  padding: 5px;
+  --paint: var(--tint);
 }
 .sections button {
   flex: 1;
+  padding-block: 9px;
   white-space: nowrap;
+  gap: 6px;
 }
-.unit + .unit {
-  border-top: 1px solid var(--line);
-  padding-top: 20px;
+.sections.ui-rail[data-marked]::before {
+  box-shadow: none;
 }
-.unit.stack.tight {
-  gap: 12px;
+.changed {
+  background: var(--brand);
+  border-radius: 50%;
+  width: 6px;
+  height: 6px;
+  flex: none;
+}
+.profile-content {
+  display: grid;
+  grid-template-columns: clamp(208px, 23%, 255px) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--gap);
+}
+.profile-groups {
+  position: sticky;
+  top: calc(var(--mast-height) + 14px);
+  padding: 14px;
+}
+.chapter-list {
+  display: grid;
+  gap: 6px;
+  --paint: var(--tint);
+  --rail-shadow: none;
+}
+.chapter-list button {
+  color: var(--muted);
+  padding: 12px 15px;
+  border-radius: 999px;
+  gap: 11px;
+  justify-content: flex-start;
+  min-height: 45px;
+  text-align: left;
+}
+.chapter-list button:hover {
+  background: var(--subtle);
+  color: var(--brand);
+}
+.chapter-list button.active {
+  color: var(--brand);
+  font-weight: 650;
+}
+.chapter-list .changed {
+  margin-left: auto;
+}
+.schedule-settings,
+.stage-settings {
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+#plan-settings {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+}
+#fixed-items {
+  grid-row: 2;
+  grid-column: 1;
+}
+.empty-hours {
+  font-size: 13px;
+  text-align: center;
+  padding: 22px 16px;
+  background: var(--subtle);
+  border-radius: 16px;
+  color: var(--muted);
+}
+.unit.tight.stack {
+  gap: 17px;
+  animation: ui-arrive 0.29s var(--ease-smooth);
+}
+.unit h3 {
+  font-size: 17px;
+  gap: 8px;
+}
+.unit h3 > .lucide {
+  color: var(--brand);
+  width: 19px;
+  height: 19px;
+}
+.unit > .row:first-child {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.unit .fields {
+  gap: 18px;
+}
+.unit > .link {
+  margin-left: auto;
+}
+.unit .persona-field {
+  border-radius: 12px;
+}
+.unit:focus {
+  outline: none;
+}
+.chapter-list .context-jump {
+  color: var(--brand);
+}
+.profile-head .profile-actions {
+  gap: 14px;
+}
+.unit:focus-visible,
+.persona-field:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 4px;
+}
+@container persona (width < 900px) {
+  .schedule-settings,
+  .stage-settings {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  #plan-settings,
+  #fixed-items {
+    grid-column: 1;
+    grid-row: auto;
+  }
+  .profile-content {
+    grid-template-columns: 190px minmax(0, 1fr);
+  }
+  .profile-groups {
+    padding: 12px;
+  }
+  .chapter-list button {
+    padding-inline: 11px;
+  }
+}
+@container persona (width < 740px) {
+  .profile-content {
+    grid-template-columns: 1fr;
+  }
+  .chapter-list {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .profile-groups {
+    padding: 7px;
+    position: static;
+  }
+  .chapter-list button {
+    justify-content: center;
+    min-height: 36px;
+    font-size: 13px;
+    padding: 6px 3px;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .chapter-list button svg {
+    width: 15px;
+    height: 15px;
+  }
+  .chapter-list .changed {
+    margin: 0;
+  }
+}
+@container persona (width < 565px) {
+  .profile-head {
+    padding: 16px;
+    gap: 12px;
+  }
+  .profile-title .avatar {
+    width: 53px;
+    height: 53px;
+  }
+  .profile-head .profile-actions {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .profile-head .profile-actions button {
+    font-size: 13px;
+    min-height: 36px;
+    padding: 6px 13px;
+  }
+  .unit.tight.stack {
+    gap: 15px;
+  }
+  .unit .fields {
+    gap: 14px;
+  }
+  .unit h3 {
+    font-size: 16px;
+  }
+  .unit > .row:first-child {
+    padding-bottom: 11px;
+  }
+  .profile-title h2 {
+    font-size: 19px;
+  }
+}
+@container persona (width < 413px) {
+  .chapter-list button {
+    font-size: 12px;
+    gap: 4px;
+  }
+  .chapter-list button svg {
+    display: none;
+  }
+  .sections button {
+    min-height: 35px;
+  }
+  .sections {
+    padding: 3px;
+    gap: 1px;
+  }
+  .profile-title .avatar {
+    width: 47px;
+    height: 47px;
+  }
 }
 .span {
   grid-column: 1/-1;

@@ -19,6 +19,7 @@ const matches = computed(() =>
         worldTitle(w),
         w.persona_name,
         w.channels?.map((c) => c.adapter).join(" "),
+        w.enabled_platforms?.join(" "),
         w.platform,
         w.account,
         w.group_key,
@@ -38,7 +39,7 @@ const matches = computed(() =>
       v-if="state.worlds.length > 3"
     />
     <div>
-      <button
+      <UiButton
         v-for="w in matches.slice(0, limit)"
         :key="w.id"
         :aria-pressed="modelValue === w.id"
@@ -52,7 +53,7 @@ const matches = computed(() =>
             >{{ w.group_key ? "独立群聊 · " : ""
             }}{{
               w.state === "active"
-                ? (w.channels?.length || 0) +
+                ? (w.enabled_platforms?.length ?? w.channels?.length ?? 0) +
                   " 个平台 · " +
                   (w.sessions || 0) +
                   " 个会话"
@@ -61,17 +62,17 @@ const matches = computed(() =>
           >
         </div>
         <Check v-if="w.id === modelValue" />
-      </button>
+      </UiButton>
       <Feedback
         v-if="!matches.length"
         :empty="q ? '未找到匹配的角色' : '暂无可用人设'"
-      /><button
+      /><UiButton
         class="link full"
         v-if="matches.length > limit"
         @click="limit += 16"
       >
         显示更多角色
-      </button>
+      </UiButton>
     </div>
   </section>
 </template>

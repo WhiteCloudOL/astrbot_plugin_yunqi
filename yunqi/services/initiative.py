@@ -4,7 +4,16 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from ..domain.core import Problem, Row, digest, normalize, pack, unpack, zone
+from ..domain.core import (
+    Problem,
+    Row,
+    digest,
+    mentions_topic,
+    normalize,
+    pack,
+    unpack,
+    zone,
+)
 from ..domain.decisions import (
     Decision,
     assess,
@@ -17,22 +26,22 @@ from ..domain.decisions import (
     proactive_enabled,
     subjects,
 )
-from ..domain.policy import SUPPORTED_CONTACTS, access, settings
+from ..domain.policy import ENABLED_CONTACTS, access, settings
 from ..storage.database import DB, one, rows, value
-from . import life, outreach
+from . import life, outreach, platforms
 
 
 def willing(c: DB, w: str, now: int) -> list[str]:
     """Bound the shortlist to existing, purpose-specific permissions, never all accounts."""
     recipients = rows(
         c,
-        f"""SELECT t.id,t.last_out,pa.weight FROM {SUPPORTED_CONTACTS} t
+        f"""SELECT t.id,t.last_out,pa.weight FROM {ENABLED_CONTACTS} t
       JOIN audience a ON a.world_id=t.world_id AND a.id=t.audience_id
-      JOIN primary_access pa ON pa.world_id=t.world_id AND pa.contact_id=t.id
-      LEFT JOIN primary_policy pp ON pp.world_id=t.world_id
+      JOIN conversation_layers cl ON cl.world_id=t.world_id AND cl.audience_id=t.audience_id
+           JOIN primary_access pa ON pa.world_id=t.world_id AND pa.contact_id=t.id
       WHERE t.world_id=? AND t.hidden=0 AND a.kind='private' AND t.generation>0 AND pa.weight>0
-      AND (pa.is_primary=0 OR coalesce(pp.proactive,1)=1)
-      ORDER BY pa.weight DESC,t.last_out,t.id LIMIT 128""",
+      AND (pa.is_primary=0 OR pa.proactive=1)
+      ORDER BY cl.delivery DESC,pa.weight DESC,t.last_out,t.id LIMIT 128""",
         (w,),
     )
     enabled = []
@@ -46,17 +55,21 @@ def willing(c: DB, w: str, now: int) -> list[str]:
         if len(enabled) == 32:
             break
     recipients = enabled
-    _, cfg = settings(c, w)
     groups = rows(
         c,
-        f"""SELECT t.id FROM {SUPPORTED_CONTACTS} t
-        LEFT JOIN policy p ON p.world_id=t.world_id AND p.audience_id=t.audience_id
-          AND p.person_id IS NULL AND p.action='group_open' AND (p.expires_at IS NULL OR p.expires_at>?)
-        WHERE t.world_id=? AND t.person_id IS NULL AND t.hidden=0 AND t.generation>0
-        AND coalesce(p.effect='allow',?) ORDER BY t.last_out,t.id LIMIT 12""",
-        (now, w, cfg.rules.contacts.get("group_open", False)),
+        f"""SELECT t.id FROM {ENABLED_CONTACTS} t
+        JOIN conversation_layers cl ON cl.world_id=t.world_id AND cl.audience_id=t.audience_id
+         WHERE t.world_id=? AND t.person_id IS NULL AND t.hidden=0 AND t.generation>0
+         ORDER BY cl.delivery DESC,t.last_out,t.id LIMIT 128""",
+        (w,),
     )
-    return [i["id"] for i in recipients + groups]
+    group_ids = []
+    for t in groups:
+        if access(c, w, t["id"], now).allows("group_open"):
+            group_ids.append(t["id"])
+        if len(group_ids) == 12:
+            break
+    return [i["id"] for i in recipients] + group_ids
 
 
 def eligible_plan(c: DB, w: str, now: int) -> bool:
@@ -66,7 +79,7 @@ def eligible_plan(c: DB, w: str, now: int) -> bool:
         c,
         "SELECT json_extract(settings,'$.auto_plan') FROM install_preferences ORDER BY revision DESC LIMIT 1",
     )
-    return "planner" in cfg.features and enabled != 0
+    return "planner" in cfg.features and enabled != 0 and platforms.enabled(c, w)
 
 
 def _choose(
@@ -112,6 +125,8 @@ def _choose(
             ctx = access(c, w, ident, now)
         except Problem:
             continue
+        if not ctx.settings["delivery"]:
+            continue
         t = ctx.contact
         group = t["kind"] == "group"
         if group and event["visibility"] != "public":
@@ -123,7 +138,7 @@ def _choose(
         ):
             continue
         if forbidden(c, ctx, haystack + " " + event["facts"]) or any(
-            rule.topics and not any(normalize(x) in haystack for x in rule.topics)
+            rule.topics and not any(mentions_topic(haystack, x) for x in rule.topics)
             for rule in ctx.windows
         ):
             continue
@@ -202,7 +217,7 @@ def _choose(
             if stage.get("contact") == "never":
                 continue
             if stage.get("topics") and not any(
-                normalize(x) in haystack for x in stage["topics"]
+                mentions_topic(haystack, x) for x in stage["topics"]
             ):
                 continue
             continuation = bool(experience or prior)
@@ -428,11 +443,11 @@ def consider(c: DB, now: int) -> list[tuple[str, str, str]]:
     results = []
     pending = rows(
         c,
-        """SELECT i.*,e.status,e.project_id,e.detail,e.visibility,e.milestone,e.revision,e.facts,e.ends_at,h.epoch,s.delivery
+        """SELECT i.*,e.status,e.project_id,e.detail,e.visibility,e.milestone,e.revision,e.facts,e.ends_at,h.epoch,s.world_id IS NOT NULL AS delivery
          FROM share_intent i JOIN life_event e ON i.world_id=e.world_id AND i.event_id=e.id
          JOIN binding_head h ON i.world_id=h.world_id AND h.state='active'
-         JOIN world_settings s ON i.world_id=s.world_id
-         WHERE i.next_at IS NOT NULL AND i.next_at<=? ORDER BY i.next_at LIMIT 4""",
+         LEFT JOIN dispatch_enabled s ON i.world_id=s.world_id
+         WHERE EXISTS(SELECT 1 FROM platform_enabled x WHERE x.world_id=i.world_id) AND i.next_at IS NOT NULL AND i.next_at<=? ORDER BY i.next_at LIMIT 4""",
         (now,),
     )
     # After a short outage prefer a single significant update over a backlog.
@@ -460,11 +475,13 @@ def consider(c: DB, now: int) -> list[tuple[str, str, str]]:
 
 def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
     """Consider each eligible conversation independently in the same cycle."""
-    stored, cfg = settings(c, w)
-    if not stored["delivery"]:
+    _, cfg = settings(c, w)
+    if not value(c, "SELECT 1 FROM dispatch_enabled WHERE world_id=?", (w,)):
         return []
     epoch = value(
-        c, "SELECT epoch FROM binding_head WHERE world_id=? AND state='active'", (w,)
+        c,
+        "SELECT epoch FROM binding_head h WHERE world_id=? AND state='active' AND EXISTS(SELECT 1 FROM platform_enabled x WHERE x.world_id=h.world_id)",
+        (w,),
     )
     if not epoch:
         return []
@@ -516,7 +533,7 @@ def _nominate(
            AND NOT EXISTS(SELECT 1 FROM candidate k
                WHERE k.world_id=e.world_id AND k.event_id=e.id)
            AND NOT EXISTS(SELECT 1 FROM share_intent i WHERE i.world_id=e.world_id
-               AND i.event_id=e.id AND i.reason IN ('delivery_off','binding_changed'))
+               AND i.event_id=e.id AND i.reason IN ('delivery_off','binding_changed','platform_off'))
            ORDER BY json_extract(e.detail,'$.importance') DESC,
                abs(e.ends_at-?),e.id LIMIT 6""",
         (w, group, now - 12 * 3600, now + 12 * 3600, now),
@@ -574,6 +591,8 @@ def _nominate(
         try:
             ctx = access(c, w, ident, now)
         except Problem:
+            continue
+        if not ctx.settings["delivery"]:
             continue
         t = ctx.contact
         group = t["kind"] == "group"
@@ -647,7 +666,7 @@ def _nominate(
                 and not forbidden(c, ctx, word)
                 and all(
                     not rule.topics
-                    or any(normalize(x) in normalize(word) for x in rule.topics)
+                    or any(mentions_topic(normalize(word), x) for x in rule.topics)
                     for rule in ctx.windows
                 )
             ),

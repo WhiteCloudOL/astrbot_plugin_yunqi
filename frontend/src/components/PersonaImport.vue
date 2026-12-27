@@ -1,8 +1,18 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { Check, Sparkles } from "@lucide/vue";
-import { action, api, clone, current, notice, state, type Row } from "../state";
+import { computed, ref, onBeforeUnmount } from "vue";
+import { Check, Sparkles, Square } from "@lucide/vue";
+import {
+  action,
+  api,
+  clone,
+  current,
+  notice,
+  state,
+  message,
+  type Row,
+} from "../state";
 import Sheet from "./Sheet.vue";
+import PersonaModelPicker from "./PersonaModelPicker.vue";
 import Tags from "./Tags.vue";
 import HelpTip from "./HelpTip.vue";
 import ResetButton from "./ResetButton.vue";
@@ -14,8 +24,16 @@ const props = defineProps<{
   profile?: Row;
   preference?: string;
   defaults?: Row;
+  catalog?: Row;
+  initialProvider?: string;
+  stageBooks?: boolean;
 }>();
-const emit = defineEmits<{ close: []; apply: [values: Row]; imported: [] }>();
+const emit = defineEmits<{
+  close: [];
+  apply: [values: Row];
+  staged: [items: Row[]];
+  imported: [];
+}>();
 type ProfileItem = {
   key: string;
   value: string;
@@ -69,6 +87,11 @@ const routineTimes = ref<RoutineTime[]>([]);
 const anchors = ref<RoutineAnchor[]>([]);
 const existingAnchors = computed<AnchorItem[]>(
   () => props.profile?.anchors || [],
+);
+const provider = ref(props.initialProvider || "");
+const picker = ref<InstanceType<typeof PersonaModelPicker>>();
+const canGenerate = computed(
+  () => !!picker.value?.ready && !state.busy && !state.host.model_guard,
 );
 const preference = ref(props.preference || "");
 const preferenceChanged = computed(
@@ -141,12 +164,74 @@ const invalid = computed(() =>
       ),
 );
 
+const reviewValues = computed(() =>
+  JSON.stringify([
+    profileItems.value,
+    routineTimes.value,
+    anchors.value,
+    books.value,
+  ]),
+);
+const originalReview = ref("");
+const replacing = ref(false);
+const requestId = ref("");
+const elapsed = ref(0);
+const cancelling = ref(false);
+let tick = 0;
+async function cancel() {
+  const id = requestId.value;
+  if (!id || cancelling.value) return;
+  cancelling.value = true;
+  try {
+    const response = await api("persona_cancel", { id });
+    if (!response.cancelled && requestId.value === id) cancelling.value = false;
+  } catch (e) {
+    if (requestId.value === id) {
+      state.alert = message(e);
+      cancelling.value = false;
+    }
+  }
+}
+onBeforeUnmount(() => {
+  window.clearInterval(tick);
+  if (requestId.value) void cancel();
+});
 function generate() {
+  if (!canGenerate.value) return;
+  if (
+    result.value &&
+    !replacing.value &&
+    originalReview.value !== reviewValues.value
+  ) {
+    replacing.value = true;
+    return;
+  }
+  replacing.value = false;
   action(async () => {
-    const response = await api("persona_generate", {
-      kind: props.kind,
-      preference: profileMode.value ? preference.value : props.preference,
-    });
+    const started = Date.now();
+    requestId.value =
+      started.toString(36) + "-" + Math.random().toString(36).slice(2);
+    elapsed.value = 0;
+    tick = window.setInterval(() => {
+      elapsed.value = Math.floor((Date.now() - started) / 1000);
+    }, 1000);
+    let response: Row;
+    try {
+      response = await api("persona_generate", {
+        kind: props.kind,
+        provider: provider.value,
+        request_id: requestId.value,
+        preference: profileMode.value ? preference.value : props.preference,
+      });
+    } finally {
+      requestId.value = "";
+      cancelling.value = false;
+      window.clearInterval(tick);
+    }
+    if (response.cancelled) {
+      notice("已停止生成，原有内容已保留");
+      return;
+    }
     if (profileMode.value) {
       profileItems.value = Object.keys(profileFields)
         .filter(
@@ -197,6 +282,7 @@ function generate() {
         selected: true,
       }));
     }
+    originalReview.value = reviewValues.value;
     result.value = response;
   });
 }
@@ -239,6 +325,12 @@ function apply() {
         always,
         category,
       }));
+    if (props.stageBooks) {
+      emit("staged", items);
+      emit("close");
+      notice("已加入世界书草稿，最后一步保存后启用");
+      return;
+    }
     const response = await api("persona_book_import", { items, confirm: true });
     notice(
       `已导入并启用 ${response.imported} 条${response.skipped ? `，跳过 ${response.skipped} 条重复` : ""}`,
@@ -255,6 +347,12 @@ function apply() {
     center
     @close="emit('close')"
   >
+    <PersonaModelPicker
+      ref="picker"
+      v-model="provider"
+      :kind="kind"
+      :catalog="catalog"
+    />
     <section v-if="profileMode" class="stack tight preference">
       <div class="row between">
         <h3>
@@ -269,8 +367,9 @@ function apply() {
           @reset="preference = defaults.profile_preference"
         />
       </div>
-      <textarea
+      <UiTextarea
         v-model="preference"
+        :disabled="!!state.busy"
         maxlength="600"
         rows="4"
         aria-label="档案生成偏好"
@@ -280,7 +379,7 @@ function apply() {
       <div class="source-note">
         <Sparkles />
         <p>
-          将当前 AstrBot 人设交给后台模型整理为{{
+          根据当前 AstrBot 人设整理{{
             profileMode ? "基础档案、作息与固定事项" : "世界书条目"
           }}草稿，生成会消耗模型额度。
         </p>
@@ -289,11 +388,16 @@ function apply() {
         后台模型已暂停，请在设置中启用后再生成。
       </p>
     </template>
-    <template v-else>
+    <section v-else class="stack" :inert="!!state.busy">
       <div class="row between wrap muted">
-        <small v-if="result.selection">{{
-          result.selection.title || result.selection.model
-        }}</small>
+        <small v-if="result.selection" class="draft-provider"
+          >草稿来自
+          {{
+            result.selection.title ||
+            result.selection.id ||
+            result.selection.model
+          }}<template v-if="result.fallback"> · 备选模型</template></small
+        >
         <small>{{ selectedCount }} 项已选</small>
       </div>
       <p
@@ -306,7 +410,11 @@ function apply() {
         已有内容默认不选。将选中的内容加入档案草稿，保存后生效。
       </p>
       <p class="callout" v-else-if="!profileMode && books.length">
-        逐条编辑或取消勾选。导入后新条目默认启用，已有条目保持原状态。
+        逐条编辑或取消勾选。{{
+          stageBooks
+            ? "最后一步保存后启用选中条目。"
+            : "导入后新条目默认启用，已有条目保持原状态。"
+        }}
       </p>
       <small v-if="result.skipped"
         >已跳过 {{ result.skipped }} 条重复内容。</small
@@ -338,7 +446,7 @@ function apply() {
             class="preview-item stack tight"
           >
             <label class="check"
-              ><input type="checkbox" v-model="r.selected" />{{
+              ><UiInput type="checkbox" v-model="r.selected" />{{
                 profileFields[r.key].title
               }}</label
             >
@@ -346,13 +454,13 @@ function apply() {
               <summary>查看当前内容</summary>
               <p>{{ r.old }}</p>
             </details>
-            <input
+            <UiInput
               v-if="profileFields[r.key].kind !== 'long'"
               v-model="r.value"
               maxlength="120"
               :aria-label="profileFields[r.key].title"
             />
-            <textarea
+            <UiTextarea
               v-else
               v-model="r.value"
               maxlength="600"
@@ -372,14 +480,14 @@ function apply() {
         >
           <div class="row between">
             <label class="check"
-              ><input type="checkbox" v-model="r.selected" />{{
+              ><UiInput type="checkbox" v-model="r.selected" />{{
                 r.title
               }}</label
             >
             <HelpTip v-if="r.evidence" label="人设依据" :text="r.evidence" />
           </div>
           <div class="row between">
-            <input type="time" v-model="r.value" :aria-label="r.title" /><small
+            <UiDate type="time" v-model="r.value" :aria-label="r.title" /><small
               v-if="r.old"
               >当前 {{ r.old }}</small
             >
@@ -392,11 +500,15 @@ function apply() {
         >
           <div class="row between">
             <label class="check"
-              ><input type="checkbox" v-model="r.selected" />固定事项
+              ><UiInput type="checkbox" v-model="r.selected" />固定事项
               {{ i + 1 }}</label
             ><HelpTip v-if="r.evidence" label="人设依据" :text="r.evidence" />
           </div>
-          <input v-model.trim="r.title" maxlength="120" aria-label="事项名称" />
+          <UiInput
+            v-model.trim="r.title"
+            maxlength="120"
+            aria-label="事项名称"
+          />
           <TimeWindowEditor
             mode="hours"
             v-model:start="r.start"
@@ -404,7 +516,7 @@ function apply() {
             v-model:days="r.days"
             :tz="profile?.timezone"
           />
-          <input
+          <UiInput
             v-model.trim="r.location"
             maxlength="120"
             aria-label="事项地点"
@@ -425,12 +537,12 @@ function apply() {
           class="preview-item stack tight"
         >
           <div class="row">
-            <input
+            <UiInput
               type="checkbox"
               v-model="r.selected"
               :aria-label="'选择 ' + r.title"
             />
-            <input
+            <UiInput
               class="grow"
               v-model.trim="r.title"
               maxlength="120"
@@ -442,17 +554,17 @@ function apply() {
               >{{ bookCategories[r.category] }}</span
             >
           </div>
-          <textarea
+          <UiTextarea
             v-model="r.body"
             rows="4"
             maxlength="1500"
             :aria-label="r.title + '正文'"
           />
-          <label class="field"
-            >触发词<Tags v-model="r.keywords" :label="r.title + '触发词'"
-          /></label>
+          <div class="field">
+            触发词<Tags v-model="r.keywords" :label="r.title + '触发词'" />
+          </div>
           <label class="check"
-            ><input type="checkbox" v-model="r.always" />无需关键词</label
+            ><UiInput type="checkbox" v-model="r.always" />无需关键词</label
           >
         </section>
       </template>
@@ -463,54 +575,131 @@ function apply() {
             : "请填写已选条目的标题、正文和触发条件，触发词最多 8 个。"
         }}
       </p>
-    </template>
+    </section>
     <template #footer>
-      <button class="secondary" :disabled="!!state.busy" @click="emit('close')">
-        取消
-      </button>
-      <button
-        v-if="profileMode && !result && preferenceChanged"
-        class="secondary"
-        :disabled="!!state.busy"
-        @click="
-          emit('apply', { profile_preference: preference.trim() });
-          emit('close');
-        "
+      <div class="row generate-wait" v-if="requestId">
+        <div class="grow">
+          <strong role="status">{{
+            cancelling
+              ? "正在停止生成"
+              : profileMode
+                ? "正在整理角色档案"
+                : "正在整理世界书"
+          }}</strong>
+          <span class="elapsed">{{ elapsed }} 秒</span>
+          <small v-if="elapsed >= 20"
+            >仍在等待模型回复，可停止本次生成。已发出的请求可能计入用量。</small
+          >
+        </div>
+        <UiButton class="secondary" :disabled="cancelling" @click="cancel"
+          ><Square />停止生成</UiButton
+        >
+      </div>
+      <template v-else>
+        <UiButton
+          class="secondary"
+          :disabled="!!state.busy"
+          @click="emit('close')"
+        >
+          取消
+        </UiButton>
+        <UiButton
+          v-if="profileMode && !result && preferenceChanged"
+          class="secondary"
+          :disabled="!!state.busy"
+          @click="
+            emit('apply', { profile_preference: preference.trim() });
+            emit('close');
+          "
+        >
+          应用偏好
+        </UiButton>
+        <UiButton
+          v-if="!result"
+          class="primary"
+          :disabled="!canGenerate"
+          @click="generate"
+        >
+          <Sparkles />开始生成
+        </UiButton>
+        <UiButton
+          v-if="result"
+          class="secondary"
+          :disabled="!canGenerate"
+          @click="generate"
+        >
+          重新生成
+        </UiButton>
+        <UiButton
+          v-if="result"
+          class="primary"
+          :disabled="
+            !!state.busy ||
+            (!selectedCount && !(profileMode && preferenceChanged)) ||
+            invalid
+          "
+          v-check-dates
+          @click="apply"
+        >
+          <Check />{{
+            profileMode
+              ? "加入档案草稿"
+              : stageBooks
+                ? "加入世界书草稿"
+                : "确认导入"
+          }}
+        </UiButton>
+      </template>
+    </template>
+  </Sheet>
+  <Sheet
+    v-if="replacing"
+    title="替换当前草稿？"
+    center
+    @close="replacing = false"
+  >
+    <p>这份草稿有改动。重新生成成功后会替换草稿，已保存的内容保持不变。</p>
+    <template #footer>
+      <UiButton class="secondary" @click="replacing = false">保留草稿</UiButton>
+      <UiButton class="primary" :disabled="!canGenerate" @click="generate"
+        >确认重新生成</UiButton
       >
-        应用偏好
-      </button>
-      <button
-        v-if="!result"
-        class="primary"
-        :disabled="!!state.busy || !!state.host.model_guard"
-        @click="generate"
-      >
-        <Sparkles />开始生成
-      </button>
-      <button
-        v-if="result && profileMode"
-        class="secondary"
-        :disabled="!!state.busy || !!state.host.model_guard"
-        @click="generate"
-      >
-        重新生成
-      </button>
-      <button
-        v-if="result"
-        class="primary"
-        :disabled="
-          !!state.busy ||
-          (!selectedCount && !(profileMode && preferenceChanged)) ||
-          invalid
-        "
-        @click="apply"
-      >
-        <Check />{{ profileMode ? "加入档案草稿" : "确认导入" }}
-      </button>
     </template>
   </Sheet>
 </template>
 <style scoped>
+.generate-wait {
+  flex: 1;
+  gap: 12px;
+  font-size: 14px;
+  min-width: min(175px, 100%);
+  flex-wrap: wrap;
+}
+.generate-wait .grow {
+  flex: 1 1 135px;
+  line-height: 1.65;
+}
+.generate-wait strong {
+  font-weight: 580;
+}
+.generate-wait .elapsed {
+  display: inline-block;
+  margin-inline-start: 9px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+.generate-wait small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+}
+.generate-wait .secondary {
+  flex: 0 0 auto;
+}
+.generate-wait .secondary svg {
+  width: 14px;
+  height: 14px;
+}
 .preference {
   padding-bottom: 12px;
   border-bottom: 1px solid var(--line);
@@ -531,6 +720,10 @@ function apply() {
   flex: none;
   width: 20px;
   margin-top: 3px;
+}
+.draft-provider {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .source-note p {
   margin: 0;

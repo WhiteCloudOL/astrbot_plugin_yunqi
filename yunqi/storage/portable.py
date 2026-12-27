@@ -9,11 +9,12 @@ import re
 import zipfile
 from pathlib import Path
 
+from ..domain import layers
 from ..domain.core import Conflict, Problem, Row, Target, clock, digest, pack, unpack
 from ..domain.outputs import Outcome
 from ..domain.policy import settings
 from ..domain.settings import WorldConfig
-from ..services import bindings, book, life, media
+from ..services import bindings, book, life, media, model_scope
 from ..services.prompts import Prompts
 from .database import DB, audit, changed, need, rows, value
 
@@ -82,33 +83,16 @@ def snapshot(c: DB, w: str, epoch: int, revision: int) -> Row:
         raise Conflict()
     if value(c, "SELECT 1 FROM background_task WHERE world_id=? AND state='running'", (w,)):
         raise Conflict("请等待正在进行的任务结束后再导出。")
-    public_config = cfg.model_dump(
-        exclude={
-            "preset",
-            "custom",
-            "features",
-            "bots",
-            "models",
-            "model_policy",
-            "prices",
-            "plan_visibility",
-        }
-    )
-    # Do not carry a login, watch list or permission to interact to another host.
-    public_config["creative"].update(
-        space_account="",
-        space_watch=[],
-        space_timed=False,
-        space_read_own=False,
-        space_read_friends=False,
-        space_reply_mode="off",
-    )
-    # Role contact defaults are also grants, even without a recipient record.
-    public_config["rules"].update(
-        contacts={k: False for k, v in cfg.rules.contacts.items() if not v},
-        air="off",
-        voice=False,
-        use_timing=False,
+    selected = model_scope.transferable(c, w)
+    public_config = layers.profile(cfg)
+    public_config.pop("creative", None)
+    public_config.pop("plan_visibility", None)
+    # No general settings or login follows the archive. Carry only the
+    # restrictions needed to review the imported material before activation.
+    public_config.update(
+        denied=cfg.denied,
+        study=cfg.study.model_dump(include={"expression", "jargon", "review", "lifetime"}),
+        rules={"contacts": {k: False for k, v in cfg.rules.contacts.items() if not v}},
     )
     bundle = {
         "format_version": SCHEMA,
@@ -125,7 +109,7 @@ def snapshot(c: DB, w: str, epoch: int, revision: int) -> Row:
         "config_version": 1,
         "event_version": 2,
         "paused": True,
-        "model_slots": sorted(cfg.models),
+        "model_slots": sorted(selected.get("settings", {}).get("models", {})),
     }
     data = {}
     data["projects"] = [
@@ -250,11 +234,11 @@ def snapshot(c: DB, w: str, epoch: int, revision: int) -> Row:
         if (eligible := [ident for ident in p.references if ident in referenced])
         or p.prompt
     ]
-    data["prompts"] = rows(
-        c,
-        """SELECT slot,instruction FROM template_revision WHERE world_id=? AND scope='' AND instruction!='' ORDER BY slot""",
-        (w,),
-    )
+    data["prompts"] = [
+        {"slot": p["slot"], "instruction": p["instruction"]}
+        for p in selected.get("prompts", [])
+        if p["instruction"] and not p["scope"]
+    ]
     bundle["counts"] = {k: len(v) for k, v in data.items()}
     if data["works"]:
         media.allowed(c, w, "publish")
@@ -505,10 +489,8 @@ def apply(
     if preview["placeholder"]:
         bindings.retire_placeholder(c, preview["placeholder"])
     bindings.create(c, t, group, cfg.timezone, now, world_id=w)
-    local = settings(c, w)[1]
+    local = settings(c, w, adapter=t.adapter if t.platform != bindings.PERSONA else "")[1]
     cfg.denied = sorted(set(cfg.denied).union(local.denied))
-    cfg.study = bindings.restricted_study(cfg.study, local.study)
-    cfg.rules.contacts.update({k: False for k, v in local.rules.contacts.items() if not v})
     data = content["data"]
     available = {item["id"] for item in data["works"]}
     # Imported works are private. Retain only consent already expressed in the
@@ -528,9 +510,7 @@ def apply(
         cfg.self_reference,
         *(ref for p in cfg.scene_presets for ref in p.references),
     } - {""}
-    c.execute(
-        "UPDATE world_settings SET settings=? WHERE world_id=?", (pack(cfg.model_dump()), w)
-    )
+    bindings.stage_profile(c, w, cfg, local, now)
     project_ids = set()
     for item in data["projects"]:
         p = life.Project.model_validate(item)
@@ -679,8 +659,21 @@ def apply(
             source="import",
         )
         c.execute("UPDATE asset SET id=? WHERE world_id=? AND id=?", (a.id, w, ident))
+    prepared = []
     for row in data["prompts"]:
-        prompts.save(c, w, "", row["slot"], 0, row["instruction"], now)
+        prompts.validate(row.get("slot"), row.get("instruction"))
+        prepared.append(
+            {
+                "scope": "",
+                "slot": row["slot"],
+                "instruction": row["instruction"],
+                "revision": 1,
+                "at": now,
+            }
+        )
+    model_scope.stage(
+        c, w, {"prompts": prepared}, t.adapter if t.platform != bindings.PERSONA else ""
+    )
     c.execute("UPDATE binding_head SET state='paused' WHERE world_id=?", (w,))
     audit(c, w, "admin", "portable.import")
     return {"id": w}

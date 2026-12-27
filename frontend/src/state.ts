@@ -9,6 +9,7 @@ import {
 } from "vue";
 
 export type Row = Record<string, any>;
+type DeliveryScope = { endpoint?: string; contact?: string };
 export type World = {
   id: string;
   epoch: number;
@@ -21,11 +22,17 @@ export type World = {
   timezone: string;
   state: string;
   delivery: number;
+  delivery_target?: DeliveryScope;
+  partial_delivery?: boolean;
   pause_until: number;
+  latest_pause?: number;
+  pause_target?: DeliveryScope;
   revision: number;
   follow_rename: number;
   avatar_key?: string;
   channels?: Row[];
+  enabled_platforms?: string[];
+  bound_adapter?: string;
   sessions?: number;
   recent?: number;
 };
@@ -66,7 +73,7 @@ export const titles: Record<string, string> = {
   learn: "表达与黑话",
   works: "创作空间",
   usage: "用量统计",
-  models: "角色模型",
+  models: "平台与会话模型",
   defaults: "全局模型",
   runtime: "运行设置",
   limits: "限额",
@@ -77,10 +84,28 @@ export const titles: Record<string, string> = {
   primary: "主要用户",
   drawing: "绘图服务",
   space: "空间发布",
-  privacy: "角色能力",
+  privacy: "功能开关",
   data: "备份与诊断",
   memory: "云笺记忆",
 };
+export const globalPages = new Set([
+  "binding",
+  "platforms",
+  "guide",
+  "defaults",
+  "data",
+  "runtime",
+  "messages",
+  "speech",
+  "memory",
+  "settings",
+  "models",
+  "prompts",
+  "limits",
+  "policy",
+  "primary",
+  "privacy",
+]);
 export const sections: Record<string, string[]> = {
   today: ["today"],
   outreach: ["outreach", "policy", "decisions"],
@@ -94,8 +119,8 @@ export const sections: Record<string, string[]> = {
     "messages",
     "speech",
     "primary",
-    "runtime",
     "privacy",
+    "runtime",
     "drawing",
     "space",
     "memory",
@@ -118,6 +143,9 @@ export const state = reactive({
   version: 0,
   planSeed: {} as Row,
   pending: 0,
+  lastSync: 0,
+  recentScope: "",
+  recentPeople: [] as Row[],
   memory: "",
   theme: "host",
   hostDark: false,
@@ -128,6 +156,7 @@ export const state = reactive({
   alert: "",
   finder: false,
   switcher: false,
+  platformEditor: false,
   pause: false,
   newPlan: false,
 });
@@ -151,6 +180,20 @@ export const paused = computed(
     Math.max(current.value?.pause_until || 0, state.host.global_pause || 0) >
     state.clock,
 );
+export const partialPause = computed(
+  () => !paused.value && (current.value?.latest_pause || 0) > state.clock,
+);
+export const deliveryScope = computed(() => ({
+  ...current.value?.delivery_target,
+  focus: "delivery",
+}));
+export const deliveryStatus = computed(() => {
+  if (!state.host.enabled || state.host.guard || paused.value) return "已暂停";
+  if (current.value?.enabled_platforms?.length === 0) return "选择平台";
+  if (!current.value?.delivery) return "未启用";
+  if (partialPause.value) return "部分暂停";
+  return current.value.partial_delivery ? "部分开启" : "运行中";
+});
 export const FOREVER = 253402214400;
 export function snapshot() {
   return state.active + "|" + (current.value?.epoch || 0);
@@ -159,17 +202,26 @@ export function worldTitle(w: World | undefined) {
   return w?.label || w?.persona_name || "选择人设";
 }
 export function go(page: string, args: Row = {}) {
+  if (page === "platforms") {
+    state.finder = state.switcher = false;
+    state.platformEditor = true;
+    return;
+  }
   if (page === "policy" && args.id) {
-    page = "people";
-    args = { ...args, tab: "policy" };
+    args = { ...args, level: "contact", contact: args.id };
   }
 
-  if (!ready.value && ["models", "usage", "prompts", "limits"].includes(page))
-    page = "defaults";
+  if (!ready.value && page === "usage") page = "defaults";
   state.finder = state.switcher = false;
-  state.args = args;
-  state.page = page;
-  state.visit++;
+  if (
+    state.page !== page ||
+    Object.keys(args).length ||
+    Object.keys(state.args).length
+  ) {
+    state.args = { ...args };
+    state.page = page;
+    state.visit++;
+  }
   state.alert = "";
   nextTick(() => {
     const main = document.querySelector<HTMLElement>("#main");
@@ -178,12 +230,14 @@ export function go(page: string, args: Row = {}) {
     window.scrollTo({ top: 0, behavior: "instant" });
   });
 }
-export function select(w: string) {
+export function select(w: string, landing?: "guide" | "binding") {
   state.active = w;
   state.pending = 0;
+  state.recentScope = "";
+  state.recentPeople = [];
   state.newPlan = state.pause = false;
   state.planSeed = {};
-  go(current.value?.state === "active" ? "today" : "binding");
+  go(landing || (current.value?.state === "active" ? "today" : "binding"));
 }
 let timer = 0;
 export function notice(text: string) {
@@ -229,9 +283,13 @@ export async function api(
 let latestSync = 0;
 export async function sync(id = state.active, refresh = false) {
   const serial = ++latestSync;
-  const data = await api("bootstrap", { refresh }, true);
+  const data = await api("bootstrap", { refresh }, true).catch((error) => {
+    if (serial === latestSync && !(error instanceof Passed)) state.lastSync = 0;
+    throw error;
+  });
   if (serial !== latestSync) return;
   state.host = data;
+  state.lastSync = data.now;
   state.worlds = data.worlds;
   state.options = data.options;
   state.memory = data.memory || "";
@@ -261,20 +319,62 @@ export async function action(fn: () => Promise<unknown>, ok = "") {
     state.busy--;
   }
 }
+let clearFocus: (() => void) | undefined;
 export function focus(id: string) {
   if (!id) return;
   nextTick(() => {
     const el = document.getElementById(id);
-    if (!el) return;
+    if (!el || el.closest(".page-outlet[inert]")) return;
+    clearFocus?.();
+    for (const old of document.querySelectorAll(".targeted"))
+      if (old !== el) old.classList.remove("targeted");
+    if (el.tabIndex < 0 && !el.hasAttribute("tabindex")) el.tabIndex = -1;
     if (state.args.focus === id) delete state.args.focus;
-    let parent = el.parentElement;
+    let parent: HTMLElement | null = el;
     while (parent) {
       if (parent.tagName === "DETAILS")
         (parent as HTMLDetailsElement).open = true;
       parent = parent.parentElement;
     }
-    el.scrollIntoView({ block: "center", behavior: "instant" });
-    el.focus({ preventScroll: true });
+    const align = () =>
+      el.scrollIntoView({
+        block: el.clientHeight > window.innerHeight * 0.74 ? "start" : "center",
+        behavior: "instant",
+      });
+    align();
+    // Async settings panels can finish above the target. Stop anchoring on user input.
+    const outlet = el.closest(".page-outlet");
+    if (outlet) {
+      const input = new AbortController();
+      const observer = new ResizeObserver(() => {
+        if (!el.isConnected) return stop();
+        const bounds = el.getBoundingClientRect();
+        if (bounds.bottom < 76 || bounds.top > window.innerHeight - 90) align();
+      });
+      const timeout = window.setTimeout(stop, 2400);
+      function stop() {
+        window.clearTimeout(timeout);
+        observer.disconnect();
+        input.abort();
+        clearFocus = undefined;
+      }
+      clearFocus = stop;
+      for (const type of ["wheel", "pointerdown", "touchstart", "keydown"])
+        window.addEventListener(type, stop, {
+          passive: true,
+          capture: true,
+          signal: input.signal,
+        });
+      // The outlet is display: contents. Watch its actual layout boxes, including
+      // siblings above the result that may still be loading their settings.
+      if (outlet.parentElement) observer.observe(outlet.parentElement);
+      for (const child of outlet.children) {
+        if (child instanceof HTMLElement) observer.observe(child);
+      }
+      observer.observe(el);
+    }
+    if (!document.querySelector("dialog[open]") || el.closest("dialog[open]"))
+      el.focus({ preventScroll: true });
     el.classList.add("targeted");
     window.setTimeout(() => el.classList.remove("targeted"), 2400);
   });
@@ -423,13 +523,35 @@ export function useList(
   });
 }
 
+// Restoring an inherited value can change insertion order without changing a setting.
+function sameDraft(current: unknown, stored: unknown): boolean {
+  if (current === stored) return true;
+  if (
+    !current ||
+    !stored ||
+    typeof current !== "object" ||
+    typeof stored !== "object"
+  )
+    return false;
+  if (Array.isArray(current) || Array.isArray(stored))
+    return (
+      Array.isArray(current) &&
+      Array.isArray(stored) &&
+      current.length === stored.length &&
+      current.every((item, i) => sameDraft(item, stored[i]))
+    );
+  for (const key of Object.keys(current))
+    if (!sameDraft((current as Row)[key], (stored as Row)[key])) return false;
+  return Object.keys(stored).every((key) => Object.hasOwn(current, key));
+}
+
 const drafts = new Map<string, Row>();
 export function useDraft() {
-  const baseline = ref(""),
+  const original = shallowRef<Row>({}),
     form = ref<Row>({}),
     key = ref(""),
     restored = ref(false);
-  const dirty = computed(() => JSON.stringify(form.value) !== baseline.value);
+  const dirty = computed(() => !sameDraft(form.value, original.value));
   function retain() {
     if (!key.value) return;
     if (dirty.value) drafts.set(key.value, clone(form.value));
@@ -439,18 +561,18 @@ export function useDraft() {
   function open(id: string, value: Row, fresh = false) {
     retain();
     key.value = snapshot() + "|" + id;
-    baseline.value = JSON.stringify(value);
+    original.value = clone(value);
     restored.value = !fresh && drafts.has(key.value);
     form.value = clone(restored.value ? drafts.get(key.value)! : value);
     if (fresh) drafts.delete(key.value);
   }
   function discard() {
     if (key.value) drafts.delete(key.value);
-    baseline.value = JSON.stringify(form.value);
+    original.value = clone(form.value);
     restored.value = false;
   }
   onBeforeUnmount(retain);
-  return reactive({ form, dirty, open, discard, restored, retain });
+  return reactive({ form, original, dirty, open, discard, restored, retain });
 }
 export function clearDrafts(prefix = "") {
   if (!prefix) return drafts.clear();

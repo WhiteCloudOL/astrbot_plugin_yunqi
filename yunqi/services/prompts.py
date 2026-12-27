@@ -11,11 +11,19 @@ from .. import RESOURCES
 from ..domain.core import IDENTITY_GUIDANCE, Conflict, Problem, Row, pack
 from ..domain.group_turns import thread_message
 from ..domain.outputs import SCHEMAS, parse
-from ..storage.database import DB, audit, need, one, rows, value
+from ..domain.scopes import contact_keys
+from ..storage.database import DB, audit, rows, value
+
+
+def _keys(c: DB, w: str, scope: str | list[str]) -> list[str]:
+    if isinstance(scope, list):
+        return scope
+    return contact_keys(c, w, scope) if scope else ["global"]
+
 
 GROUPS = ("relationship", "dialogue", "life_stage", "proactive_purpose", "address")
-_IDENTITY_TASKS = {"air", "group_line", "outreach", "timing", "contact_profile"}
-MESSAGE_ENVELOPE = '只返回一个 JSON 对象 {"text":"聊天正文"}。段落换行用 JSON 转义，放弃发言时返回 {"text":""}。'
+_IDENTITY_TASKS = {"air", "group_line", "outreach", "timing"}
+MESSAGE_ENVELOPE = '只返回 {"text":"聊天正文"}。换行用 JSON 转义，不写 @、账号或控制指令。放弃发言用 {"text":""}。'
 TITLES = {
     "relationship": "关系",
     "dialogue": "对话",
@@ -76,19 +84,20 @@ SITUATIONS = {
 }
 
 
-def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
+def public_voice(name: str, persona: str, *, brief: bool = False, limit: int = 1800) -> str:
     """Select stable character cues for a public conversation.
 
     Args:
         name: Resolved host role.
         persona: Current character description and voice notes.
         brief: Limit floor decisions to a few identifying character cues.
+        limit: Character budget for non-brief public generation.
 
     Returns:
         Role material without personal address sections or contact identifiers.
     """
     private = re.compile(
-        r"主人|亲密关系|用户关系|人物关系|特殊称呼|专属称呼|私聊|联系人|真实姓名|群号|账号|密码|密钥|"
+        r"主人(?!公|翁)|亲密关系|用户关系|人物关系|特殊称呼|专属称呼|私聊|联系人|真实姓名|群号|账号|密码|密钥|"
         r"家庭住址|常住地|手机号|用户ID|表达示例|对话示例|owner|private|home address",
         re.I,
     )
@@ -100,7 +109,7 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
     lines = []
     preferred = []
     hidden = False
-    for raw in persona[:5200].splitlines():
+    for raw in persona[: max(5200, limit)].splitlines():
         line = raw.strip()
         if not line:
             continue
@@ -110,7 +119,10 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
         # Numbered examples and delivery annotations inside a private section
         # are still private. Resume only at an actual section or trait label.
         label = re.fullmatch(r"[^:：]{1,36}[:：]", line)
-        if heading and (sections.match(line) or label):
+        prefix = re.match(r"([^:：]{1,36})[:：]", line)
+        if heading and (
+            sections.match(line) or label or (prefix and private.search(prefix[1]))
+        ):
             hidden = True
         elif (
             (label and trait)
@@ -133,7 +145,7 @@ def public_voice(name: str, persona: str, *, brief: bool = False) -> str:
         if trait:
             preferred.append(line)
     stable = (preferred or lines) if brief else lines
-    return "\n".join((name, *dict.fromkeys(stable))).strip()[: (760 if brief else 1800)]
+    return "\n".join(dict.fromkeys((name, *stable))).strip()[: (760 if brief else limit)]
 
 
 def estimate(text: str) -> int:
@@ -142,6 +154,18 @@ def estimate(text: str) -> int:
         return 0
     wide = sum(ord(ch) > 127 for ch in text)
     return wide + (len(text) - wide + 3) // 4
+
+
+def _strip_titles(node: object) -> None:
+    """Remove generated display labels while retaining fields named title."""
+    if isinstance(node, dict):
+        if isinstance(node.get("title"), str):
+            node.pop("title")
+        for value in node.values():
+            _strip_titles(value)
+    elif isinstance(node, list):
+        for value in node:
+            _strip_titles(value)
 
 
 def prune_duplicates(payload: Row, existing: tuple[str, ...]) -> None:
@@ -266,7 +290,7 @@ class Prompts:
         self.field_order: dict[str, tuple[str, ...]] = {}
         self._fixed: dict[str, str] = {}
         self._active: OrderedDict[
-            tuple[str, str], tuple[int, dict[str, tuple[str, int]]]
+            tuple[str, ...], tuple[int, dict[str, tuple[str, int]]]
         ] = OrderedDict()
         for slot, t in self.templates.items():
             self.default[slot] = t["instruction"]
@@ -276,6 +300,7 @@ class Prompts:
                 raise Problem("模板输入与字段声明不匹配。")
             parse(slot, pack(sample["output"]), sample["input"])
             schema = SCHEMAS[slot].model_json_schema()
+            _strip_titles(schema)
             self.grammar[slot] = pack(schema)
             self.field_order[slot] = tuple(dict.fromkeys((*_LEADING_FIELDS, *t["fields"])))
             self._fixed[slot] = "\n\n".join(
@@ -290,30 +315,33 @@ class Prompts:
         if not all(isinstance(v, str) and v.strip() for v in self.default.values()):
             raise Problem("提示词缺少有效说明。")
 
-    def active(self, c: DB, w: str, scope: str = "") -> dict[str, tuple[str, int]]:
-        """Apply the latest override at each scope in a deterministic hierarchy."""
-        # Only cache committed read snapshots. Writers may preview an override
-        # that later rolls back; a runtime restore creates a new Prompts instance.
+    def active(
+        self, c: DB, w: str, scope: str | list[str] = ""
+    ) -> dict[str, tuple[str, int]]:
+        """Apply each scope in order, including the group before a member override."""
+        keys = _keys(c, w, scope)
         version = (
-            value(c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,))
+            value(c, "SELECT revision FROM control WHERE id=1")
             if value(c, "PRAGMA query_only")
             else None
         )
-        key = (w, scope)
+        key = tuple(keys)
         if version is not None:
             cached = self._active.get(key)
             if cached and cached[0] == version:
                 self._active.move_to_end(key)
                 return cached[1].copy()
         result = {k: (v, 0) for k, v in self.default.items()}
-        for r in rows(
+        clauses = ",".join("?" for _ in keys)
+        records = rows(
             c,
-            """SELECT slot,instruction,revision FROM template_revision
-            WHERE world_id=? AND scope IN ('',?) ORDER BY scope,slot""",
-            (w, scope),
-        ):
-            if r["slot"] in result and r["instruction"]:
+            f"SELECT scope,slot,instruction,revision FROM template_revision WHERE scope IN ({clauses}) AND instruction!=''",
+            keys,
+        )
+        for r in sorted(records, key=lambda row: keys.index(row["scope"])):
+            if r["slot"] in result:
                 result[r["slot"]] = (r["instruction"], r["revision"])
+        # Writers can preview uncommitted changes. Cache committed reader snapshots only.
         if version is not None:
             self._active[key] = (version, result.copy())
             self._active.move_to_end(key)
@@ -332,7 +360,15 @@ class Prompts:
         # deciding whether this character has anything useful to add.
         if "persona" in body:
             persona = body["persona"]
-        elif slot not in ("plan", "reschedule", "project", "feeling", "diary", "air"):
+        elif slot not in (
+            "plan",
+            "reschedule",
+            "project",
+            "feeling",
+            "diary",
+            "air",
+            "memory_followup",
+        ):
             persona = ""
         manual_import = slot in ("persona_profile", "persona_books")
         if not isinstance(persona, str) or len(persona) > (
@@ -345,8 +381,13 @@ class Prompts:
             )
         if persona:
             body["persona"] = persona
-            if slot == "diary" and body["viewpoint"] in persona.splitlines():
-                body.pop("viewpoint")
+            if slot == "diary":
+                viewpoint = body["viewpoint"]
+                if any(
+                    f"\n{label}{viewpoint}\n" in f"\n{persona}\n"
+                    for label in ("", "表达风格：", "角色经历：")
+                ):
+                    body.pop("viewpoint")
         instruction, version = active[slot]
         common = active["background.fixed_instruction"][0]
         if slot == "air":
@@ -367,6 +408,7 @@ class Prompts:
                     "ref": event[0],
                     "milestone": event[1],
                     "facts": event[2] if len(event) > 2 else "",
+                    **({"when": event[3]} if len(event) > 3 else {}),
                 }
                 for event in body["events"]
             ]
@@ -426,105 +468,89 @@ class Prompts:
             )
         return Request(fixed, payload, version, slot)
 
-    def preview(self, c: DB, w: str, slot: str, scope: str = "") -> Row:
-        """Read the effective task instructions and the scope's edit guard."""
+    def preview(self, c: DB, w: str, slot: str, scope: str | list[str] = "") -> Row:
+        """Read editing and inherited instructions without claiming ownership of either."""
         if slot not in self.default:
             raise Problem("未知提示词。")
-        if scope:
-            need(
+        keys = _keys(c, w, scope)
+        terms = ",".join("?" for _ in keys)
+        choices = {
+            row["scope"]: row
+            for row in rows(
                 c,
-                "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
-                (w, scope),
+                f"SELECT scope,revision,instruction FROM template_revision WHERE scope IN ({terms}) AND slot=?",
+                (*keys, slot),
             )
-        own = one(
-            c,
-            "SELECT revision,instruction FROM template_revision WHERE world_id=? AND scope=? AND slot=?",
-            (w, scope, slot),
-        )
+        }
+        own = choices.get(keys[-1], {})
+        inherited, origin = self.default[slot], "内置"
+        for index, key in enumerate(keys[:-1]):
+            if text := choices.get(key, {}).get("instruction"):
+                inherited, origin = text, ("全局", "平台", "本群")[index]
+        local = own.get("instruction", "")
         return {
             "slot": slot,
-            "scope": scope,
-            "instructions": self.active(c, w, scope)[slot][0],
-            "revision": own["revision"] if own else 0,
-            "custom": bool(own and own["instruction"]),
-            "guard": value(
-                c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,)
-            ),
+            "instructions": local or inherited,
+            "inherited": inherited,
+            "origin": origin,
+            "revision": own.get("revision", 0),
+            "custom": bool(local),
+            "guard": value(c, "SELECT revision FROM control WHERE id=1"),
             "fields": self.templates.get(slot, {}).get("fields", []),
             "validation": self.templates.get(slot, {}).get("validation", ""),
         }
 
-    def reset(self, c: DB, w: str, scope: str, guard: int, now: int) -> None:
-        """Clear current overrides atomically, keeping stale drafts from overwriting a reset.
-
-        Args:
-            c: Write transaction.
-            w: Verified role.
-            scope: One group, or an empty string for the role and all its groups.
-            guard: Settings snapshot confirmed by the operator.
-            now: Current timestamp.
-        """
-        if scope:
-            need(
-                c,
-                "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
-                (w, scope),
-            )
-        if guard != value(
-            c, "SELECT security_version FROM world_settings WHERE world_id=?", (w,)
-        ):
+    def reset(self, c: DB, w: str, scope: str | list[str], guard: int, now: int) -> None:
+        """Reset only the selected level, preserving independent child overrides."""
+        keys = _keys(c, w, scope)
+        if guard != value(c, "SELECT revision FROM control WHERE id=1"):
             raise Conflict()
         c.execute(
             """UPDATE template_revision SET instruction='',revision=revision+1,at=?
-               WHERE world_id=? AND (?='' OR scope=?) AND instruction!=''""",
-            (now, w, scope, scope),
+               WHERE scope=? AND instruction!=''""",
+            (now, keys[-1]),
         )
-        c.execute(
-            "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
-            (w,),
-        )
-        audit(c, w, "admin", "template.reset", scope)
+        c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
+        audit(c, w or None, "admin", "template.reset")
+
+    def validate(self, slot: str, instruction: str) -> None:
+        """Validate dashboard or imported instructions before they reach any scope."""
+        if (
+            not isinstance(slot, str)
+            or not isinstance(instruction, str)
+            or slot not in self.default
+            or len(instruction) > 4000
+            or re.search(r"\{\{|\$\{|\{[\w.]+\}|<script|\x00", instruction, re.I)
+        ):
+            raise Problem("仅支持纯文本说明，变量由系统按任务注入。")
 
     def save(
         self,
         c: DB,
         w: str,
-        scope: str,
+        scope: str | list[str],
         slot: str,
         revision: int,
         instruction: str,
         now: int,
     ) -> Row:
         """Replace the scope's instruction, with an empty string meaning inherit."""
-        if (
-            slot not in self.default
-            or len(instruction) > 4000
-            or re.search(r"\{\{|\$\{|\{[\w.]+\}|<script|\x00", instruction, re.I)
-        ):
-            raise Problem("仅支持纯文本说明，变量由系统按任务注入。")
-        if scope:
-            need(
-                c,
-                "SELECT 1 FROM audience WHERE world_id=? AND id=? AND kind='group'",
-                (w, scope),
-            )
+        self.validate(slot, instruction)
+        keys = _keys(c, w, scope)
         old = value(
             c,
-            "SELECT revision FROM template_revision WHERE world_id=? AND scope=? AND slot=?",
-            (w, scope, slot),
+            "SELECT revision FROM template_revision WHERE scope=? AND slot=?",
+            (keys[-1], slot),
             0,
         )
         if revision != old:
             raise Conflict()
         c.execute(
-            """INSERT INTO template_revision VALUES(?,?,?,?,?,?,1)
-               ON CONFLICT(world_id,scope,slot) DO UPDATE SET
+            """INSERT INTO template_revision VALUES(?,?,?,?,?,1)
+               ON CONFLICT(scope,slot) DO UPDATE SET
                revision=excluded.revision,instruction=excluded.instruction,at=excluded.at""",
-            (w, scope, slot, revision + 1, instruction.strip(), now),
+            (keys[-1], slot, revision + 1, instruction.strip(), now),
         )
-        c.execute(
-            "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
-            (w,),
-        )
-        audit(c, w, "admin", "template.save", slot)
-        return self.preview(c, w, slot, scope)
+        c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
+        audit(c, w or None, "admin", "template.save", slot)
+        return self.preview(c, w, slot, keys)

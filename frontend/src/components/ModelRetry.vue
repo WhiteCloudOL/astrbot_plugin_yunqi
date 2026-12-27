@@ -20,7 +20,9 @@ const open = ref(false);
 const attempts = ref<number | "">("");
 const fallback = ref<string | null>(null);
 const defaults = computed(() => props.purpose === "default");
-const scope = computed(() => (props.global ? "全局" : "角色"));
+const scope = computed(() =>
+  props.global ? "全局" : props.catalog.scopeName || "本范围",
+);
 const title = computed(() =>
   defaults.value
     ? scope.value + "默认尝试次数"
@@ -127,10 +129,13 @@ function apply() {
 
 <template>
   <div class="retry-action">
-    <button
+    <UiButton
       type="button"
       :class="['retry', { defaults, custom, issue: problem }]"
-      :aria-label="title + '，' + summary"
+      :aria-label="
+        defaults ? title + ' ' + count + ' 次' : title + '，' + summary
+      "
+      :aria-description="defaults ? summary : undefined"
       :title="title + ' · ' + summary"
       aria-haspopup="dialog"
       @click="edit"
@@ -141,7 +146,7 @@ function apply() {
       <ChevronRight v-if="defaults" />
       <TriangleAlert v-else-if="problem" />
       <GitBranch v-else-if="backup" />
-    </button>
+    </UiButton>
     <ResetButton :label="title" :disabled="!custom" @reset="reset" />
   </div>
   <Sheet
@@ -168,7 +173,7 @@ function apply() {
       @reset="attempts = ''"
     >
       <div class="row">
-        <input
+        <UiInput
           type="number"
           aria-label="最多尝试次数"
           :aria-invalid="invalid"
@@ -215,17 +220,17 @@ function apply() {
       服务商可能按实际请求次数计费。
     </p>
     <template #footer>
-      <button type="button" class="secondary" @click="open = false">
+      <UiButton type="button" class="secondary" @click="open = false">
         取消
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         type="button"
         class="primary"
         :disabled="invalid || !!(fallback && problem)"
         @click="apply"
       >
         应用到草稿
-      </button>
+      </UiButton>
     </template>
   </Sheet>
 </template>

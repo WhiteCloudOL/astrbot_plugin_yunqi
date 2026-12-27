@@ -1,4 +1,4 @@
-"""Role-scoped priority settings and per-login primary user assignments."""
+"""Shared priority settings and per-login primary user assignments."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from ..domain import layers
 from ..domain.core import Conflict, Problem, Row, clock, normalize, unpack
 from ..domain.policy import contact_row
 from ..domain.settings import Form, Short
@@ -60,15 +61,9 @@ def roster(c: DB, w: str, query: Query) -> Row:
     Returns:
         Display rows for the existing directory and versioned policy settings.
     """
-    prefs = one(c, "SELECT * FROM primary_policy WHERE world_id=?", (w,)) or {}
-    settings = Options()
-    if prefs:
-        settings = Options.model_validate(
-            {
-                k: prefs[k] if k in ("weight", "starting_intimacy") else bool(prefs[k])
-                for k in Options.model_fields
-            }
-        )
+    prefs = one(c, "SELECT revision FROM primary_policy WHERE world_id=?", (w,)) or {}
+    patch = layers.lookup(c, ["global"]).get("global", {}).get("patch", {})
+    settings = Options.model_validate(patch.get("primary", {}))
     clauses = {
         "active": "selected=1",
         "candidate": "selected=0",
@@ -92,7 +87,7 @@ def roster(c: DB, w: str, query: Query) -> Row:
                a.kind,a.group_id,p.account_id,d.platform,d.adapter,d.bot_account,
                h.name AS group_name,h.profile AS group_profile,
                coalesce(x.mode,'') AS mode,max(x.is_primary) OVER all_profiles AS selected,
-               max(x.admin) OVER all_profiles AS admin,sum(x.admin) OVER all_profiles AS admin_contexts,count(*) OVER all_profiles AS contexts,
+               max(x.admin) OVER all_profiles AS admin,sum(x.admin) OVER all_profiles AS admin_contexts,sum(x.inherited) OVER all_profiles AS inherited_contexts,count(*) OVER all_profiles AS contexts,
                max(CASE WHEN {match} THEN 1 ELSE 0 END) OVER all_profiles AS matches,
                row_number() OVER (PARTITION BY t.person_id ORDER BY (a.kind='private') DESC,t.seen_at DESC,t.id) AS pick
         FROM contact t JOIN audience a ON a.world_id=t.world_id AND a.id=t.audience_id
@@ -141,6 +136,7 @@ def roster(c: DB, w: str, query: Query) -> Row:
                 "admin": bool(t["admin"]),
                 "contexts": t["contexts"],
                 "admin_contexts": t["admin_contexts"],
+                "inherited_contexts": t["inherited_contexts"],
             }
         )
     return {
@@ -176,34 +172,13 @@ def change(c: DB, w: str, edit: Change) -> Row:
     ):
         raise Conflict()
     if edit.settings is not None:
-        opts = edit.settings
-        previous = one(c, "SELECT * FROM primary_policy WHERE world_id=?", (w,))
-        proactive = (
-            opts.proactive
-            if "proactive" in opts.model_fields_set
-            else previous["proactive"]
-        )
-        starting_intimacy = (
-            opts.starting_intimacy
-            if "starting_intimacy" in opts.model_fields_set
-            else previous["starting_intimacy"]
-        )
-        c.execute(
-            """UPDATE primary_policy SET inherit_admin=?, weight=?, relay=?, receive=?, voice=?, vision=?, proactive=?, starting_intimacy=?
-        WHERE world_id=?""",
-            (
-                opts.inherit_admin,
-                opts.weight,
-                opts.relay,
-                opts.receive,
-                opts.voice,
-                opts.vision,
-                proactive,
-                starting_intimacy,
-                w,
-            ),
-        )
-        if opts.inherit_admin and not previous["inherit_admin"]:
+        patch = layers.lookup(c, ["global"]).get("global", {}).get("patch", {})
+        before = Options.model_validate(patch.get("primary", {}))
+        opts = before.model_copy(update=edit.settings.model_dump(exclude_unset=True))
+        patch["primary"] = layers.diff(Options().model_dump(), opts.model_dump())
+        layers.store(c, "global", patch)
+        c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
+        if opts.inherit_admin and not before.inherit_admin:
             for person in rows(
                 c,
                 "SELECT contact_id FROM primary_access WHERE world_id=? AND is_primary=1 AND mode=''",
@@ -245,7 +220,7 @@ def origins(c: DB, world: str) -> list[Row]:
     return rows(
         c,
         """SELECT d.*,r.umo,coalesce(a.group_id,'') AS group_id
-       FROM routed_audience d JOIN route r ON d.world_id=r.world_id AND d.audience_id=r.audience_id AND d.epoch=r.epoch
+       FROM enabled_audience d JOIN route r ON d.world_id=r.world_id AND d.audience_id=r.audience_id AND d.epoch=r.epoch
        JOIN audience a ON a.world_id=d.world_id AND a.id=d.audience_id
        WHERE d.state='active' AND d.platform!='webchat' AND r.umo!='' """
         + ("AND d.world_id=?" if world else ""),
@@ -273,7 +248,7 @@ def sync(c: DB, w: str, origin_admins: list[tuple[str, int, str, str]], now: int
     )
     SELECT DISTINCT t.world_id,t.id,r.umo,r.epoch
     FROM host k JOIN route r ON r.world_id=k.world AND r.umo=k.umo AND r.epoch=k.epoch
-    JOIN routed_audience d ON d.audience_id=r.audience_id AND d.world_id=k.world AND d.epoch=k.epoch
+    JOIN enabled_audience d ON d.audience_id=r.audience_id AND d.world_id=k.world AND d.epoch=k.epoch
     JOIN person_source p ON (p.world_id,p.platform,p.adapter,p.bot_account,p.account_id)
                          =(d.world_id,d.platform,d.adapter,d.bot_account,k.account)
     JOIN contact t ON t.world_id=d.world_id AND t.audience_id=r.audience_id AND t.person_id=p.id

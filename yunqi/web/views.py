@@ -22,7 +22,17 @@ from ..domain.decisions import (
 )
 from ..domain.policy import SUPPORTED_CONTACTS, access, settings
 from ..domain.settings import Form, PersonaData, Short, WorldConfig
-from ..services import initiative, lexicon, life, local_context, media, people, receipts
+from ..services import (
+    bindings,
+    initiative,
+    lexicon,
+    life,
+    local_context,
+    media,
+    outreach,
+    people,
+    receipts,
+)
 from ..storage.database import DB, need, one, rows, value
 
 
@@ -94,14 +104,14 @@ def _label(r: Row) -> Row:
     return r
 
 
-def jobs(c: DB, w: str, p: ListQuery) -> Row:
+def jobs(c: DB, w: str, p: ListQuery, *, now: int | None = None) -> Row:
     """Page in queue order using the same projected contact name as the policy editor."""
     terms = ["j.world_id=?", "t.hidden=0"]
     args = [w]
-    if p.status == "history":
-        terms.append("j.state NOT IN ('ready','waiting','running','prepared')")
-    elif p.status != "all":
-        terms.append("j.state IN ('ready','waiting','running','prepared')")
+    archived = p.status in ("sent", "stopped", "history")
+    pending = "j.state IN ('ready','waiting','running','prepared')"
+    submitted = """EXISTS (SELECT 1 FROM outbox o WHERE o.world_id=j.world_id
+        AND o.job_id=j.id AND o.phase IN ('submitted','confirmed'))"""
     if p.q:
         terms.append("""(instr(lower(t.name),lower(?)) OR instr(lower(json_extract(t.profile,'$.label')),lower(?))
              OR instr(lower(k.topic),lower(?)) OR instr(j.id,?))""")
@@ -116,11 +126,40 @@ def jobs(c: DB, w: str, p: ListQuery) -> Row:
                   WHERE d.world_id=j.world_id AND d.job_id=j.id),k.created_at)"""
     order = (
         "(k.reason IN ('next_chat','manual_review','awaiting_consent')),max(j.next_at,k.starts_at),-k.priority,j.id"
-        if p.status != "history"
+        if not archived
         else f"-{changed_at},j.id"
     )
     source = f"""job j JOIN candidate k ON j.world_id=k.world_id AND j.id=k.job_id
-         JOIN {SUPPORTED_CONTACTS} t ON t.world_id=k.world_id AND t.id=k.contact_id"""
+         JOIN {SUPPORTED_CONTACTS} t ON t.world_id=k.world_id AND t.id=k.contact_id
+         LEFT JOIN audience_endpoint d ON d.world_id=t.world_id AND d.audience_id=t.audience_id"""
+    summary = {}
+    if now is not None:
+        left, right = day_bounds(now, settings(c, w)[1].timezone)
+        summary["sent_today"] = value(
+            c,
+            f"""SELECT count(*) FROM {source} JOIN submission s ON s.world_id=j.world_id
+                 AND s.job_id=j.id WHERE {" AND ".join(terms)} AND s.at>=? AND s.at<? AND {submitted}""",
+            [*args, left, right],
+        )
+        summary["pending"] = value(
+            c,
+            f"SELECT count(*) FROM {source} WHERE {' AND '.join(terms)} AND {pending}",
+            args,
+        )
+    if archived:
+        terms.append("NOT " + pending)
+        if p.status != "history":
+            terms.append(submitted if p.status == "sent" else "NOT " + submitted)
+    elif p.status != "all":
+        terms.append(pending)
+    if now is not None:
+        summary["total"] = (
+            summary["pending"]
+            if not archived and p.status != "all"
+            else value(
+                c, f"SELECT count(*) FROM {source} WHERE {' AND '.join(terms)}", args
+            )
+        )
     if p.after:
         last = need(
             c, f"SELECT {order} FROM {source} WHERE j.world_id=? AND j.id=?", (w, p.after)
@@ -130,18 +169,30 @@ def jobs(c: DB, w: str, p: ListQuery) -> Row:
     items = rows(
         c,
         f"""SELECT j.id,j.revision,j.origin,j.state,j.next_at,j.expires_at,k.contact_id,k.topic,k.kind,k.starts_at,k.created_at,
-        k.reason,t.name,t.profile,t.person_id,k.asset_id,k.event_id,
+        k.reason,t.name,t.profile,t.person_id,k.asset_id,k.event_id,d.platform,d.adapter,
+        l.delivery,max(t.mute_until,
+            coalesce(json_extract(l.local,'$.pause_until'),0),
+            coalesce(json_extract(l.instance,'$.pause_until'),0)) AS pause,
+        json_extract(t.profile,'$.label') AS remark,
         json_extract(k.details,'$.sent_text') AS sent_text,
         (SELECT s.at FROM submission s WHERE s.world_id=j.world_id AND s.job_id=j.id) AS sent_at,
-        {changed_at if p.status == "history" else "NULL"} AS changed_at FROM {source}
+        {changed_at if archived else "NULL"} AS changed_at FROM {source}
+        LEFT JOIN conversation_layers l ON l.world_id=t.world_id AND l.audience_id=t.audience_id
         WHERE {" AND ".join(terms)} ORDER BY {order} LIMIT ?""",
         [*args, p.limit + 1],
     )
     can_read = False
-    if p.contact and p.status == "history":
+    if p.contact and (archived or now is not None):
         try:
-            ctx = access(c, w, p.contact, clock())
-            can_read = ctx.allows("record") and ctx.allows("reference")
+            ctx = access(c, w, p.contact, clock() if now is None else now)
+            can_read = archived and ctx.allows("record") and ctx.allows("reference")
+            if now is not None:
+                summary.update(
+                    contact=p.contact,
+                    delivery=bool(ctx.settings["delivery"]),
+                    platform_enabled=bool(ctx.contact["platform_enabled"]),
+                    pause=ctx.paused_until,
+                )
         except Problem:
             pass
     if not can_read:
@@ -150,6 +201,7 @@ def jobs(c: DB, w: str, p: ListQuery) -> Row:
     return {
         "items": [_label(r) for r in items[: p.limit]],
         "next": items[p.limit - 1]["id"] if len(items) > p.limit else "",
+        "summary": summary,
     }
 
 
@@ -222,18 +274,26 @@ def outreach_sessions(c: DB, w: str, p: ListQuery) -> Row:
 def initiative_status(c: DB, w: str, now: int) -> Row:
     """Summarize the current automatic shortlist and its real scheduler state."""
     stored, cfg = settings(c, w)
+    dispatch = bindings.delivery_states(c, w, now=now).get(w, {})
     private = groups = primary = cooling = 0
+    levels = set()
     for ident in initiative.willing(c, w, now):
         try:
             ctx = access(c, w, ident, now)
         except Problem:
             continue
-        if not (ctx.allows("record") and ctx.allows("reference")):
+        if (
+            not ctx.contact["platform_enabled"]
+            or not ctx.settings["delivery"]
+            or ctx.paused_until > now
+            or not (ctx.allows("record") and ctx.allows("reference"))
+        ):
             continue
         if ctx.contact["kind"] == "private" and any(
             proactive_enabled(ctx, kind) for kind in ("daily", "interest", "reconnect")
         ):
             private += 1
+            levels.add(ctx.rules.initiative_level)
             primary += int(ctx.primary)
             cooling += int(engagement(c, ctx, "daily", now)[1] > now)
         elif (
@@ -242,9 +302,10 @@ def initiative_status(c: DB, w: str, now: int) -> Row:
             and "group_open" in ctx.rules.types
         ):
             groups += 1
+            levels.add(ctx.rules.initiative_level)
             cooling += int(engagement(c, ctx, "group_open", now)[1] > now)
     pause = max(
-        stored["pause_until"],
+        dispatch.get("pause_until", stored["pause_until"]),
         value(c, "SELECT paused_until FROM control WHERE id=1", default=0),
     )
     next_at = value(
@@ -265,7 +326,7 @@ def initiative_status(c: DB, w: str, now: int) -> Row:
     )
     for item in recent:
         item["message"] = REASONS.get(item["reason"], "等待重新检查")
-    if not stored["delivery"]:
+    if not dispatch.get("delivery"):
         status = "delivery_off"
     elif pause > now:
         status = "paused"
@@ -282,7 +343,9 @@ def initiative_status(c: DB, w: str, now: int) -> Row:
         "primary": primary,
         "groups": groups,
         "cooling": cooling,
-        "initiative_level": cfg.rules.initiative_level,
+        "initiative_level": "mixed"
+        if len(levels) > 1
+        else next(iter(levels), cfg.rules.initiative_level),
         "status": status,
         "pause": pause,
         "next_at": next_at,
@@ -310,7 +373,22 @@ def job(c: DB, w: str, jid: str, now: int, *, available: bool = True) -> Row:
         "SELECT state,details FROM commitment WHERE world_id=? AND id=?",
         (w, j["commitment_id"]),
     )
-    terms = unpack(approval["details"]).get("plan", {}) if approval else {}
+    subscription = unpack(approval["details"]) if approval else {}
+    terms = subscription.get("plan", {})
+    editable = (
+        j["state"] in ("ready", "waiting")
+        and not j["phase"]
+        and j["reason"] != "chat_takeover"
+        and j["expires_at"] > now
+        and j["origin"] != "yunjian"
+        and j["kind"] != "group_reply"
+        and bool(t.settings["delivery"])
+    )
+    advance = (
+        outreach.advance_check(c, j, now, available=available)
+        if editable and j["starts_at"] > now
+        else None
+    )
     event = one(
         c,
         "SELECT milestone AS title,status,starts_at,ends_at FROM life_event WHERE world_id=? AND id=?",
@@ -391,6 +469,19 @@ def job(c: DB, w: str, jid: str, now: int, *, available: bool = True) -> Row:
         **{key: j[key] for key in expose},
         "topic": j["topic"] or "云笺单次跟进",
         "label": people.display(t.contact),
+        "remark": unpack(t.contact["profile"]).get("label", ""),
+        "platform": t.contact.get("platform") or "",
+        "adapter": t.contact.get("adapter") or "",
+        "group": t.contact["kind"] == "group",
+        "editable": editable,
+        "edit_content": (
+            editable
+            and subscription.get("source") == "admin"
+            and approval["state"] == "active"
+            and t.allows("reference")
+            and t.allows("record")
+        ),
+        "advance": advance,
         "decision": decision.view(),
         "message": REASONS.get(j["reason"], ""),
         "trace": stages,
@@ -410,6 +501,7 @@ def job(c: DB, w: str, jid: str, now: int, *, available: bool = True) -> Row:
         "repeat": terms.get("repeat", "once"),
         "approval": approval["state"] if approval else None,
         "delivery": bool(t.settings["delivery"]),
+        "platform_enabled": bool(t.contact["platform_enabled"]),
         "pause": t.paused_until,
         "timezone": t.tz,
         "submission": sending,
@@ -426,7 +518,7 @@ def compare_windows(c: DB, w: str, ident: str, now: int) -> Row:
         if (k == "group_open" if group else not k.startswith("group"))
     ]
     if not kinds:
-        raise Problem("没有可用的联系场景，请先检查角色策略和对象设置。")
+        raise Problem("没有可用的联系场景，请检查主动互动设置和当前会话的联系策略。")
     kind = kinds[0]
     mock = {
         "starts_at": now,
@@ -572,6 +664,7 @@ def decisions(c: DB, w: str, p: ListQuery) -> Row:
 def today(c: DB, w: str, now: int) -> Row:
     """Fetch only the small projections used on first paint."""
     s, cfg = settings(c, w)
+    dispatch = bindings.delivery_states(c, w, now=now).get(w, {})
     start, end = day_bounds(now, cfg.timezone)
     activities = life.timeline(c, w, start, end, limit=18)["items"]
     current = next(
@@ -632,8 +725,8 @@ def today(c: DB, w: str, now: int) -> Row:
             WHERE t.world_id=? AND t.hidden=0 AND (a.kind='private' OR t.person_id IS NULL)""",
             (start, now, w),
         ),
-        "delivery": bool(s["delivery"]),
-        "pause": s["pause_until"],
+        "delivery": bool(dispatch.get("delivery")),
+        "pause": dispatch.get("pause_until", s["pause_until"]),
         "global_pause": value(c, "SELECT paused_until FROM control"),
         "revision": s["revision"],
         "state": life.state(c, w, now),
@@ -780,6 +873,7 @@ def library(c: DB, w: str, op: str, p: ListQuery) -> Row:
         if op == "suggestions":
             r["body"] = unpack(r["body"])
             r["body"].pop("project_idea", None)
+            r["body"].pop("_sources", None)
             r["label"] = people.display(access(c, w, r["contact_id"], clock()).contact)
         if op == "tasks":
             r.pop("payload")

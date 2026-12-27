@@ -2,6 +2,7 @@
 import { computed } from "vue";
 import { CalendarClock } from "@lucide/vue";
 import { zone, zoneName, when, day, time, state, shift, stamp } from "../state";
+import DayBand from "../ui/DayBand.vue";
 import DateField from "./DateField.vue";
 const props = defineProps<{
   mode: "hours" | "range" | "instant";
@@ -9,6 +10,7 @@ const props = defineProps<{
   tz?: string;
   labels?: [string, string];
   suggest?: number;
+  band?: "quiet" | "allow";
 }>();
 const start = defineModel<string | number | null>("start");
 const end = defineModel<string | number | null>("end");
@@ -83,10 +85,17 @@ const invalid = computed(() =>
     <div v-if="title" class="row between wrap">
       <strong>{{ title }}</strong><small>{{ zoneName(localZone) }}</small>
     </div>
+    <DayBand
+      v-if="mode === 'hours' && band"
+      v-model:start="start"
+      v-model:end="end"
+      :labels="labels"
+      :allow="band === 'allow'"
+    />
     <div :class="{ fields: mode !== 'instant' }">
       <label class="field"
         >{{ labels?.[0] || (mode === "instant" ? "排期" : "开始") }}
-        <input v-if="mode === 'hours'" type="time" v-model="start" />
+        <UiDate v-if="mode === 'hours'" type="time" v-model="start" />
         <DateField
           v-else
           :model-value="Number(start) || null"
@@ -96,7 +105,7 @@ const invalid = computed(() =>
       </label>
       <label class="field" v-if="mode !== 'instant'"
         >{{ labels?.[1] || "结束" }}
-        <input v-if="mode === 'hours'" type="time" v-model="end" />
+        <UiDate v-if="mode === 'hours'" type="time" v-model="end" />
         <DateField
           v-else
           :model-value="Number(end) || null"
@@ -107,7 +116,7 @@ const invalid = computed(() =>
     </div>
     <div v-if="days" class="chip-group" role="group" aria-label="生效日期">
       <label v-for="n in 7" :key="n" class="chip"
-        ><input type="checkbox" v-model="days" :value="n" />周{{
+        ><UiInput type="checkbox" v-model="days" :value="n" />周{{
           "一二三四五六日"[n - 1]
         }}</label
       >

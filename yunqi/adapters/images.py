@@ -23,7 +23,7 @@ from yarl import URL
 
 from ..domain.core import Conflict, Problem, Row, clock, digest, pack, uid, unpack
 from ..domain.decisions import autonomous_art_allowed
-from ..domain.policy import settings
+from ..domain.policy import access, settings
 from ..domain.settings import Form, Short
 from ..services import clean_output, media, usage
 from ..services.bindings import binding
@@ -433,13 +433,38 @@ class Images:
                 ) from None
         return result
 
-    async def draw(self, job: Row, d: media.Drawing, umo: str) -> Row:
+    async def draw(
+        self, job: Row, d: media.Drawing, umo: str, *, endpoint: str = ""
+    ) -> Row:
         """Validate source revisions before billing and again before retaining any output."""
         w, epoch, task = job["world_id"], job["epoch"], job["id"]
+        request = unpack(job["payload"])
+        cover = bool(request.get("slot") or request.get("cover"))
+        if cover and not endpoint:
+            endpoint = await self.db.read(
+                lambda c: media.space_settings(c, w)[0]["adapter"]
+            )
+
+        def effective(c: DB):
+            if d.contact:
+                ctx = access(c, w, d.contact, clock())
+                if endpoint and endpoint != ctx.contact["adapter"]:
+                    raise Problem("所选会话不属于绘图平台。")
+                return ctx.config
+            if cover:
+                scope, publisher = media.space_settings(c, w)
+                if scope["adapter"] != endpoint or (
+                    request.get("publisher_key")
+                    and request["publisher_key"] != publisher.creative.space_account
+                ):
+                    raise Conflict("空间配图的发布账号已变更。")
+                return publisher
+            return settings(c, w, adapter=endpoint)[1]
+
         async with self._lock:
             async with self._settings:
                 (rev, cfg), world = await self.db.read(
-                    lambda c: (config(c, w), settings(c, w)[1])
+                    lambda c: (config(c, w), effective(c))
                 )
                 key = await self.files.run(_key, self._secret(w), cfg.base)
             if not key or not cfg.base or not cfg.model:
@@ -447,7 +472,6 @@ class Images:
             if rev != d.revision:
                 raise Conflict("绘图服务配置已变更。")
             attempts = cfg.attempts or self.providers.policy(world, "images").attempts
-            request = unpack(job["payload"])
             origin = (
                 "requested"
                 if request.get("request")
@@ -457,7 +481,13 @@ class Images:
             )
             info = await self.db.read(
                 lambda c: media.scene(
-                    c, w, d, clock(), origin=origin, timed=bool(request.get("slot"))
+                    c,
+                    w,
+                    d,
+                    clock(),
+                    origin=origin,
+                    timed=bool(request.get("slot")),
+                    adapter=endpoint,
                 )
             )
             if (
@@ -474,31 +504,34 @@ class Images:
                     "SELECT 1 FROM background_task WHERE world_id=? AND id=? AND epoch=? AND kind='images' AND state='running'",
                     (w, task, epoch),
                 )
-                policy = settings(c, w)[1].creative
+                current_cfg = effective(c)
+                policy = current_cfg.creative
                 if request.get("slot"):
                     from ..services.space import require_slot
 
                     require_slot(c, w, request["slot"], clock())
                     if not policy.space_image or not policy.space_image_probability:
                         raise Conflict("空间配图已关闭。")
-                elif (
-                    request.get("auto")
-                    and not policy.auto_draw
-                    and not media.space_cover_allowed(
+                elif cover:
+                    event = one(
                         c,
-                        w,
-                        one(
-                            c,
-                            "SELECT * FROM life_event WHERE world_id=? AND id=?",
-                            (w, d.event),
-                        ),
+                        "SELECT * FROM life_event WHERE world_id=? AND id=?",
+                        (w, d.event),
                     )
-                    or request.get("request")
-                    and not policy.requested_draw
+                    if not media.space_cover_allowed(c, w, event, cfg=current_cfg):
+                        raise Conflict("空间配图已关闭。")
+                elif (request.get("auto") and not policy.auto_draw) or (
+                    request.get("request") and not policy.requested_draw
                 ):
                     raise Conflict("绘图能力已关闭。")
                 if config(c, w)[0] != rev or info != media.scene(
-                    c, w, d, clock(), origin=origin, timed=bool(request.get("slot"))
+                    c,
+                    w,
+                    d,
+                    clock(),
+                    origin=origin,
+                    timed=bool(request.get("slot")),
+                    adapter=endpoint,
                 ):
                     raise Conflict("绘图来源或授权已经变化。")
 
@@ -512,6 +545,7 @@ class Images:
                     umo=umo,
                     trace=task,
                     contact=d.contact,
+                    endpoint=endpoint,
                     check=current,
                 )
                 prompt = proposal["prompt"] + "\n避免 " + "、".join(proposal["avoid"])
@@ -556,6 +590,7 @@ class Images:
                 clock(),
                 estimate(prompt),
                 contact=d.contact,
+                endpoint=endpoint,
                 trace=task,
             )
 
@@ -563,8 +598,7 @@ class Images:
                 current(c)
                 if (
                     cfg.attempts is None
-                    and self.providers.policy(settings(c, w)[1], "images").attempts
-                    != attempts
+                    and self.providers.policy(effective(c), "images").attempts != attempts
                 ):
                     raise Conflict("绘图尝试次数已变更。")
                 c.execute(
@@ -654,14 +688,16 @@ class Images:
                                     d.event
                                     and (
                                         proactive_art
-                                        or media.space_cover_allowed(c, w, event)
+                                        or (
+                                            cover and media.space_cover_allowed(c, w, event)
+                                        )
                                     )
                                 )
                             )
                         )
                         if publishable:
                             try:
-                                media.allowed(c, w, "publish")
+                                media.allowed(c, w, "publish", adapter=endpoint)
                             except Problem:
                                 publishable = False
                         role_work = bool(automatic and d.event and not d.contact)
@@ -690,6 +726,7 @@ class Images:
                                     w,
                                     item,
                                     clock(),
+                                    adapter=endpoint,
                                     file=f,
                                     source="edit" if ref_count else "generate",
                                     scene={

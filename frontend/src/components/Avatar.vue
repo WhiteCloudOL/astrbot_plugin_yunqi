@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import { Users, CloudSun } from "@lucide/vue";
+import { Users } from "@lucide/vue";
 const props = defineProps<{
   label?: string;
   group?: boolean;
@@ -19,7 +19,13 @@ const index = computed(() => (glyph.value.codePointAt(0) || 0) % 5);
 </script>
 <template>
   <span aria-hidden="true" :class="['avatar', 'tone-' + index, { role }]">
-    <CloudSun v-if="role && (!image || broken)" />
+    <img
+      v-if="role && (!image || broken)"
+      class="cat-art"
+      src="../assets/characters/avatar-xiaoqi.webp"
+      alt=""
+      decoding="async"
+    />
     <img
       v-else-if="!broken && image?.startsWith('data:image/jpeg;base64,')"
       :src="image"

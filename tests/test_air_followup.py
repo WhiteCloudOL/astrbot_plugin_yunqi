@@ -5,12 +5,13 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
+from active_roles import create_active
+
 from yunqi.domain.core import Incoming, Scope, Target, digest, pack, uid, zone
 from yunqi.jobs import leases
 from yunqi.jobs.dispatch import Dispatch
 from yunqi.services import (
     air,
-    bindings,
     conversation,
     life,
     local_context,
@@ -65,7 +66,7 @@ def test_continuous_group_traffic_waits_for_a_pause():
             f"正在讨论第 {index} 条消息",
             wake=False,
         )
-        service.feed(current, inc, 5, remember=False)
+        assert service.feed(current, inc, 5, remember=False) == at + 5
         assert not service.take(at)
     assert not service.take(142)
     (window,) = service.take(143)
@@ -74,9 +75,10 @@ def test_continuous_group_traffic_waits_for_a_pause():
     assert len(window.parts) <= 12
     # An interjection while the model is running must not erase a still-open turn.
     interjection = replace(inc, at=144, text="哈哈", fingerprint=uid())
-    service.feed(
+    due = service.feed(
         replace(current, generation=index + 1, at=144), interjection, 5, remember=False
     )
+    assert due is None
     assert not service.take(149)
     service.release(window)
     (follow,) = service.take(149)
@@ -145,7 +147,7 @@ def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(
         )
 
     def seed(c):
-        w = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+        w = create_active(c, target, "", "Asia/Shanghai", now - 3600)
         c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
         s = people.ingest(c, incoming(now - 300, "你好"))
         people.edit(
@@ -305,7 +307,7 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
     db = Database(tmp_path)
     target = Target("demo", "local", "bot", "login", "stable", "云")
     started = asyncio.Event()
-    finished = asyncio.Event()
+    cancelled = asyncio.Event()
     calls = []
 
     def incoming(user, text, at, *, wake=False):
@@ -314,7 +316,7 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
         )
 
     def seed(c):
-        w = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+        w = create_active(c, target, "", "Asia/Shanghai", now - 3600)
         c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
         s = people.ingest(c, incoming("one", "你好", now - 100, wake=True))
         people.edit(
@@ -342,7 +344,11 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
         calls.append(data["rules"])
         if len(calls) == 1:
             started.set()
-            await finished.wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
         return {
             "action": "reply",
             "reason": "open_invitation",
@@ -377,8 +383,8 @@ def test_group_floor_changes_cancel_review_and_hide_private_persona(tmp_path, mo
                 assert not pending.done()
                 assert not service.take(now)
                 assert len(calls) == 1
-                finished.set()
                 await pending
+                assert cancelled.is_set()
             await evaluate()
             assert not await db.read(lambda c: value(c, "SELECT count(*) FROM job"))
             assert not service._reviews
@@ -436,7 +442,7 @@ def test_local_group_triggers_work_with_air_off_without_disclosing_messages(
                     "rules": {
                         "air": "off",
                         "reply_aliases": ["云仔"],
-                        "reply_interests": ["露营"],
+                        "reply_interests": ["露营", "AI"],
                     },
                     "permissions": {
                         key: {"effect": "allow"} for key in ("observe", "group_reply")
@@ -452,7 +458,7 @@ def test_local_group_triggers_work_with_air_off_without_disclosing_messages(
         service = air.Air(db, SimpleNamespace())
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(
@@ -474,6 +480,10 @@ def test_local_group_triggers_work_with_air_off_without_disclosing_messages(
                 ("name", "小云，在吗？", "呼唤角色"),
                 ("alias", "云仔，你觉得烘焙怎么样？", "呼唤角色"),
                 ("interest", "我最近在研究露营装备", "露营"),
+                ("peer", "我最近在研究露营装备", ""),
+                ("reopened", "大家最近在研究露营装备吗？", "露营"),
+                ("interest-ascii", "我最近在研究AI绘画", "AI"),
+                ("substring", "我最近在研究painting技巧", ""),
                 ("profile-name", "小栖，在吗？", "呼唤角色"),
                 ("profile-alias", "糯米，你知道吗？", "呼唤角色"),
                 ("profile-interest", "最近发现摄影构图很有意思", "摄影"),
@@ -488,6 +498,14 @@ def test_local_group_triggers_work_with_air_off_without_disclosing_messages(
                 assert {"adapter": target.adapter, "group_id": group} in await db.read(
                     lambda c: people.watched_groups(c, now)
                 )
+                if group in ("peer", "reopened"):
+                    peer = replace(
+                        incoming(group, "等我回复你", now - 17), quoted=True, reply_to="two"
+                    )
+                    previous = await db.write(
+                        lambda c, peer=peer: people.ingest(c, peer, observing=True)
+                    )
+                    service.remember(previous, peer)
                 inc = incoming(group, body, now - 4)
                 s = await db.write(lambda c, inc=inc: people.ingest(c, inc, observing=True))
                 service.feed(s, inc, 3)
@@ -535,7 +553,7 @@ def test_model_group_assesses_one_window_and_does_not_fall_back_to_rule(
         )
 
     def seed(c):
-        world = bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+        world = create_active(c, target, "", "Asia/Shanghai", now - 3600)
         c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (world,))
         s = people.ingest(c, incoming("你好", now - 100, wake=True))
         people.edit(
@@ -578,6 +596,44 @@ def test_model_group_assesses_one_window_and_does_not_fall_back_to_rule(
             assert [item[2] for item in calls[0]["thread"]] == messages
             assert not service.take(now + 8)
             assert not await db.read(lambda c: value(c, "SELECT count(*) FROM job"))
+            # A later invitation from another member must not carry the
+            # original author's blocked topic into the model.
+            await db.write(
+                lambda c: people.edit(
+                    c,
+                    s.world,
+                    people.Edit.model_validate(
+                        {
+                            "contact": s.member,
+                            "revision": people.detail(c, s.world, s.member, now)[
+                                "revision"
+                            ],
+                            "rules": {"blocked": ["露营装备"]},
+                        }
+                    ),
+                    now,
+                )
+            )
+            for item in (
+                incoming("我带了露营装备", now - 4),
+                replace(incoming("云仔，你觉得呢？", now - 3), user="two"),
+            ):
+                scope = await db.write(
+                    lambda c, item=item: people.ingest(c, item, observing=True)
+                )
+                service.feed(scope, item, 3)
+            await service.evaluate(service.take(now)[0], allow_model=True)
+            assert len(calls) == 1
+            assert (
+                await db.read(
+                    lambda c: value(
+                        c,
+                        "SELECT count(*) FROM observation WHERE contact_id=? AND reason='topic'",
+                        (s.contact,),
+                    )
+                )
+                == 1
+            )
             await db.write(
                 lambda c: people.edit(
                     c,
@@ -626,7 +682,7 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
         return {
             "action": "reply",
             "reason": "new_progress",
-            "ref": data["thread"][-1][0],
+            "ref": "m0" if len(data["thread"]) == 2 else data["thread"][-1][0],
             "tone": "light",
         }
 
@@ -635,7 +691,7 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
         service = air.Air(db, SimpleNamespace(run=judge))
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(
@@ -657,6 +713,17 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
                     ],
                 ),
                 ("ordinary", [("one", "刚把新买的键盘装好，声音好舒服")]),
+                (
+                    "changed",
+                    [
+                        ("one", "大家知道哪种露营路线适合新手吗？"),
+                        ("one", "换个话题，聊聊键盘吧"),
+                    ],
+                ),
+                (
+                    "declined",
+                    [("one", "这个话题先别再提了"), ("two", "最近天气真不错")],
+                ),
             ):
 
                 def receive(c, user, body, at, group=group):
@@ -683,18 +750,15 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
                     )
                     service.feed(scope, inc, 3)
                 await service.evaluate(service.take(now)[0], allow_model=True)
-                assert (
-                    await db.read(
-                        lambda c, scope=scope: value(
-                            c,
-                            "SELECT count(*) FROM candidate WHERE contact_id=?",
-                            (scope.contact,),
-                        )
+                assert await db.read(
+                    lambda c, scope=scope: value(
+                        c,
+                        "SELECT count(*) FROM candidate WHERE contact_id=?",
+                        (scope.contact,),
                     )
-                    == 1
-                )
+                ) == int(group not in ("changed", "declined"))
                 assert [item[2] for item in calls[-1]] == [body for _, body in messages]
-            assert len(calls) == 3
+            assert len(calls) == 5
             await db.write(
                 lambda c: c.execute(
                     "UPDATE world_settings SET settings=? WHERE world_id=?",
@@ -722,7 +786,7 @@ def test_group_model_reviews_unanswered_invitation_and_shared_discussion(
             sleeping = replace(sleeping, wake=False)
             service.feed(scope, sleeping, 3)
             await service.evaluate(service.take(now)[0], allow_model=True)
-            assert len(calls) == 3
+            assert len(calls) == 5
             assert (
                 await db.read(
                     lambda c: value(
@@ -768,7 +832,7 @@ def test_group_model_reviews_short_semantic_continuation_across_windows(
         service = air.Air(db, SimpleNamespace(run=judge))
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(
@@ -849,7 +913,7 @@ def test_group_opening_prefers_recent_public_conversation_and_contextual_weather
         service = air.Air(db, providers)
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 7200)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 7200)
             )
             await db.write(
                 lambda c: c.execute(
@@ -975,7 +1039,7 @@ def test_group_target_keeps_personal_limits_after_an_interjection(tmp_path, monk
         service = air.Air(db, SimpleNamespace(run=judge))
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(
@@ -1038,7 +1102,7 @@ def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, mon
         service = air.Air(db, SimpleNamespace(run=judge))
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(
@@ -1049,6 +1113,7 @@ def test_peer_address_survives_split_turns_and_a_role_interjection(tmp_path, mon
             for group, first, follow in (
                 ("age", "？", "18么"),
                 ("mentioned", "消息", "大家说的那件事你知道吗？"),
+                ("reported", "消息", "大家刚才说的那件事你知道吗？"),
                 ("quoted", "消息", "谁知道你原本说了什么？"),
                 ("phone", "手机坏了", "只能等修好发给你了"),
             ):
@@ -1188,7 +1253,7 @@ def test_sparse_group_window_recovers_verified_peer_without_leaking_other_histor
         service = air.Air(db, None, HostHistory(host))
         try:
             world = await db.write(
-                lambda c: bindings.create(c, target, "", "Asia/Shanghai", now - 3600)
+                lambda c: create_active(c, target, "", "Asia/Shanghai", now - 3600)
             )
             await db.write(
                 lambda c: c.execute(

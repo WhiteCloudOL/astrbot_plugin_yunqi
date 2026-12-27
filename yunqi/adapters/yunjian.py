@@ -139,7 +139,7 @@ class Yunjian:
             except PermissionError:
                 status, message = (
                     "unauthorized",
-                    "云笺暂未允许连接。请检查它的运行状态和「记忆范围与隐私」中的插件联动权限。",
+                    "云笺暂未允许连接。请检查它的运行状态和「记忆范围与联动」中的插件联动权限。",
                 )
             except (ValueError, AttributeError, TypeError, KeyError):
                 status, message = "incompatible", "需要云笺契约版本 1 和私聊单次跟进能力。"
@@ -371,6 +371,7 @@ class Yunjian:
                         and ref["id"] == item.get("id")
                         and ref["revision"] == item.get("revision")
                         and isinstance(item.get("text"), str)
+                        and len(item["text"]) <= 2000
                         and bool(item["text"].strip())
                         and all(item.get(k) == v for k, v in source.items())
                         and (bool(s.group) or wider or not item.get("group_id"))
@@ -410,6 +411,9 @@ class Yunjian:
                 def permitted(c: DB):
                     self._scope(c, s, follow=False)
                     accepted = []
+                    # Spend the existing automatic page allowance on whole facts.
+                    # Never fall through to an older plan if its revision won't fit.
+                    remaining = 4 * 360
                     for item in items:
                         origin = item.get("source_session_id")
                         if not isinstance(origin, str) or not origin:
@@ -431,22 +435,23 @@ class Yunjian:
                         ):
                             continue
                         summary = {
-                            "text": item["text"][:360],
+                            "text": item["text"],
                             "subject": item.get("subject", ""),
                             "plan_status": item.get("plan_status", ""),
                         }
-                        if automatic:
-                            # Yunqi's self denotes the bot, but a memory's self
-                            # is the account whose statement was recorded.
-                            summary["subject"] = {
-                                "self": "当前发言者本人",
-                                "assistant": "角色当时的发言",
-                                "reported": "转述，未经本人确认",
-                                "dialogue": "对话摘要",
-                                "interaction": "互动经过",
-                                "image": "图片说明",
-                                "context": "情境资料",
-                            }.get(summary["subject"], "历史资料")
+                        # Yunqi's self denotes the bot. In a memory, self means
+                        # the original speaker, possibly another group member.
+                        summary["subject" if automatic else "label"] = {
+                            "self": ("当前发言者本人" if automatic else "你的自述")
+                            if item.get("user_id") == owner
+                            else "其他群友自述",
+                            "assistant": "角色当时的发言",
+                            "reported": "转述，未经本人确认",
+                            "dialogue": "对话摘要",
+                            "interaction": "互动经过",
+                            "image": "图片说明",
+                            "context": "情境资料",
+                        }.get(summary["subject"], "历史资料")
                         stamp = item.get("event_at")
                         if type(stamp) in (int, float) and 0 <= stamp < 253402300800:
                             summary["event_at"] = int(stamp)
@@ -461,8 +466,18 @@ class Yunjian:
                                 "at": int(target["at"]),
                                 "precision": target["precision"],
                             }
+                            if isinstance(tz := target.get("timezone"), str) and tz:
+                                try:
+                                    zone(tz)
+                                except Problem:
+                                    summary.pop("target_time")
+                                else:
+                                    summary["target_time"]["timezone"] = tz
                         if summary not in accepted:
+                            if automatic and len(summary["text"]) > remaining:
+                                break
                             accepted.append(summary)
+                            remaining -= len(summary["text"])
                     return accepted
 
                 result = await self.db.read(permitted)
@@ -505,7 +520,38 @@ class Yunjian:
             results = await self.recall(event, s, query, pending=pending)
             if not results:
                 return "当前范围没有可用的相关记忆。"
-            return "相关记忆\n" + "\n".join("· " + row["text"] for row in results)
+            lines = ["相关记忆"]
+            remaining = 8 * 360
+            for row in results:
+                labels = [row["label"]]
+                if status := {
+                    "pending": "计划中",
+                    "completed": "已完成",
+                    "cancelled": "已取消",
+                    "unknown": "进度未知",
+                }.get(row["plan_status"]):
+                    labels.append(status)
+                target = row.get("target_time")
+                if row["plan_status"] == "pending" and target and target.get("timezone"):
+                    try:
+                        at = datetime.fromtimestamp(target["at"], zone(target["timezone"]))
+                    except (ValueError, OverflowError, OSError, Problem):
+                        pass
+                    else:
+                        labels.append(
+                            at.strftime(
+                                "%Y-%m-%d（仅日期）"
+                                if target["precision"] == "day"
+                                else "%Y-%m-%d %H:%M %z"
+                            )
+                        )
+                line = "· 【" + " · ".join(labels) + "】" + row["text"]
+                if len(line) > remaining:
+                    lines.append("还有记录未显示，请缩小查找范围。")
+                    break
+                lines.append(line)
+                remaining -= len(line) + 1
+            return "\n".join(lines)
         owner_id = await self.db.read(lambda c: self._scope(c, s))
         api = self._api()
         limits = self._caps["limits"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..domain import layers
 from ..domain.core import (
     FOREVER,
     Conflict,
@@ -20,11 +21,14 @@ from ..domain.core import (
 )
 from ..domain.decisions import intensity
 from ..domain.policy import access, address, contact_row, policy_version, relation, settings
+from ..domain.scopes import row_keys
 from ..domain.settings import (
     ACTIONS,
+    KINDS,
     Action,
     Address,
     Form,
+    Kind,
     Permission,
     Profile,
     Relation,
@@ -32,7 +36,8 @@ from ..domain.settings import (
     Title,
 )
 from ..storage.database import DB, audit, changed, need, one, rows, value
-from .bindings import discover_scope, locate
+from . import platforms
+from .bindings import locate, lookup
 
 
 class Edit(Form):
@@ -42,6 +47,7 @@ class Edit(Form):
     address: Address | None = None
     relation: Relation | None = None
     rules: Rules | None = None
+    kind_pins: list[Kind] | None = None
     permissions: dict[Action, Permission] | None = None
     account_denied: list[Action] | None = None
     clear_overrides: bool = False
@@ -90,7 +96,20 @@ def ingest(
     if b["state"] == "paused" and not register:
         return None
     w = b["world_id"]
-    s, cfg = settings(c, w)
+    if not platforms.enabled(c, w, inc.target.adapter):
+        return None
+    s, cfg = settings(
+        c,
+        w,
+        now=inc.at,
+        contact={
+            "kind": "group" if inc.group else "private",
+            "platform": inc.target.platform,
+            "adapter": inc.target.adapter,
+            "bot_account": inc.target.bot_account,
+            "umo": inc.umo,
+        },
+    )
     if inc.user in cfg.bots:
         return None
     if not inc.wake and not inc.command and not observing:
@@ -196,11 +215,25 @@ def ingest(
             "INSERT INTO audience_endpoint VALUES(?,?,?,?,?,?)",
             (w, aid, *endpoint, inc.umo),
         )
-    c.execute(
+    attached = c.execute(
         """INSERT INTO route VALUES(?,?,?,?,?) ON CONFLICT(world_id,umo) DO UPDATE SET
-        audience_id=excluded.audience_id,seen_at=max(seen_at,excluded.seen_at),epoch=excluded.epoch""",
+        seen_at=max(seen_at,excluded.seen_at),epoch=excluded.epoch
+        WHERE route.audience_id=excluded.audience_id""",
         (w, inc.umo, aid, inc.at, b["epoch"]),
     )
+    if not attached.rowcount:
+        # A new login can reuse the very same UMO. Retire work for its previous
+        # recipient before logging back in could make an old job eligible again.
+        c.execute(
+            "UPDATE route SET audience_id=?,seen_at=?,epoch=? WHERE world_id=? AND umo=?",
+            (aid, inc.at, b["epoch"], w, inc.umo),
+        )
+        c.execute(
+            "UPDATE world_settings SET security_version=security_version+1 WHERE world_id=?",
+            (w,),
+        )
+        s["security_version"] += 1
+        platforms.retire(c, w, inc.at, reason="binding_changed")
     if inc.group:
         group = _touch(c, w, aid, None, inc.group_name, inc.at)
         if group["hidden"]:
@@ -294,8 +327,12 @@ def attach(c: DB, recent: list[tuple[Target, str, str, str, int]], tz: str) -> i
             (target.host_key, target.adapter, umo, target.bot_account, target.platform),
         ):
             continue
-        b = discover_scope(c, target, group, tz, now)
-        if not b or b["state"] != "active":
+        b = lookup(c, target, group)
+        if (
+            not b
+            or b["state"] != "active"
+            or not platforms.enabled(c, b["world_id"], target.adapter)
+        ):
             continue
         w = b["world_id"]
         if value(
@@ -304,7 +341,7 @@ def attach(c: DB, recent: list[tuple[Target, str, str, str, int]], tz: str) -> i
             (w, *endpoint, umo),
         ):
             continue
-        _, cfg = settings(c, w)
+        _, cfg = settings(c, w, adapter=target.adapter)
         if "record" in cfg.denied or (user and user in cfg.bots):
             continue
         pid = (
@@ -375,7 +412,7 @@ def watched_groups(c: DB, now: int) -> list[Row]:
     """
     groups = rows(
         c,
-        """SELECT b.world_id,b.adapter,a.group_id,t.id FROM routed_audience b
+        """SELECT b.world_id,b.adapter,a.group_id,t.id FROM enabled_audience b
         JOIN audience a ON a.world_id=b.world_id AND a.id=b.audience_id
         JOIN contact t ON t.world_id=b.world_id AND t.id=b.audience_id
         WHERE b.state='active' AND b.platform!='webchat' AND a.kind='group' AND t.hidden=0""",
@@ -616,12 +653,11 @@ def initialize_primary_relation(c: DB, w: str, ident: str, now: int) -> None:
     """Seed a newly eligible scoped relationship without overwriting any prior evidence."""
     start = one(
         c,
-        """SELECT coalesce(p.starting_intimacy,50) AS score
+        """SELECT x.starting_intimacy AS score
         FROM contact t JOIN primary_access x ON x.world_id=t.world_id AND x.contact_id=t.id
         JOIN membership m ON (m.world_id,m.audience_id,m.person_id)=(t.world_id,t.audience_id,t.person_id)
         JOIN audience_endpoint d ON (d.world_id,d.audience_id)=(t.world_id,t.audience_id)
         LEFT JOIN contact g ON g.world_id=t.world_id AND g.id=t.audience_id
-        LEFT JOIN primary_policy p ON p.world_id=t.world_id
         WHERE t.world_id=? AND t.id=? AND x.is_primary=1 AND m.active=1
           AND d.platform!='webchat' AND coalesce(g.hidden,0)=0
           AND NOT EXISTS (SELECT 1 FROM relationship r WHERE (r.world_id,r.audience_id,r.person_id)=
@@ -817,10 +853,16 @@ def detail(c: DB, w: str, ident: str, now: int) -> Row:
         "relation": rel,
         "history": history,
         "rules": unpack(t["overrides"]),
+        "kind_pins": sorted(ctx.settings.get("session_rules", {}).get("per_kind", {}))
+        if len(row_keys(t)) == 3 and not (group and p)
+        else None,
         "effective_rules": ctx.rules.model_dump(),
-        "inherited": (parent.rules if parent else ctx.windows[0]).model_dump(),
+        "inherited": (
+            parent.rules if parent else ctx.settings.get("parent_rules", ctx.windows[0])
+        ).model_dump(),
         "parent_effects": parent.effects if parent else {},
         "delivery": bool(ctx.settings["delivery"]),
+        "platform_enabled": bool(t["platform_enabled"]),
         "paused_until": ctx.paused_until,
         "permissions": ctx.local,
         "effects": ctx.effects,
@@ -989,16 +1031,38 @@ def edit(c: DB, w: str, form: Edit, now: int, *, actor: str = "admin") -> Row:
         _address(c, t, form.address, "admin")
     if form.relation:
         update_relation(c, {**t, "profile": pack(profile.model_dump())}, form.relation, now)
+    keys = row_keys(t)
+    route = len(keys) == 3 and (t["kind"] != "group" or not pid)
+    shared = route and bool(form.rules or form.permissions or form.clear_overrides)
+    patch = layers.lookup(c, keys[-1:]).get(keys[-1], {}).get("patch", {}) if shared else {}
+    personal = dict(patch.get("rules", {}))
+    contacts = {} if form.clear_overrides else dict(personal.pop("contacts", {}))
     if form.rules or form.clear_overrides:
         overrides = (
             {} if form.clear_overrides else form.rules.model_dump(exclude_unset=True)
         )
         if overrides.pop("contacts", None):
             raise Problem("请通过联系权限设置单项开关。")
-        c.execute(
-            "UPDATE contact SET overrides=? WHERE world_id=? AND id=?",
-            (pack(overrides), w, form.contact),
-        )
+        if shared:
+            if form.kind_pins is not None and not form.clear_overrides:
+                # The editor displays the resolved map. Only explicitly selected
+                # categories belong to this conversation, even for equal limits.
+                limits = overrides.pop("per_kind", {})
+                if form.kind_pins:
+                    overrides["per_kind"] = {
+                        kind: limits.get(kind) for kind in sorted(set(form.kind_pins))
+                    }
+            personal = overrides
+            if t["overrides"] != "{}":
+                c.execute(
+                    "UPDATE contact SET overrides='{}' WHERE world_id=? AND id=?",
+                    (w, form.contact),
+                )
+        else:
+            c.execute(
+                "UPDATE contact SET overrides=? WHERE world_id=? AND id=?",
+                (pack(overrides), w, form.contact),
+            )
     if form.clear_overrides:
         c.execute(
             "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ?", key
@@ -1008,6 +1072,12 @@ def edit(c: DB, w: str, form: Edit, now: int, *, actor: str = "admin") -> Row:
             "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ? AND action=?",
             (*key, action),
         )
+        if shared and action in {"private", "observe", "air_model", *KINDS}:
+            contacts.pop(action, None)
+            if pref.expires_at is None:
+                if pref.effect != "inherit":
+                    contacts[action] = pref.effect == "allow"
+                continue
         if pref.effect != "inherit":
             c.execute(
                 "INSERT INTO policy VALUES(?,?,?,?,?,?,?,1)",
@@ -1015,6 +1085,25 @@ def edit(c: DB, w: str, form: Edit, now: int, *, actor: str = "admin") -> Row:
             )
         if pref.effect == "deny" and action in ("learn", "record", "reference"):
             purge_learning(c, w, t)
+    if shared:
+        if contacts:
+            personal["contacts"] = contacts
+        if personal != patch.get("rules", {}):
+            if personal:
+                patch["rules"] = personal
+            else:
+                patch.pop("rules", None)
+            layers.store(c, keys[-1], patch, t["adapter"], t)
+            for peer in rows(
+                c,
+                """SELECT t.world_id,t.id FROM audience_endpoint d
+                       JOIN audience a ON a.world_id=d.world_id AND d.audience_id=a.id
+                       JOIN contact t ON t.world_id=d.world_id AND t.audience_id=d.audience_id
+                        AND t.person_id IS a.private_person
+                       WHERE d.adapter=? AND d.platform=? AND d.bot_account=? AND d.umo=? AND d.world_id<>?""",
+                (t["adapter"], t["platform"], t["bot_account"], t["umo"], w),
+            ):
+                invalidate(c, peer["world_id"], peer["id"], now)
     if form.account_denied is not None:
         if set(form.account_denied) & {"learn", "record", "reference"}:
             for related in rows(
@@ -1157,7 +1246,17 @@ def erase(
             (w, t["person_id"]),
         )
     purge_learning(c, w, t)
-    c.execute("DELETE FROM delivery_settings WHERE world_id=? AND contact_id=?", (w, ident))
+    from . import output_settings
+
+    output_settings.erase(c, w, t)
+    keys = row_keys(t)
+    if len(keys) == (4 if t["kind"] == "group" else 3):
+        removed = sum(
+            c.execute(f"DELETE FROM {table} WHERE scope=?", (keys[-1],)).rowcount
+            for table in ("policy_layer", "model_choice", "template_revision")
+        )
+        if removed:
+            c.execute("UPDATE control SET revision=revision+1 WHERE id=1")
     c.execute("DELETE FROM delivery_plan WHERE world_id=? AND contact_id=?", (w, ident))
     if t["kind"] == "private":
         for table in ("book", "phrase", "audience_progress"):
