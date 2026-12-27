@@ -3,5 +3,5 @@
 from pathlib import Path
 
 PLUGIN = "astrbot_plugin_yunqi"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 RESOURCES = Path(__file__).resolve().parents[1] / "resources"

@@ -211,7 +211,6 @@ Supported versions can sync activities, works and facts linked to journals. Priv
 | --- | --- |
 | Scheduled contact never happened | **禁止所有外发**, platform and chat switches, active pauses, quiet hours, daily limits and **处理轨迹** |
 | Profile generation unavailable | **暂停额外模型调用**, the selected text provider and token limits |
-| Scheduled contact never happened | **禁止所有外发**, role and contact switches, quiet hours, daily limits and **处理轨迹** |
 | A public chat misses a private fact | Group replies only use shareable context. Private chats and group memberships keep distinct profiles |
 
 A verified OneBot withdrawal stops affected pending learning and removes traceable automatic suggestions. Reviewed terms remain. Sent messages and requests already submitted to a provider cannot be recalled.
@@ -242,11 +241,12 @@ Reading can continue with publishing off. Comments require publishing to be enab
 ## Upgrading
 
 1. Back up the plugin, data and legacy configuration together. Stop the old instance, upload the replacement ZIP and keep the data folder in place.
-4. Migration **037** moves role preferences to known platforms and conversations. A profile with no known platform keeps its preferences until the first platform selection. Recheck contact settings, model choices, prompts and budgets.
+2. Updating from v1.2.3 to v1.2.4 runs migrations **036** and **037**. Yunqi retains active bot connections with message history and moves role preferences to known platforms and conversations. A profile with no known platform keeps its preferences until the first platform selection.
 3. Verify **设置 → 启用平台** and **角色 → 平台与人设**. Disabled routes retire pending plans. Affected posts return to drafts and one-time follow-ups need fresh confirmation.
-- **Restore** · A restore pauses outbound activity. Keep local bot selections, interaction settings, models, prompts, output rules and limits. Usage comes from the snapshot. Roll back code and data together.
+4. Check contact settings, model choices, prompts and budgets, especially when several roles share one bot.
 
-- **Restore** · Matching local bot choices stay in effect. A snapshot cannot reactivate a bot. Roll back code and data together.
+- **Restore** · A restore pauses outbound activity and keeps local bot selections, interaction settings, models, prompts, output rules and limits. Usage comes from the snapshot. Restoring a snapshot cannot reactivate a disabled bot.
+- **Roll back** · Restore the plugin, configuration and data from the same backup.
 - **Load failure** · For **独立任务清单不完整**, try **重载** and check that code and resources match.
 - **Move accounts** · Enable the target bot before `/云栖 登记`, even for a paused role. Keep it enabled. The archived source can confirm once with `/云栖 确认映射 CODE` while its bot stays off.
 
