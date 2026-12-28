@@ -246,6 +246,8 @@ Reading can continue with publishing off. Comments require publishing to be enab
 
 ## Upgrading
 
+**From v1.2.5 to v1.2.6** · No database migration is needed. Built-in learning prompts update automatically. Saved overrides remain in effect. Expression learning optimizations leave group participation and chat reasoning settings unchanged.
+
 **From v1.2.4 to v1.2.5** · The database stays at schema 37. Built-in prompts update automatically. Saved overrides remain in effect. If you customized **读空气**, tell the model to copy its target ID from `rules.reply_refs`. To use a built-in prompt, keep a copy of your edits, open **模型与用量 → 提示词**, restore the default or inherited prompt for that task and save.
 
 1. Back up the plugin, data and legacy configuration together. Stop the old instance, upload the replacement ZIP and keep the data folder in place.
