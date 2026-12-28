@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
+import pytest
 from active_roles import create_active, enable
 from aiocqhttp.exceptions import ActionFailed
 from PIL import Image
@@ -19,6 +20,7 @@ from yunqi.domain.core import Incoming, Target, clock, pack, uid, unpack, zone
 from yunqi.domain.scopes import platform_key
 from yunqi.jobs import background, space_comments
 from yunqi.services import bindings, media, people, space
+from yunqi.services.clean_output import ModelFailure
 from yunqi.storage.database import Database, migrate, one, value
 
 
@@ -451,6 +453,71 @@ def test_timed_space_reserves_once_and_retries_the_same_draft(tmp_path, monkeypa
             await rt.publisher.publish(w, draft["id"])
             assert len(peer.posts) == 2 and peer.posts[0] == peer.posts[1]
             assert len(peer.generated) == 1
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["format", "empty", "unpublishable", "timeout"])
+def test_timed_draft_does_not_restart_exhausted_format_attempts(
+    tmp_path, monkeypatch, failure
+):
+    """A permanent output failure consumes this slot, a temporary outage only delays it."""
+
+    async def run():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            peer = SpacePeer()
+            rt = peer.runtime(db)
+            await db.write(peer.setup)
+            start = int(
+                datetime.fromtimestamp(peer.at, zone("Asia/Shanghai"))
+                .replace(hour=0, minute=0, second=0)
+                .timestamp()
+            )
+            monkeypatch.setattr(space, "randbelow", lambda limit: 0)
+            monkeypatch.setattr(background, "clock", lambda: start)
+
+            def claim(c):
+                space.tick(c, start)
+                c.execute("UPDATE background_task SET state='running' WHERE state='ready'")
+                return one(c, "SELECT * FROM background_task")
+
+            async def failed(*args, **kwargs):
+                if failure == "unpublishable":
+                    return {"text": "账号 12345678"}
+                raise ModelFailure(failure)
+
+            monkeypatch.setattr(peer, "run", failed)
+            task = await db.write(claim)
+            assert task["kind"] == "moment"
+            await background.Work(rt)._perform(task)
+
+            def inspect(c):
+                result = unpack(
+                    value(c, "SELECT result FROM background_task WHERE id=?", (task["id"],))
+                )
+                space.tick(c, start + 1)
+                space.tick(c, start + 301)
+                return (
+                    result,
+                    one(c, "SELECT * FROM space_slot"),
+                    value(c, "SELECT count(*) FROM background_task"),
+                )
+
+            result, entry, count = await db.write(inspect)
+            if failure == "timeout":
+                assert not result and entry["state"] == "running" and count == 2
+            else:
+                assert result.get("issue") == "invalid_output"
+                assert (
+                    entry["state"] == "cancelled"
+                    and entry["task"] == task["id"]
+                    and count == 1
+                )
+            assert not peer.posts
         finally:
             await db.close()
 

@@ -39,7 +39,7 @@ from ..domain.decisions import (
     frequency,
     intensity,
 )
-from ..domain.group_turns import PEER, mark_audience, thread_message
+from ..domain.group_turns import PEER, REVIEW_HORIZON, mark_audience, thread_message
 from ..domain.persona import persona_context
 from ..domain.policy import Access, access, allowed_time
 from ..storage.database import DB, Database, one, rows, value
@@ -110,7 +110,6 @@ CURRENT_BUDGET = 1320
 HISTORY_BUDGET = 900
 HISTORY_RETENTION = 3600
 WINDOW_SPAN = 20
-REVIEW_HORIZON = 40
 REPLY_HORIZON = 65
 
 

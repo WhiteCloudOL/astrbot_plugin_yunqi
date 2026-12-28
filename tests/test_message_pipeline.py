@@ -133,7 +133,8 @@ async def test_fragment_invalidation_during_consent_read_releases_every_waiter(i
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["complete", "partial", "media", "moderated", "prefix", "standalone"]
+    "mode",
+    ["complete", "partial", "media", "moderated", "prefix", "standalone", "controls"],
 )
 async def test_optional_memory_receipt_only_exposes_confirmed_text(inbox, tmp_path, mode):
     db, messages = inbox
@@ -195,7 +196,25 @@ async def test_optional_memory_receipt_only_exposes_confirmed_text(inbox, tmp_pa
         assert presentation.pending(event)
         if mode != "standalone":
             assert extras[presentation.DELIVERY] == (id(result), "")
-        plan.original = [(text, text)]
+        if mode == "controls":
+            # Adjacent text fragments can cut through both a directive and its delimiter.
+            first, second = text.split("\n\n")
+            original = [
+                Plain("<yunqi_message_"),
+                Plain(
+                    "format>内部模板</yunqi_message_format>\n[语气:温柔]"
+                    + first
+                    + "<yunqi_"
+                ),
+                Plain("split/>" + second),
+            ]
+            result.chain = original
+            response = SimpleNamespace(role="assistant", result_chain=result)
+            presentation.clean(rt, event, response)
+            assert [part.text for part in result.chain] == [text]
+            assert original[-1].text.startswith("split/>")
+        else:
+            plan.original = [(text, text)]
         plan.final_ready = True
         await presentation.decorate(rt, event)
         assert len(result.chain) == 1 and result.chain[0].text == text.splitlines()[0]
@@ -215,7 +234,7 @@ async def test_optional_memory_receipt_only_exposes_confirmed_text(inbox, tmp_pa
         else:
             assert extras[presentation.DELIVERY] == (
                 id(result),
-                text if mode in ("complete", "prefix") else "",
+                text if mode in ("complete", "prefix", "controls") else "",
             )
             assert "喝茶" not in repr(extras[presentation.DELIVERY])
     finally:
@@ -543,7 +562,7 @@ async def test_withdrawn_fragment_cannot_train_or_reappear_from_queued_inference
             calls.append(kind)
             if len(calls) == 1:
                 rt.recalled[source] = None
-            return {"items": [{"kind": "preference", "value": "乌龙茶"}]}
+            return {"items": [{"ref": "m1", "kind": "preference", "value": "乌龙茶"}]}
 
     rt.providers = Local()
     rt.delivery = Delivery(rt)

@@ -33,10 +33,26 @@ _RECEIPT = r"(?:(?:语音(?:消息)?已(?:成功)?发送|已发送语音(?:消�
 _DIRECTION = re.compile(r"(?:语气|语调|style|tone|話し方)\s*[:：]\s*(.*)", re.I)
 _EVENT = re.compile(r"\[[^\[\]<>`\r\n]{1,100}\]|\([^()<>`\r\n]{1,100}\)")
 _STYLE = re.compile(r"[^\[\]<>()`\x00-\x1f]{1,100}")
-_TOKEN = re.compile(
+_SPLIT = r"(?:分段|气泡分隔|yunqi_split)"
+_BOUNDARY = (
+    r"</?yunqi_(?:split|break|bubble)\s*/?>"
+    rf"|\[{_SPLIT}\]|【{_SPLIT}】|（{_SPLIT}）|\({_SPLIT}\)"
+)
+_LITERAL = (
     r"(?P<literal>(?P<fence>`{3,}+|~{3,}+)[\s\S]*?(?:(?P=fence)|\Z)"
-    r"|(?P<ticks>``?)[^\r\n]*?(?P=ticks)|\\[\[（(][^\n\]）)]{0,256}[\]）)])"
-    r"|(?P<internal>^[ \t]*" + _RECEIPT + r"[ \t]*(?:\r?\n|$)"
+    r"|(?P<ticks>``?)[^\r\n]*?(?P=ticks)|\\[\[（(【][^\n\]）)】]{0,256}[\]）)】]"
+    r"|\\</?yunqi_[\w-]+\s*/?>|^(?:\t| {4})[^\r\n]*"
+    rf"|\[{_SPLIT}\](?=\([^\r\n)]{{1,2048}}\)|:[ \t]|\[[a-z0-9_.-]+\])"
+    rf"""|[“‘「『"'](?:{_BOUNDARY}|</?yunqi_[\w-]+\s*/?>)[”’」』"'])"""
+)
+_DELIVERY = re.compile(
+    _LITERAL + r"|(?P<echo><yunqi_(?P<name>message_format|voice_delivery)\s*>"
+    r"[\s\S]*?(?:(?P<closed></yunqi_(?P=name)\s*>)[ \t]*(?:\r?\n)?|\Z))"
+    + rf"|(?P<boundary>{_BOUNDARY})",
+    re.I | re.M,
+)
+_TOKEN = re.compile(
+    _LITERAL + r"|(?P<internal>^[ \t]*" + _RECEIPT + r"[ \t]*(?:\r?\n|$)"
     r"|(?<=[。！？?!])[ \t]*" + _RECEIPT + r"[ \t]*(?=\r?$)"
     r"|</?(?:yunqi_(?:message_format|voice_delivery|split|break|bubble)|tts|breeze_tts)\s*/?>)"
     r"|(?P<direction>\[(?:语气|语调|style|tone|話し方)[ \t]*[:：](?:[^\[\]\n]|\[[^\[\]\n]*\])*\]?)"
@@ -44,6 +60,47 @@ _TOKEN = re.compile(
     re.M | re.I,
 )
 _LINK = re.compile(r"\([^()\r\n]{1,2048}\)")
+
+
+def normalize_delivery(text: str) -> str:
+    """Remove echoed delivery prompts and map explicit breaks to ordinary paragraphs.
+
+    Args:
+        text: One uninterrupted run of model-generated text.
+
+    Returns:
+        Dialogue with its speech controls intact, ready for history or segmentation.
+    """
+    if (
+        "分段" not in text
+        and "气泡分隔" not in text
+        and ("_" not in text or "yunqi_" not in text.lower())
+    ):
+        return text
+
+    def replace(match: re.Match) -> str:
+        if match["literal"]:
+            return match[0]
+        if match["echo"]:
+            # An unmatched opening tag in ordinary prose is not a prompt
+            # block. The speech parser removes just that tag, not the answer.
+            if (
+                not match["closed"]
+                and match.start()
+                and text[match.start() - 1] not in "\r\n"
+            ):
+                return match[0]
+            return ""
+        if (
+            not match.start()
+            or match.end() == len(text)
+            or text[match.start() - 1] in "\r\n"
+            or text[match.end()] in "\r\n"
+        ):
+            return ""
+        return "\n\n"
+
+    return _DELIVERY.sub(replace, text)
 
 
 def parse_speech(text: str, caps: dict | None = None) -> Spoken:
@@ -56,6 +113,7 @@ def parse_speech(text: str, caps: dict | None = None) -> Spoken:
     Returns:
         Three independent fields. A direction is either local or overall, never both.
     """
+    text = normalize_delivery(text)
     caps = caps or {}
     mode = (
         caps.get("mode") if caps.get("dynamic_tone") and caps.get("ready", True) else None

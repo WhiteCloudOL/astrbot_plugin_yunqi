@@ -106,6 +106,8 @@ Go to **角色 → 日程与兴趣**, choose a date and select **生成日程** 
 
 When enabled, planning runs at midnight in the role’s time zone. A late start covers the remaining waking hours. Regeneration preserves appointments, edited or locked plans and activities already under way.
 
+Open **任务** to check the outcome. An automatic diary entry shows **已跳过** (skipped) with a reason if there is nothing to record or an entry already exists. If available intervals cannot meet the required coverage or model attempts end in invalid output, automatic planning preserves the existing schedule and stops for that day. You can adjust the density, fixed activities or model and run it manually.
+
 ## Relationships and group participation
 
 Filter **用户与群聊** by platform or type. Each private chat and group membership has its own relationship. Groups have profiles and shared activities.
@@ -188,6 +190,10 @@ Changing one chat leaves the platform default untouched. A 0% override stays in 
 ### Models, limits and prompts
 
 In **模型与用量**, set a default text provider and a background provider under **全局模型**. AstrBot still handles ordinary chat. Click an attempt count to set retries and a fallback. The count includes the first request.
+
+Check **用量统计** for failed tasks. Yunqi validates fields and references locally and gives the model a correction specific to the error if another attempt is allowed. Repeating the same invalid answer ends that model’s attempts early. A configured fallback can still run. Each actual request counts toward usage.
+
+For custom group decision prompts, ask the model to copy one ID from `rules.reply_refs` into `ref`. Names, accounts and message text are unreliable identifiers. When people are talking to each other, the topic is closed or the audience is unclear, the role can stay quiet.
 
 Use **平台与会话模型 → 会话** to change one conversation. For example, choose a group and open **主动消息** to select separate models for deciding whether to speak and composing the reply. Models and prompts use the conversation override first, then the bot instance, then installation defaults. An individual group member can also inherit the group's settings. Background tasks without a destination use the only enabled bot instance or, when ambiguous, installation defaults.
 

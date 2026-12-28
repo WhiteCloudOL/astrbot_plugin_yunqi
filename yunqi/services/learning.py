@@ -370,7 +370,9 @@ class Learning:
                 raise Problem("学习样本包含已撤回的消息。", 409)
             if any(item.at <= now - 86400 for item in batch):
                 raise Problem("学习样本已过期。", 409)
-            for ident in {i.contact for i in batch} | {s.subject}:
+            # Validate every author but use the same subject's settings as the provider call.
+            others = {i.contact for i in batch if i.contact != s.subject}
+            for ident in (*others, s.subject):
                 current = access(c, s.world, ident, now)
                 for purpose in ("learn", "record", "reference"):
                     current.require(purpose)
@@ -437,9 +439,13 @@ class Learning:
                 now = clock()
                 for r in answer.get("items", answer.get("senses", [])):
                     refs = sorted(set(r["refs"]))
+                    if not all(k in mapping for k in refs):
+                        continue
                     source = [mapping[k] for k in refs]
-                    if len(source) < (3 if task == "expression" else 2) or (
-                        s.group and len({x.contact for x in source}) < 2
+                    if (
+                        len(source) < (3 if task == "expression" else 2)
+                        or len({x.fingerprint for x in source}) != len(source)
+                        or (s.group and len({x.contact for x in source}) < 2)
                     ):
                         continue
                     if max(x.at for x in source) - min(x.at for x in source) < 60:
@@ -511,7 +517,7 @@ class Learning:
         refs = {ref for item in pending.values() for ref in item["refs"]}
         review_data = {
             "candidates": [[k, pending[ident]] for k, ident in candidates.items()],
-            "evidence": [sample for sample in samples if sample[0] in refs],
+            "evidence": [[ref, mapping[ref].text] for ref in mapping if ref in refs],
         }
         answer = await invoke("learning_review", review_data)
 

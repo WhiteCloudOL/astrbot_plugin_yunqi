@@ -60,7 +60,7 @@ class Vision:
     def __init__(self, providers: Any, files: Files):
         self.providers = providers
         self.files = files
-        self.cache: OrderedDict[str, tuple[int, Row]] = OrderedDict()
+        self.cache: OrderedDict[str, tuple[int, Row, str]] = OrderedDict()
         self._gate = asyncio.Semaphore(2)
         self._pending: dict[str, asyncio.Future[Row | None]] = {}
         self._revision = 0
@@ -149,8 +149,21 @@ class Vision:
                 return None
             old = self.cache.get(key)
             if old and old[0] > clock():
-                self.cache.move_to_end(key)
-                return old[1]
+                # A successful alternative belongs to this request route. It
+                # stays reusable only while the same alternative is still live.
+                _, cached, used = old
+                valid = used == key
+                if not valid:
+                    fallback = self.providers.policy(ctx.config, "vision").fallback
+                    valid = any(
+                        item["id"] == fallback
+                        and item["vision"]
+                        and cache_key(item) == used
+                        for item in self.providers.catalog()
+                    )
+                if valid:
+                    self.cache.move_to_end(key)
+                    return cached
             if active := self._pending.get(key):
                 return await asyncio.shield(active)
             shared = asyncio.get_running_loop().create_future()
@@ -175,8 +188,8 @@ class Vision:
                 if stamp != self._revision:
                     return None
                 used = cache_key(report.get("selection", spec))
-                self.cache[used] = (clock() + 300, result)
-                self.cache.move_to_end(used)
+                self.cache[key] = (clock() + 300, result, used)
+                self.cache.move_to_end(key)
                 while len(self.cache) > 64:
                     self.cache.popitem(last=False)
                 shared.set_result(result)

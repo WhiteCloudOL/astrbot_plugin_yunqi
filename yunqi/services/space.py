@@ -271,7 +271,16 @@ def _advance(c: DB, r: Row, now: int, cfg: WorldConfig, adapter: str) -> None:
         )
         if task and task["state"] in ("running", "ready"):
             return
-        if not task or task["state"] == "cancelled":
+        if (
+            not task
+            or task["state"] == "cancelled"
+            or (
+                task["kind"] == "moment"
+                and task["state"] == "failed"
+                and unpack(task["result"]).get("issue") == "invalid_output"
+            )
+        ):
+            # Keep the task identifier so the same local day cannot be rerolled.
             c.execute(
                 "UPDATE space_slot SET state='cancelled' WHERE world_id=? AND day=?", key
             )

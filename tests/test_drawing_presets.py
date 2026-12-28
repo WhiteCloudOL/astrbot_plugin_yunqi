@@ -379,6 +379,7 @@ def test_refinement_preserves_appearance_and_text_only_transport(tmp_path):
             draw = media.Drawing(
                 title="自拍",
                 scene="角色",
+                exclusions="签名水印",
                 mode="角色肖像",
                 preset="室内",
                 brief=True,
@@ -398,6 +399,7 @@ def test_refinement_preserves_appearance_and_text_only_transport(tmp_path):
                 assert not refs and not mask
                 assert prompt.count("银色长发") == 1
                 assert prompt.count("暖色灯光") == 1
+                assert prompt.count("签名水印") == 1
                 output = io.BytesIO()
                 Image.new("RGB", (12, 12), "white").save(output, format="PNG")
                 return {"count": 1}, [output.getvalue()]

@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from .yunqi import PLUGIN
 from .yunqi.domain.core import Problem, digest
 from .yunqi.host import chat, commands, presentation, supported_event
-from .yunqi.runtime import ADMISSION, SHORTCUT, Runtime
+from .yunqi.runtime import ADMISSION, SHORTCUT, TURN, Runtime
 from .yunqi.services import creative
 from .yunqi.services.clean_output import clean_response, clean_result
 from .yunqi.storage.database import restore_file
@@ -285,7 +285,9 @@ class Yunqi(Star):
         if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
-            if clean_response(resp):
+            if clean_response(
+                resp, context_stamp=getattr(event.get_extra(TURN), "context_stamp", None)
+            ):
                 await presentation.discard(self.runtime, event)
             else:
                 await presentation.enforce_address(self.runtime, event, resp)
@@ -302,7 +304,10 @@ class Yunqi(Star):
         if not supported_event(event) or not await self.runtime.accepts(event):
             return
         try:
-            if clean_result(event.get_result()):
+            if clean_result(
+                event.get_result(),
+                context_stamp=getattr(event.get_extra(TURN), "context_stamp", None),
+            ):
                 await presentation.discard(self.runtime, event)
             else:
                 await presentation.enforce_address(self.runtime, event)

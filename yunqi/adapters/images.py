@@ -21,7 +21,17 @@ import aiohttp
 from pydantic import Field, field_validator, model_validator
 from yarl import URL
 
-from ..domain.core import Conflict, Problem, Row, clock, digest, pack, uid, unpack
+from ..domain.core import (
+    Conflict,
+    Problem,
+    Row,
+    clock,
+    digest,
+    normalize,
+    pack,
+    uid,
+    unpack,
+)
 from ..domain.decisions import autonomous_art_allowed
 from ..domain.policy import access, settings
 from ..domain.settings import Form, Short
@@ -537,6 +547,12 @@ class Images:
 
             brief = {k: info[k] for k in ("fixed", "scene", "framing", "exclusions")}
             if d.brief:
+
+                def check_brief(result: Row) -> None:
+                    locked = {normalize(item) for item in info["locked"]}
+                    if any(normalize(item) in locked for item in result["avoid"]):
+                        raise Problem("绘图描述与锁定特征冲突。", 422)
+
                 proposal = await self.providers.run(
                     w,
                     "image_brief",
@@ -547,11 +563,15 @@ class Images:
                     contact=d.contact,
                     endpoint=endpoint,
                     check=current,
+                    validate_output=check_brief,
                 )
-                prompt = proposal["prompt"] + "\n避免 " + "、".join(proposal["avoid"])
+                prompt = proposal["prompt"]
                 for locked in info["locked"]:
                     if locked not in prompt:
                         prompt += "\n" + locked
+                exclusions = dict.fromkeys([*info["exclusions"], *proposal["avoid"]])
+                if exclusions:
+                    prompt += "\n避免 " + "、".join(exclusions)
             else:
                 prompt = "\n".join(
                     [

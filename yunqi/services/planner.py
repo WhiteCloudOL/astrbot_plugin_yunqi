@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
-from itertools import pairwise
+from itertools import accumulate, combinations
 from math import ceil
 from typing import Any
 
@@ -19,7 +19,7 @@ from ..domain.core import (
     unpack,
     zone,
 )
-from ..domain.outputs import Outcome
+from ..domain.outputs import PLAN_ITEM_LIMIT, Outcome
 from ..domain.persona import persona_context
 from ..domain.policy import settings
 from ..storage.database import DB, Database, changed, need, rows, value
@@ -35,6 +35,12 @@ class IncompletePlan(clean_output.ModelFailure):
         super().__init__("plan_coverage")
 
 
+class UnreachablePlan(Problem):
+    """A local calendar constraint prevents planning before any provider call."""
+
+    reason = "plan_coverage"
+
+
 def calendar_input(c: DB, w: str, day: date, now: int, exclude: str | set[str] = "") -> Row:
     """Subtract occupied slots and travel from local waking hours."""
     _, cfg = settings(c, w)
@@ -42,18 +48,26 @@ def calendar_input(c: DB, w: str, day: date, now: int, exclude: str | set[str] =
     start = life._stamp(day, "00:00", cfg.timezone, recurring=True)
     end = life._stamp(day + timedelta(days=1), "00:00", cfg.timezone, recurring=True)
     ignored = {exclude} if isinstance(exclude, str) else exclude
+    gap = cfg.travel_minutes * 60
     occupied = rows(
         c,
         """SELECT * FROM life_event WHERE world_id=? AND ends_at>? AND starts_at<?
            AND status NOT IN ('blocked','cancelled') ORDER BY starts_at,id LIMIT 513""",
-        (w, start, end),
+        (w, start - gap, end + gap),
     )
     if len(occupied) > 512:
-        raise Problem("当天日程过多，请先整理现有活动。")
+        raise UnreachablePlan("当天日程过多，请先整理现有活动。")
+    anchors = life.anchors(cfg, day)
+    if gap:
+        anchors.extend(
+            entry
+            for entry in life.anchors(cfg, day + timedelta(days=1))
+            if entry["start"] >= end
+        )
     fixed = sorted(
         [
             *[life.event_data(e) for e in occupied if e["id"] not in ignored],
-            *[e for e in life.anchors(cfg, day) if e["end"] > start and e["start"] < end],
+            *[e for e in anchors if e["end"] > start - gap and e["start"] < end + gap],
         ],
         key=lambda e: e["start"],
     )
@@ -65,15 +79,17 @@ def calendar_input(c: DB, w: str, day: date, now: int, exclude: str | set[str] =
     bed = life._stamp(day, cfg.sleep, cfg.timezone, recurring=True)
     spans = [(wake, bed)] if wake < bed else [(start, bed), (wake, end - 60)]
     free = []
-    gap = cfg.travel_minutes * 60
     for a, b in spans:
         cursor = max(a, ((now + 119) // 60) * 60)
         for e in fixed:
             if e["end"] <= cursor - gap or e["start"] >= b + gap:
                 continue
-            if e["start"] - gap >= cursor + 900:
-                free.append((cursor, min(b, e["start"] - gap)))
-            cursor = max(cursor, e["end"] + gap)
+            # HH:MM is the task's wire format. Round free intervals inward so that
+            # every offered boundary remains valid for events carrying seconds.
+            stop = e["start"] // 60 * 60 - gap
+            if stop >= cursor + 900:
+                free.append((cursor, min(b, stop)))
+            cursor = max(cursor, (e["end"] + 59) // 60 * 60 + gap)
         if b >= cursor + 900:
             free.append((cursor, b))
     public = cfg.plan_visibility == "public"
@@ -123,7 +139,9 @@ def calendar_input(c: DB, w: str, day: date, now: int, exclude: str | set[str] =
             "anchors": [
                 f"{hm(e['start'])}–{hm(e['end'])} {e['title']}"
                 for e in fixed
-                if e.get("visibility") != "private"
+                if e["end"] > start
+                and e["start"] < end
+                and e.get("visibility") != "private"
                 and (not public or e.get("visibility") == "public")
             ],
             "free": list(spans),
@@ -169,6 +187,20 @@ def replaceable(c: DB, w: str, day: date, timezone: str, now: int) -> list[Row]:
            ORDER BY e.starts_at DESC,e.id""",
         (w, now, start, end, w, w, w),
     )
+
+
+def _require_finished(c: DB, w: str, sources: list[Row]) -> None:
+    """Reject stale or withdrawn source events in the same transaction as the note."""
+    versions = {event["id"]: event["revision"] for event in sources}
+    # Keep the short evidence list first so SQLite probes the composite event key.
+    if not versions or value(
+        c,
+        """SELECT count(*) FROM json_each(?) AS source CROSS JOIN life_event e
+           WHERE e.world_id=? AND e.id=source.key AND e.revision=source.value
+             AND e.status='finished' AND e.visibility!='private'""",
+        (pack(versions), w),
+    ) != len(versions):
+        raise Conflict("参考的活动已有变动，请按最新记录重新生成。")
 
 
 class Planner:
@@ -338,7 +370,10 @@ class Planner:
                 days = [source]
                 fields = source["plan"].copy()
                 available = list(source["spans"].values())
-                minutes = sum((end - start) // 60 for start, end in available)
+                lengths = sorted(
+                    ((end - start) // 60 for start, end in available), reverse=True
+                )
+                minutes = sum(lengths)
                 # Suggested coverage and typical activity duration (minutes).
                 # The lower validation thresholds allow natural breaks and longer
                 # responsibilities while rejecting a plan that only samples the day.
@@ -347,11 +382,29 @@ class Planner:
                     "balanced": (85, 70, 150, 100, 45, 140),
                     "full": (92, 80, 100, 85, 40, 110),
                 }[cfg.plan_density]
-                recommended_count = (
-                    min(20, max(1, ceil(minutes / longest))),
-                    min(20, max(1, ceil(minutes / shortest))),
+                # One activity fits one interval. Use the longest intervals to bound
+                # reachable coverage before spending a model call on a fragmented day.
+                coverage = [
+                    total * 100 // minutes
+                    for total in accumulate(lengths[:PLAN_ITEM_LIMIT])
+                ]
+                if coverage[-1] < minimum:
+                    raise UnreachablePlan(
+                        f"当天空档过于零散，单次最多安排 {PLAN_ITEM_LIMIT} 项，无法达到最低覆盖率。请合并空档或降低规划密度。"
+                    )
+                target = min(target, coverage[-1])
+                minimum_count = max(
+                    ceil(minutes / count_limit),
+                    1 + sum(rate < minimum for rate in coverage),
                 )
-                minimum_count = max(1, ceil(minutes / count_limit))
+                preferred = max(
+                    min(20, ceil(minutes / longest)),
+                    1 + sum(rate < target for rate in coverage),
+                )
+                recommended_count = (
+                    preferred,
+                    max(preferred, min(20, ceil(minutes / shortest))),
+                )
                 fields["free"] = [
                     {"day": i, "slots": d["plan"]["free"]} for i, d in enumerate(days)
                 ]
@@ -404,7 +457,7 @@ class Planner:
                             and earlier[2] != later[2]
                             and later[0] < earlier[1] + cfg.travel_minutes * 60
                         )
-                        for earlier, later in pairwise(intervals)
+                        for earlier, later in combinations(intervals, 2)
                     ):
                         raise Problem("规划超出可用时段或活动相互重叠。", 422)
                     scheduled = sum(b - a for a, b, _ in intervals)
@@ -513,13 +566,29 @@ class Planner:
                 ):
                     raise Problem("只允许对未锁定的未来活动重排。")
                 duration = original["end"] - original["start"]
+                earliest = now
+                if original.get("depends_on"):
+                    earliest = await self.db.read(
+                        lambda c: need(
+                            c,
+                            """SELECT ends_at FROM life_event WHERE world_id=? AND id=?
+                               AND status!='cancelled'""",
+                            (w, original["depends_on"]),
+                        )["ends_at"]
+                    )
                 slots = {
                     k: span
                     for k, span in source["spans"].items()
-                    if span[1] - span[0] >= duration
+                    if span[0] >= earliest and span[1] - span[0] >= duration
                 }
                 if not slots:
                     raise Problem("没有能容纳当前活动的时段。")
+                if original["status"] == "planned":
+                    slots = {
+                        k: span for k, span in slots.items() if span[0] != original["start"]
+                    }
+                    if not slots:
+                        return {"count": 0, "ids": [], "date": day.isoformat()}
                 result = await generate(
                     "reschedule",
                     {
@@ -552,7 +621,10 @@ class Planner:
             def apply(c: DB):
                 active(c)
                 if kind == "reschedule":
-                    ids = [life.event(c, w, p, self.now()) for p in proposals]
+                    at = self.now()
+                    if proposals and min(original["start"], proposals[0].start) <= at:
+                        raise Conflict("重排期间活动已开始或空档已过，请重新选择。")
+                    ids = [life.event(c, w, p, at) for p in proposals]
                 else:
                     at = self.now()
                     if datetime.fromtimestamp(at, tz).date() > day:
@@ -672,9 +744,14 @@ class Planner:
                     key=lambda e: (e["ends_at"], e["id"]),
                 )
 
+            def skip_diary(message: str) -> Row:
+                if not data.get("auto"):
+                    raise Problem(message)
+                return {"count": 0, "skipped": True, "reason": message}
+
             entries = await self.db.read(diary_entries)
             if not entries:
-                raise Problem("这段时间没有已完成的可回顾活动。")
+                return skip_diary("这段时间没有已完成的可回顾活动。")
             fingerprint = digest("diary", [e["id"] for e in entries])
             if await self.db.read(
                 lambda c: value(
@@ -683,7 +760,7 @@ class Planner:
                     (w, fingerprint),
                 )
             ):
-                raise Problem("这段进展已写进日记。")
+                return skip_diary("这段进展已写进日记。")
             viewpoint = cfg.voice or cfg.persona or "角色第一人称"
             tone = await self.db.read(
                 lambda c: project_mood.hint(
@@ -707,11 +784,17 @@ class Planner:
                     "viewpoint": viewpoint + ("\n" + tone if tone else ""),
                 },
             )
-            if not result["text"]:
-                raise Problem("没有适合记录的新内容。")
+            if not result["text"].strip():
+                return skip_diary("没有适合记录的新内容。")
+
+            refs = set(result["refs"])
+            evidence = [event for i, event in enumerate(entries) if f"e{i}" in refs]
+            if not evidence or len(evidence) != len(refs):
+                raise Problem("日记引用了无法核实的活动。", 422)
 
             def diary(c: DB):
                 active(c)
+                _require_finished(c, w, evidence)
                 if value(
                     c,
                     "SELECT 1 FROM life_note WHERE world_id=? AND ref=?",
@@ -733,12 +816,10 @@ class Planner:
                     ),
                 )
 
-                for index, record in enumerate(entries):
-                    if f"e{index}" in result["refs"]:
-                        c.execute(
-                            "INSERT INTO diary_fact VALUES(?,?,?,?)",
-                            (w, note_id, record["id"], record["revision"]),
-                        )
+                c.executemany(
+                    "INSERT INTO diary_fact VALUES(?,?,?,?)",
+                    ((w, note_id, row["id"], row["revision"]) for row in evidence),
+                )
                 return note_id
 
             return {"id": await self.db.write(diary)}
@@ -753,9 +834,9 @@ class Planner:
             facts = await self.db.read(
                 lambda c: rows(
                     c,
-                    """SELECT milestone,facts FROM life_event WHERE world_id=?
+                    """SELECT id,revision,milestone,facts FROM life_event WHERE world_id=?
                 AND project_id=? AND status='finished' AND visibility!='private' AND ends_at<=?
-                ORDER BY ends_at DESC LIMIT 10""",
+                ORDER BY ends_at DESC,id LIMIT 10""",
                     (w, p["id"], now),
                 )
             )
@@ -772,13 +853,17 @@ class Planner:
                 "project",
                 {
                     "project": project_title,
-                    "facts": facts,
+                    "facts": [
+                        {"milestone": event["milestone"], "facts": event["facts"]}
+                        for event in facts
+                    ],
                     "resources": unpack(p["detail"]).get("resources", []),
                 },
             )
 
             def idea(c: DB):
                 active(c)
+                _require_finished(c, w, facts)
                 need(
                     c,
                     "SELECT 1 FROM project WHERE world_id=? AND id=? AND state='active' AND revision=?",
@@ -814,8 +899,9 @@ class Planner:
             e = await self.db.read(
                 lambda c: need(
                     c,
-                    "SELECT * FROM life_event WHERE world_id=? AND id=? AND status='finished' AND visibility!='private'",
-                    (w, data["ref"]),
+                    """SELECT * FROM life_event WHERE world_id=? AND id=? AND status='finished'
+                       AND visibility!='private' AND ends_at<=?""",
+                    (w, data["ref"], now),
                 )
             )
             result = await generate(
@@ -833,6 +919,7 @@ class Planner:
 
             def remember(c: DB):
                 active(c)
+                _require_finished(c, w, [e])
                 return (
                     life.note(
                         c,

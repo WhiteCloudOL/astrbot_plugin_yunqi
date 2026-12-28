@@ -1064,7 +1064,7 @@ class Runtime:
                             s,
                             {
                                 "samples": [
-                                    (member, item.text[:240])
+                                    (member, item.text)
                                     for member, item in zip(
                                         payload.members, payload.parts, strict=True
                                     )

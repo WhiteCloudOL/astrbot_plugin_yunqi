@@ -11,7 +11,7 @@ from astrbot.api.message_components import At, Face, File, Image, Plain, Record,
 
 from .bubbles import speech_safe, split_text
 from .delivery import Output
-from .expression import Spoken, parse_speech, score_speech
+from .expression import Spoken, normalize_delivery, parse_speech, score_speech
 
 
 @dataclass(slots=True, repr=False)
@@ -224,8 +224,9 @@ def compose(
     for item in grouped:
         if isinstance(item, Plain):
             remaining -= 1
+            source = normalize_delivery(item.text)
             parts = split_text(
-                item.text,
+                source,
                 mode="off" if preserve else options.mode,
                 minimum=options.minimum,
                 maximum=options.maximum,
@@ -245,16 +246,14 @@ def compose(
                 if (
                     scene in ("serious", "long")
                     or re.search(r"https?://|`|\$|\\\[|(?:\n|^)\s*(?:[>|]|\d+\.\s)", body)
-                    or any(token in item.text for token in options.literals)
+                    or any(token in source for token in options.literals)
                 ):
                     note = "保护结构、链接或不分段短语"
                 elif (
                     not preserve
                     and options.omit_period
                     and body.rstrip().endswith("。")
-                    and not (
-                        len(item.text) > options.maximum and options.long_text == "keep"
-                    )
+                    and not (len(source) > options.maximum and options.long_text == "keep")
                 ):
                     visible = split_text(
                         body, mode="smart", limit=1, maximum=options.maximum

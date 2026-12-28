@@ -786,8 +786,17 @@ class Dispatch:
     async def _inspect(
         self, w: str, jid: str, at: int
     ) -> tuple[bool, Decision | None, int | None]:
-        if self.guard() or not self.running:
+        if not self.running:
             return True, Decision("paused", at + 60), None
+        if self.guard():
+            # Keep the guarded claim so due work is deferred or expired. Returning
+            # no revision leaves it ready and wakes the scheduler every second.
+            revision = await self.db.read(
+                lambda c: value(
+                    c, "SELECT revision FROM job WHERE world_id=? AND id=?", (w, jid)
+                )
+            )
+            return True, Decision("paused", at + 60), revision
 
         def dependencies(c: DB):
             j = job_row(c, w, jid)

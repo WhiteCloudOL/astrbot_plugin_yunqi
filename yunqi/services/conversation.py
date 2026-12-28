@@ -223,6 +223,7 @@ class Turn:
     suggestion: Row | None = None
     echo: tuple[str, int, str] | None = None
     fragments: tuple[str, ...] = ()
+    context_stamp: tuple[int, int] | None = None
 
     @property
     def sources(self) -> tuple[str, ...]:
@@ -1976,6 +1977,7 @@ def inject(
                 if "suggestion_result" not in parts:
                     turn.echo = None
                 turn.injected = count
+                turn.context_stamp = (len(body), hash(body))
                 return body
             except BudgetExceeded:
                 pass
@@ -2073,7 +2075,7 @@ def sent(
         )
         if (
             (j["event_id"] and (not event or event["status"] != "finished"))
-            or not reply
+            or not reply.strip()
             or PENDING.search(reply)
         ):
             continue
@@ -2095,7 +2097,7 @@ def sent(
                     },
                 )
             )
-    if uncertain or not reply or not turn.text:
+    if uncertain or not reply.strip() or not turn.text.strip():
         return []
     if turn.suggestion:
         project_ideas.accept(
@@ -2191,6 +2193,8 @@ def review(
     c: DB, s: Scope, kind: str, result: Row, jid: str, now: int, *, sources: tuple[str, ...]
 ) -> None:
     """Apply evidence after a new permission check. Suggestions cannot grant rights."""
+    if s.group or not sources or not all(sources):
+        return
     binding(c, s.world, s.epoch)
     ctx = access(c, s.world, s.subject, now)
     if ctx.version != s.policy or not all(
@@ -2198,10 +2202,8 @@ def review(
     ):
         return
     if kind == "progress":
-        if any(
-            x["ref"] == "m1" and x["milestone"] == "p1" and x["state"] == "mentioned"
-            for x in result["items"]
-        ):
+        # This request always concerns a single sent reply and a single pending job.
+        if result["items"] == [{"ref": "m1", "milestone": "p1", "state": "mentioned"}]:
             j = job_row(c, s.world, jid)
             if j["reason"] == "chat_takeover" and not unpack(j["details"]).get(
                 "needs_image"
@@ -2210,7 +2212,13 @@ def review(
         return
     if kind == "commitment" and (result["action"] == "none" or result["ref"] != "m1"):
         return
-    if kind == "relation" and (not result["items"] or not ctx.allows("relation")):
+    if kind == "relation" and (
+        not result["items"]
+        or not ctx.allows("relation")
+        or any(
+            item.get("ref") != "m1" or not item["value"].strip() for item in result["items"]
+        )
+    ):
         return
     content = pack(result)
     c.execute(

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +29,50 @@ METHODS = {
     "cancel_followup",
 }
 CONFIRM = re.compile(r"同意跟进 [0-9a-f]{10}")
+_CONTROL = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f"
+    r"\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff]"
+)
+
+
+def _text(value: object, limit: int = 2000) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) <= limit
+        and bool(value.strip())
+        and not _CONTROL.search(value)
+    )
+
+
+def _moment(value: object) -> bool:
+    # Contract v1 accepts fractional Unix seconds. Compare before any conversion:
+    # even math.isfinite() can overflow when handed an oversized Python integer.
+    return type(value) in (int, float) and 0 <= value < 253402300800
+
+
+def _record(item: object, binding: str) -> bool:
+    """Check the same reference and summary at initial lookup and at revalidation."""
+    if not isinstance(item, dict) or not isinstance(ref := item.get("ref"), dict):
+        return False
+    return (
+        ref.get("binding") == binding
+        and all(
+            type(ref.get(key)) is int
+            and 1 <= ref[key] < 2**63
+            and type(item.get(key)) is int
+            and item[key] == ref[key]
+            for key in ("id", "revision")
+        )
+        and _text(item.get("text"))
+        and _moment(item.get("event_at"))
+        and all(
+            isinstance(item.get(key), str)
+            for key in ("source_session_id", "user_id", "group_id")
+        )
+        and isinstance(item.get("subject", ""), str)
+        and item.get("plan_status", "")
+        in ("", "pending", "completed", "cancelled", "unknown")
+    )
 
 
 @dataclass(slots=True, repr=False)
@@ -353,27 +396,20 @@ class Yunjian:
                         else {}
                     ),
                 )
-                receipt = page.get("binding")
                 if (
-                    page.get("status") != "ok"
-                    or not isinstance(receipt, str)
-                    or not receipt
+                    not isinstance(page, dict)
+                    or page.get("status") != "ok"
+                    or not _text(receipt := page.get("binding"), 64)
+                    or not isinstance(page.get("items"), list)
                 ):
                     return []
 
                 def eligible(item: Row) -> bool:
-                    ref = item.get("ref") or {}
+                    if not _record(item, receipt):
+                        return False
                     disclosure = item.get("disclosure")
                     return (
-                        ref.get("binding") == receipt
-                        and type(ref.get("id")) is int
-                        and type(ref.get("revision")) is int
-                        and ref["id"] == item.get("id")
-                        and ref["revision"] == item.get("revision")
-                        and isinstance(item.get("text"), str)
-                        and len(item["text"]) <= 2000
-                        and bool(item["text"].strip())
-                        and all(item.get(k) == v for k, v in source.items())
+                        all(item.get(k) == v for k, v in source.items())
                         and (bool(s.group) or wider or not item.get("group_id"))
                         and (
                             not s.group
@@ -387,9 +423,7 @@ class Yunjian:
                         and (not pending or item.get("plan_status") == "pending")
                     )
 
-                refs = [
-                    item["ref"] for item in page.get("items", [])[:limit] if eligible(item)
-                ]
+                refs = [item["ref"] for item in page["items"][:limit] if eligible(item)]
                 if not refs or self._instance is not api or not self._enabled():
                     return []
                 fresh = await api.resolve_refs(
@@ -399,13 +433,15 @@ class Yunjian:
                     self.probe()["status"] != "connected"
                     or self._instance is not api
                     or (cross and not self.status["same_user_cross_session"])
+                    or not isinstance(fresh, dict)
                     or fresh.get("status", "ok") != "ok"
+                    or not isinstance(fresh.get("items"), list)
                 ):
                     return []
                 items = [
                     item
-                    for item in fresh.get("items", [])
-                    if item.get("ref") in refs and eligible(item)
+                    for item in fresh["items"][:limit]
+                    if eligible(item) and item["ref"] in refs
                 ]
 
                 def permitted(c: DB):
@@ -452,15 +488,15 @@ class Yunjian:
                             "image": "图片说明",
                             "context": "情境资料",
                         }.get(summary["subject"], "历史资料")
-                        stamp = item.get("event_at")
-                        if type(stamp) in (int, float) and 0 <= stamp < 253402300800:
-                            summary["event_at"] = int(stamp)
+                        summary["event_at"] = int(item["event_at"])
                         target = item.get("target_time")
                         if (
                             isinstance(target, dict)
-                            and type(target.get("at")) in (int, float)
-                            and 0 <= target["at"] < 253402300800
+                            and _moment(target.get("at"))
                             and target.get("precision") in ("day", "minute")
+                            and item.get("time_precision", target["precision"])
+                            == target["precision"]
+                            and ("timezone" not in target or _text(target["timezone"], 80))
                         ):
                             summary["target_time"] = {
                                 "at": int(target["at"]),
@@ -568,7 +604,11 @@ class Yunjian:
 
         await self.db.read(authorized)
         self._check_active(api)
-        if not clock() <= start < end <= clock() + min(604800, limits["followup_seconds"]):
+        if not (
+            _moment(start)
+            and _moment(end)
+            and clock() <= start < end <= clock() + min(604800, limits["followup_seconds"])
+        ):
             raise Problem("请选择未来七天内的明确时段。")
         user = str(event.get_sender_id())
         if (
@@ -588,31 +628,19 @@ class Yunjian:
         filters["plan_status"] = "pending"
 
         def allowed(item: Row, receipt: str) -> bool:
-            ref = item.get("ref") or {}
-            if (
-                not receipt
-                or ref.get("binding") != receipt
-                or type(ref.get("id")) is not int
-                or type(ref.get("revision")) is not int
-                or item.get("id") != ref["id"]
-                or item.get("revision") != ref["revision"]
-                or item.get("user_id") != user
-                or item.get("source_session_id") != s.umo
-                or item.get("group_id") != ""
-                or not isinstance(item.get("text"), str)
-                or not item["text"].strip()
-            ):
-                return False
-            if item.get("plan_status") != "pending":
-                return False
-            if item.get("subject") != "self":
-                return False
-            if (
-                "include_participation" in advertised
-                and (item.get("participation") or {}).get("is_owner") is not True
-            ):
-                return False
-            return True
+            return (
+                _record(item, receipt)
+                and item.get("user_id") == user
+                and item.get("source_session_id") == s.umo
+                and item.get("group_id") == ""
+                and item.get("plan_status") == "pending"
+                and item.get("subject") == "self"
+                and (
+                    "include_participation" not in advertised
+                    or isinstance(item.get("participation"), dict)
+                    and item["participation"].get("is_owner") is True
+                )
+            )
 
         def timing(item: Row) -> tuple[str, bool]:
             target = item.get("target_time")
@@ -622,8 +650,9 @@ class Yunjian:
             if (
                 precision not in ("day", "minute")
                 or precision != item.get("time_precision")
-                or type(stamp) not in (float, int)
-                or not 0 <= stamp < 253402214400
+                or not _moment(stamp)
+                or stamp >= 253402214400
+                or not _text(target.get("timezone"), 80)
             ):
                 return "尚无精确时间", False
             try:
@@ -634,6 +663,7 @@ class Yunjian:
             except (KeyError, ValueError, OverflowError, OSError, Problem):
                 return "尚无精确时间", False
 
+        limit = min(5, limits["page"], limits["refs"])
         cursor = None
         matches = []
         async with asyncio.timeout(12):
@@ -644,14 +674,23 @@ class Yunjian:
                     purpose=purpose,
                     source=source,
                     filters=filters,
-                    limit=min(5, limits["page"], limits["refs"]),
+                    limit=limit,
                     cursor=cursor,
                 )
                 self._check_active(api)
-                if page.get("status") != "ok":
+                if (
+                    not isinstance(page, dict)
+                    or page.get("status") != "ok"
+                    or not isinstance(page.get("items"), list)
+                    or len(page["items"]) > limit
+                    or (
+                        page.get("next_cursor") is not None
+                        and not _text(page["next_cursor"], 64)
+                    )
+                ):
                     raise Problem("云笺本次查询不可用，未安排任何跟进。")
                 receipt = page.get("binding")
-                if page.get("items") and (not isinstance(receipt, str) or not receipt):
+                if page["items"] and not _text(receipt, 64):
                     raise Problem("云笺未返回有效的引用，已停止。")
                 eligible = [i for i in page["items"] if allowed(i, receipt)]
                 refs = [i["ref"] for i in eligible]
@@ -659,12 +698,18 @@ class Yunjian:
                     fresh = await api.resolve_refs(
                         event, caller=self.owner, refs=refs, purpose=purpose
                     )
-                    if fresh.get("status", "ok") != "ok" or api is not self._api():
+                    if (
+                        not isinstance(fresh, dict)
+                        or fresh.get("status", "ok") != "ok"
+                        or not isinstance(fresh.get("items"), list)
+                        or len(fresh["items"]) > limit
+                        or api is not self._api()
+                    ):
                         raise Problem("云笺本次复核不可用，未取得许可。")
                     resolved = [
                         x
                         for x in fresh["items"]
-                        if x.get("ref") in refs and allowed(x, receipt)
+                        if allowed(x, receipt) and x["ref"] in refs
                     ]
                     if len(resolved) != len(refs) or len(eligible) != len(page["items"]):
                         return "对应记录已有变化或涉及其他人，请在原私聊说明自己的具体事项后重新申请。"
@@ -690,8 +735,14 @@ class Yunjian:
                 "due_window": {"start": start, "end": end},
             }
             result = await api.bind_followup(event, caller=self.owner, **params)
-            if result.get("status") != "consent_required" or not CONFIRM.fullmatch(
-                result.get("confirmation", "")
+            if (
+                not isinstance(result, dict)
+                or result.get("status") != "consent_required"
+                or not isinstance(result.get("confirmation"), str)
+                or not CONFIRM.fullmatch(result["confirmation"])
+                or not _text(result.get("prompt"), 4096)
+                or not _moment(result.get("expires_at"))
+                or result["expires_at"] <= clock()
             ):
                 raise Problem("本次单次跟进不可用，未创建安排。")
             await self.db.read(lambda c: self._scope(c, s))
@@ -705,7 +756,9 @@ class Yunjian:
                 s.policy,
                 params,
                 min(
-                    result["expires_at"], clock() + min(300, limits["confirmation_seconds"])
+                    result["expires_at"],
+                    end,
+                    clock() + min(300, limits["confirmation_seconds"]),
                 ),
                 str(event.message_obj.message_id),
             )
@@ -735,8 +788,11 @@ class Yunjian:
             result = await api.bind_followup(event, caller=self.owner, **ch.params)
         if (
             self._api() is not api
+            or not isinstance(result, dict)
             or result.get("status") != "ok"
-            or not result.get("handle")
+            or not _text(result.get("handle"), 64)
+            or not _moment(result.get("expires_at"))
+            or result["expires_at"] <= max(clock(), ch.params["due_window"]["start"])
         ):
             raise Problem("云笺未授权本次跟进。")
         window = ch.params["due_window"]
@@ -803,31 +859,38 @@ class Yunjian:
                 ticket.handle, caller=self.owner, phase=phase, job_id=jid
             )
         if (
-            result.get("status") != "ok"
-            or self._tickets.get(jid) is not ticket
+            self._tickets.get(jid) is not ticket
             or self._api() is not api
             or ticket.expires <= clock()
+            or (isinstance(result, dict) and result.get("status") == "unavailable")
         ):
             return None
         if phase == "send":
             self._tickets.pop(jid, None)
-            return (
-                {"send": True}
-                if result.get("send") is True and result.get("audience") == j["umo"]
-                else None
-            )
-        item = result.get("item", {})
+            if (
+                isinstance(result, dict)
+                and result.get("status") == "ok"
+                and result.get("send") is True
+                and result.get("audience") == j["umo"]
+                and "item" not in result
+            ):
+                return {"send": True}
+            return None
         if (
-            set(item) != {"text", "plan_status", "event_at"}
-            or not isinstance(item["text"], str)
-            or not item["text"]
-            or len(item["text"]) > 2000
-            or type(item["event_at"]) not in (float, int)
-            or not math.isfinite(item["event_at"])
+            not isinstance(result, dict)
+            or result.get("status") != "ok"
+            or "send" in result
+            or not isinstance(item := result.get("item"), dict)
+            or item.keys() != {"text", "plan_status", "event_at"}
+            or not _text(item["text"])
+            or not _moment(item["event_at"])
             or item["plan_status"] != "pending"
         ):
+            # The provider may already have registered the generation job.
+            # Retire its receipt so a malformed item cannot later authorize a send.
+            await self.cancel(jid)
             return None
-        return item
+        return item.copy()
 
     async def _cancel_many(self, jobs: list[str]) -> None:
         # Drop all local tickets before yielding, even when the partner is unavailable.

@@ -145,11 +145,37 @@ class Speech:
                     "BreezeTTS 在此范围不可用，请检查插件启用范围和工作台。", 503
                 ) from None
             if (
-                not caps.get("ready")
-                or caps.get("version") != 1
+                not isinstance(caps, dict)
+                or caps.get("ready") is not True
+                or type(caps.get("version")) is not int
+                or caps["version"] != 1
                 or caps.get("format") != "wav"
+                or not isinstance(caps.get("revision"), str)
+                or not caps["revision"].strip()
+                or (
+                    "max_characters" in caps
+                    and (
+                        type(caps["max_characters"]) is not int
+                        or caps["max_characters"] <= 0
+                    )
+                )
             ):
                 raise _Unavailable("BreezeTTS 的服务或音色尚未就绪。", 503)
+            # Bad optional metadata should disable tone control, not synthesis.
+            # Keep independent lists so an adapter cannot change an admitted turn.
+            caps = caps.copy()
+            for field in ("styles", "tags", "prompt_tags"):
+                if field not in caps:
+                    continue
+                values = caps[field]
+                if not isinstance(values, list) or not all(
+                    isinstance(v, str) for v in values
+                ):
+                    caps.update(
+                        dynamic_tone=False, mode="off", styles=[], tags=[], prompt_tags=[]
+                    )
+                    break
+                caps[field] = values.copy()
             return Voice("BreezeTTS", id(api), caps)
         try:
             if provider_id:
@@ -317,33 +343,49 @@ class Speech:
             provider = self.context.get_provider_by_id(voice.name)
             if id(provider) != voice.identity:
                 raise Problem("语音服务已重载。", 409)
-            styles = list(getattr(provider, "supported_styles", []) or [])[:12]
-            if (
-                voice.key not in chosen
-                and options.native_style
-                and options.dynamic
-                and ctx
-                and styles
-                and callable(getattr(provider, "get_audio_with_style", None))
-            ):
-                selection = await self.providers.run(
-                    ctx.world,
-                    "voice",
-                    {"spoken_text": spoken.visible, "allowed_styles": styles},
-                    contact=ctx.contact["id"],
-                    umo=umo,
-                    trace=trace,
-                    epoch=epoch,
-                    policy=ctx.version,
-                    check=validate,
-                    deadline=options.timeout,
-                )
-                chosen[voice.key] = (
-                    selection["style"] if selection["style"] in styles else ""
-                )
+            styled = getattr(provider, "get_audio_with_style", None)
+            if not (options.native_style and options.dynamic and ctx and callable(styled)):
+                return partial(provider.get_audio, spoken.visible)
+            styles: list[str] = []
+            offered = getattr(provider, "supported_styles", None)
+            if isinstance(offered, (list, tuple, dict, set, frozenset)):
+                for style in offered:
+                    if (
+                        isinstance(style, str)
+                        and 0 < len(style) <= 120
+                        and style.strip() == style
+                        and style not in styles
+                    ):
+                        styles.append(style)
+                        if len(styles) == 12:
+                            break
+            if voice.key not in chosen and styles:
+                try:
+                    selection = await self.providers.run(
+                        ctx.world,
+                        "voice",
+                        {"spoken_text": spoken.visible, "allowed_styles": styles},
+                        contact=ctx.contact["id"],
+                        umo=umo,
+                        trace=trace,
+                        epoch=epoch,
+                        policy=ctx.version,
+                        check=validate,
+                        deadline=options.timeout,
+                    )
+                except clean_output.ModelFailure as exc:
+                    if exc.reason not in ("format", "empty"):
+                        raise
+                    # Style is optional. Cache the plain choice even across TTS
+                    # retries, without swallowing policy or infrastructure errors.
+                    chosen[voice.key] = ""
+                else:
+                    chosen[voice.key] = (
+                        selection["style"] if selection["style"] in styles else ""
+                    )
                 await self.verify(route, voice, options, umo, group, cfg, event=event)
-            if style := chosen.get(voice.key):
-                return partial(provider.get_audio_with_style, spoken.visible, style)
+            if (style := chosen.get(voice.key)) and style in styles:
+                return partial(styled, spoken.visible, style)
             return partial(provider.get_audio, spoken.visible)
 
         async def attempt(key: str):
@@ -358,6 +400,16 @@ class Speech:
                     await check(voice)
                     requested = True
                     result = await request()
+                    if voice.is_breeze and (
+                        not isinstance(result, dict)
+                        or not isinstance(result.get("audio"), bytes)
+                        or not result["audio"]
+                    ):
+                        # The service already completed synthesis. Do not repeat a
+                        # billable request to repair its response envelope.
+                        error = clean_output.ModelFailure("format")
+                        error.retryable = False
+                        raise error
                     data = result["audio"] if voice.is_breeze else result
                     if not data:
                         raise clean_output.ModelFailure("empty")

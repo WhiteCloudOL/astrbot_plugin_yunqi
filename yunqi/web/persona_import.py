@@ -99,7 +99,11 @@ def _external_book(item: GeneratedPersonaBook, source: str, names: set[str]) -> 
 
 # Only extract explicit clock values from the quoted human-authored text.
 _CLOCK = re.compile(
-    r"(?P<period>凌晨|早晨|早上|上午|中午|下午|傍晚|晚上|夜间|夜里|深夜)?\s*(?P<hour>(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3}))(?:(?::(?P<digit>[0-9]{2}))|(?:[点时](?:(?P<half>半)|(?P<minute>(?:[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3}))分)?)|(?=\s*(?:am|pm)\b))\s*(?P<english>am|pm)?",
+    r"(?P<period>凌晨|早晨|早上|上午|中午|下午|傍晚|晚上|夜间|夜里|深夜|早|晚)?\s*"
+    r"(?<![0-9])(?P<hour>[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})"
+    r"(?::(?P<digit>[0-9]{2})(?![0-9])|[点时](?:(?P<half>半)|"
+    r"(?P<minute>[0-9]{1,2}|[零〇一二两三四五六七八九十]{1,3})分)?|"
+    r"(?=\s*(?:am|pm)\b))\s*(?P<english>am|pm)?",
     re.I,
 )
 _CHINESE_DIGITS = dict(zip("零一二三四五六七八九", range(10), strict=True)) | {
@@ -108,8 +112,8 @@ _CHINESE_DIGITS = dict(zip("零一二三四五六七八九", range(10), strict=T
 }
 
 
-def _clock_values(text: str) -> set[str]:
-    """Recognize common explicitly stated 24-hour or day-part clock times."""
+def _clock_values(text: str) -> list[str]:
+    """Preserve the order of explicit times, including ranges sharing a day part."""
 
     def number(raw: str) -> int:
         if raw.isdecimal():
@@ -119,24 +123,42 @@ def _clock_values(text: str) -> set[str]:
             return (number(tens) if tens else 1) * 10 + (number(ones) if ones else 0)
         return _CHINESE_DIGITS.get(raw, -1)
 
-    result = set()
+    result = []
+    previous_end = 0
+    previous_part = ""
+    # Separate the day from the clock in forms such as 周三九点.
+    text = re.sub(
+        r"((?:周|星期|礼拜)[一二三四五六日天])(?=[一二两三四五六七八九十])", r"\1 ", text
+    )
     for match in _CLOCK.finditer(text):
         hour = number(match["hour"])
         minute = 30 if match["half"] else number(match["digit"] or match["minute"] or "0")
         part = match["period"] or match["english"] or ""
         if (
-            part in ("下午", "傍晚", "晚上", "夜间", "夜里", "深夜", "pm")
+            not part
+            and previous_part
+            and result
+            and text[previous_end : match.start()].strip()
+            in ("到", "至", "-", "–", "—", "~")
+            and 1 <= hour <= 12
+            and hour + 12 >= int(result[-1][:2])
+        ):
+            part = previous_part
+        previous_part = part
+        previous_end = match.end()
+        if (
+            part in ("下午", "傍晚", "晚上", "夜间", "夜里", "深夜", "晚", "pm")
             and 1 <= hour < 12
         ):
             hour += 12
-        elif part in ("凌晨", "am") and hour == 12:
+        elif part in ("凌晨", "晚上", "夜间", "夜里", "深夜", "晚", "am") and hour == 12:
             hour = 0
         elif part == "中午" and 1 <= hour < 6:
             hour += 12
         if hour == 24 and minute == 0:
             hour = 0
         if 0 <= hour <= 23 and 0 <= minute <= 59:
-            result.add(f"{hour:02d}:{minute:02d}")
+            result.append(f"{hour:02d}:{minute:02d}")
     return result
 
 
@@ -167,7 +189,8 @@ def _routine_days(text: str) -> set[int]:
             else (*range(first, 8), *range(1, last + 1))
         )
     for group in re.findall(
-        r"(?:周|星期|礼拜)([一二三四五六日天](?:[、,，和及与][一二三四五六日天])*)", text
+        r"(?:周|星期|礼拜)([一二三四五六日天](?:\s*[、,，和及与]\s*[一二三四五六日天])*)",
+        text,
     ):
         found.update(names[n] for n in group if n in names)
     for i, name in enumerate(
@@ -188,15 +211,31 @@ def _profile_draft(output: Row, prompt: str) -> Row:
     }
     source = normalize(prompt)
     evidence: Row = {}
-    time_cues = {"sleep": r"睡|就寝|休息|上床|bed|sleep", "wake": r"起床|醒|起身|wake|rise"}
+    time_cues = re.compile(
+        r"(?P<wake>起床|睡醒|(?<!提)醒|起身|\b(?:wakes?|rises?)\b)|"
+        r"(?P<sleep>睡(?!前|醒)|就寝|休息|上床|\b(?:bed|sleeps?)\b)"
+    )
     for key in ("sleep", "wake"):
         item = getattr(generated, key)
-        if (
-            item
-            and normalize(item.evidence) in source
-            and item.value in _clock_values(normalize(item.evidence))
-            and re.search(time_cues[key], normalize(item.evidence))
-        ):
+        if not item or (text := normalize(item.evidence)) not in source:
+            continue
+        # A single quotation often contains both wake and sleep. The clock and
+        # the corresponding action must belong to the same unambiguous clause.
+        confirmed = set()
+        for clause in re.split(r"[,。;!?]", text):
+            if re.search(
+                r"今[天早晚]|明[天早晚]|昨[天晚]|临时|today|tonight|tomorrow", clause
+            ):
+                continue
+            times = _clock_values(clause)
+            cues = [match.lastgroup for match in time_cues.finditer(clause)]
+            if len(times) == len(cues):
+                confirmed.update(
+                    t for t, cue in zip(times, cues, strict=True) if cue == key
+                )
+            elif len(times) == 1 and set(cues) == {key}:
+                confirmed.add(times[0])
+        if confirmed == {item.value}:
             profile[key] = item.value
             evidence[key] = item.evidence
     if profile.get("sleep") and profile.get("sleep") == profile.get("wake"):
@@ -208,9 +247,15 @@ def _profile_draft(output: Row, prompt: str) -> Row:
     seen = set()
     for item in generated.anchors:
         text = normalize(item.evidence)
+        interval = [item.start, item.end]
         if (
             text not in source
-            or not {item.start, item.end} <= _clock_values(text)
+            or (
+                _clock_values(text) != interval
+                and not any(
+                    _clock_values(part) == interval for part in re.split(r"[,。;!?]", text)
+                )
+            )
             or not _RECURRENCE.search(text)
             or set(item.days) != _routine_days(text)
             or (

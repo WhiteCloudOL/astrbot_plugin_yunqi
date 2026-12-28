@@ -102,6 +102,22 @@ def test_host_chain_retains_media_order_and_only_filters_assistant_output():
     assert not output.clean_response(original) and original.completion_text == BLOCKED
 
 
+def test_exact_temporary_context_is_not_chat_content_across_plain_parts():
+    """Never echo this turn's private context or strip an unrelated JSON example."""
+    block = '云栖本轮参考资料（临时）\n{"kind":"yunqi_turn_context","style":"短句"}\n{"memory":"样例"}'
+    stamp = len(block), hash(block)
+    response = LLMResponse(role="assistant", completion_text=block)
+    assert output.clean_response(response, context_stamp=stamp)
+    assert not response.completion_text
+    text = block.replace("样例", "示例")
+    chain = MessageEventResult(
+        chain=[Plain(block[:7]), Plain(block[7:] + "\n大家好"), Plain(text)],
+        result_content_type=ResultContentType.LLM_RESULT,
+    )
+    assert not output.clean_result(chain, context_stamp=stamp)
+    assert [part.text for part in chain.chain] == ["大家好", text]
+
+
 def test_diagnostics_never_become_text_or_logs(monkeypatch):
     """Distinct upstream failures expose fixed, rate-limited labels only."""
     records = []

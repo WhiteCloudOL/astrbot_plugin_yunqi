@@ -847,6 +847,19 @@ def attach_moment_images(c: DB, w: str, items: list[Row]) -> None:
         item["image_items"].append(image)
 
 
+def check_public_body(body: str) -> None:
+    """Use the same public text checks during generation, drafting and publication.
+
+    Args:
+        body: A proposed wall or space post, without target metadata.
+
+    Raises:
+        Problem: The text contains personal details, a mention or a command.
+    """
+    if re.search(r"@|\[CQ:|<at|同意跟进 ", body) or SENSITIVE.search(body):
+        raise Problem("外发或可分享的动态不能包含点名、确认语或隐私信息。", 422)
+
+
 def publication_material(
     c: DB, w: str, row: Row, now: int, *, approve: bool = False
 ) -> Row:
@@ -867,10 +880,9 @@ def publication_material(
         row["visibility"] not in VISIBILITY.get(target, ())
         or (target != "wall" and not row["publisher_key"])
         or not row["body"].strip()
-        or re.search(r"@|\[CQ:|<at|同意跟进 ", row["body"])
-        or SENSITIVE.search(row["body"])
     ):
         raise Problem("请检查动态正文、发布账号和可见范围。")
+    check_public_body(row["body"])
     extras = rows(
         c,
         "SELECT * FROM draft_image WHERE world_id=? AND draft_id=? ORDER BY position",
@@ -921,8 +933,7 @@ def draft(c: DB, w: str, m: Moment, now: int) -> str:
         raise Problem("请选择 QQ 空间的首张配图，并移除重复项。")
     extras = []
     if m.target != "wall" or m.visibility != "private":
-        if re.search(r"@|\[CQ:|<at|同意跟进 ", m.body) or SENSITIVE.search(m.body):
-            raise Problem("外发或可分享的动态不能包含点名、确认语或隐私信息。")
+        check_public_body(m.body)
         source = public_source(
             c,
             w,

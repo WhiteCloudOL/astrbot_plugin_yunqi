@@ -19,13 +19,13 @@ from ..domain.settings import WorldConfig
 from ..runtime import Runtime
 from ..services import (
     bindings,
-    clean_output,
     media,
     model_scope,
     platforms,
     preferences,
     usage,
 )
+from ..services.semantic_output import SemanticOutput
 from ..storage.database import DB, one, rows, value
 from . import delivery, discovery, operations, persona_import, policy_editor
 from . import forms as f
@@ -162,6 +162,7 @@ async def _trial(rt: Runtime, w: str, epoch: int, p: f.Trial) -> Row:
         raise Problem("请在 AstrBot 中上传录音，测试语音识别。")
     report = {}
     if p.slot in ("embedding", "rerank"):
+        checks = SemanticOutput()
 
         async def trial(selected: Row):
             obj = rt.context.get_provider_by_id(selected["id"])
@@ -172,8 +173,10 @@ async def _trial(rt: Runtime, w: str, epoch: int, p: f.Trial) -> Row:
                 return await obj.rerank("春天", ["花开了", "下雪了"], top_n=1)
 
             def validate(out):
-                if not out:
-                    raise clean_output.ModelFailure("empty")
+                if p.slot == "embedding":
+                    checks.embeddings(selected["id"], out, 1)
+                else:
+                    checks.ranking(selected["id"], out, 2)
 
             return await rt.providers.metered(
                 usage.Call(

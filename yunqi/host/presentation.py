@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any
 
 from astrbot.api import logger
@@ -12,7 +13,7 @@ from astrbot.api.message_components import At, Image, Plain, Record, Reply
 from ..domain import addressing
 from ..domain.core import Problem, clock, digest
 from ..domain.delivery import classify
-from ..domain.expression import parse_speech
+from ..domain.expression import normalize_delivery, parse_speech
 from ..domain.policy import Access, access, address
 from ..jobs.sender import Sender
 from ..runtime import INTAKE, TURN, Runtime
@@ -280,16 +281,39 @@ def clean(rt: Runtime, event: Any, resp: Any) -> None:
         return
     p.original.clear()
     if resp.result_chain:
-        for part in resp.result_chain.chain:
-            if isinstance(part, Plain):
-                raw = part.text
-                part.text = parse_speech(raw, p.controls).visible
-                p.original.append((part.text, raw))
+        # A control can span adjacent Plain components. Never cross an image,
+        # mention or other component, nor modify objects shared with a tool.
+        cleaned = []
+        changed = False
+        for plain, group in groupby(
+            resp.result_chain.chain, lambda c: isinstance(c, Plain)
+        ):
+            if not plain:
+                cleaned.extend(group)
+                continue
+            parts = list(group)
+            source = "".join(part.text for part in parts)
+            raw = normalize_delivery(source)
+            visible = parse_speech(raw, p.controls).visible
+            if visible == source:
+                cleaned.extend(parts)
+                p.original.extend((part.text, part.text) for part in parts)
+                continue
+            changed = True
+            if visible.strip():
+                cleaned.append(Plain(visible))
+                p.original.append((visible, raw))
+        if changed:
+            if all(isinstance(part, (At, Reply)) for part in cleaned):
+                cleaned.clear()
+            resp.result_chain.chain = cleaned
     else:
         raw = resp.completion_text
         if isinstance(raw, str):
+            raw = normalize_delivery(raw)
             resp.completion_text = parse_speech(raw, p.controls).visible
-            p.original.append((resp.completion_text, raw))
+            if resp.completion_text.strip():
+                p.original.append((resp.completion_text, raw))
     if getattr(resp, "tools_call_name", None):
         p.original.clear()
 

@@ -197,7 +197,7 @@ def plan_due(c: DB, w: str, now: int, timezone: str) -> int:
         """SELECT 1 FROM background_task WHERE world_id=? AND kind='plan'
            AND plan_day=? AND plan_zone=?
            AND (state IN ('ready','running','done')
-                OR (state='failed' AND json_extract(result,'$.issue')='coverage')) LIMIT 1""",
+                OR (state='failed' AND json_extract(result,'$.issue') IN ('coverage','invalid_output'))) LIMIT 1""",
         (w, day, timezone),
     ) or value(
         c,
@@ -793,10 +793,17 @@ class Work:
                     target.persona_name, self.rt.identity.persona(target)
                 )
                 line = await self.rt.providers.run(
-                    w, kind, fields, epoch=epoch, umo=umo, endpoint=endpoint, check=current
+                    w,
+                    kind,
+                    fields,
+                    epoch=epoch,
+                    umo=umo,
+                    endpoint=endpoint,
+                    check=current,
+                    validate_output=lambda result: media.check_public_body(result["text"]),
                 )
                 if not line["text"]:
-                    raise Problem("公开素材不足，没有生成动态。")
+                    raise Problem("公开素材不足，没有生成动态。", 422)
 
                 def save(c: DB):
                     current(c)
@@ -839,6 +846,8 @@ class Work:
                     await schedule(self.rt, w, epoch, result["id"], automatic=True)
             else:
                 result = await self.planner.run(w, epoch, kind, data, umo, check=current)
+                if kind == "diary" and result.get("skipped"):
+                    reason = result.pop("reason")
         except asyncio.CancelledError:
             status, reason = "unknown", "interrupted"
             code = "interrupted"
@@ -850,6 +859,12 @@ class Work:
                 or getattr(exc, "reason", "") == "plan_coverage"
             ):
                 result = {"issue": "coverage"}
+            elif exc.code == 422 and (
+                kind == "moment" or (kind == "plan" and data.get("auto"))
+            ):
+                # Inference already exhausted its own attempt policy. Preserve
+                # the terminal reason when the original task payload is erased.
+                result = {"issue": "invalid_output"}
             # User-facing problem messages can include private context.
             code = code or {
                 403: "permission",

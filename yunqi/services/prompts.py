@@ -8,8 +8,9 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from .. import RESOURCES
+from ..domain import evidence
 from ..domain.core import IDENTITY_GUIDANCE, Conflict, Problem, Row, pack
-from ..domain.group_turns import thread_message
+from ..domain.group_turns import reply_choices
 from ..domain.outputs import SCHEMAS, parse
 from ..domain.scopes import contact_keys
 from ..storage.database import DB, audit, rows, value
@@ -23,7 +24,30 @@ def _keys(c: DB, w: str, scope: str | list[str]) -> list[str]:
 
 GROUPS = ("relationship", "dialogue", "life_stage", "proactive_purpose", "address")
 _IDENTITY_TASKS = {"air", "group_line", "outreach", "timing"}
-MESSAGE_ENVELOPE = '只返回 {"text":"聊天正文"}。换行用 JSON 转义，不写 @、账号或控制指令。放弃发言用 {"text":""}。'
+OUTPUT_CORRECTIONS = {
+    "json": "只输出一个完整的 JSON 对象。字段和字符串用英文双引号，正文中的双引号和换行要转义。",
+    "duplicate": "每个字段只能出现一次，不要拼接多个结果。",
+    "structure": "最外层必须是一个对象，各数组和子对象按 Schema 嵌套。不要输出多份答案。",
+    "size": "缩短描述，保留必要字段并完整结束 JSON。",
+    "missing": "检查 required 中的所有必填项。即使没有内容，也要使用本任务指定的空值。",
+    "extra": "删除 Schema 未声明的字段与解释，只保留本任务的结果。",
+    "number": "数字必须有限，范围符合 Schema，不要附带百分号、单位或引号。",
+    "enum": "只从对应字段的 enum 列表中选择原值，不翻译也不解释。",
+    "action": "action 只选 reply、wait、skip、exit。拿不准时选 skip，reason 用 uncertain，ref 填 null。",
+    "target": "若要回复，ref 只能复制 rules.reply_refs 中的一个编号，不能写消息或账号。目标不明确请用 skip，reason 用 uncertain，ref 填 null。",
+    "reference": "请逐一核对来源。只复制相应记录的 ref，不附带正文，不按顺序编造。没有证据时用本任务允许的空结果。",
+    "interval": "slot 必须逐字复制 future_slots 中的完整时段。没有合适时段请返回空的 changes 数组。",
+    "project": "普通活动 project 填 null，已有项目用 projects 中的 ref，只有提供 seed 时才能引用 new。",
+    "image_order": "按 media_refs 原顺序逐一填写 images，不能增减、重排或改写编号。",
+    "style": "style 必须原样复制 allowed_styles 中的一个值，不含其他描述。",
+    "content": "检查正文是否符合本任务的内容限制。不要添加角色标签、后台状态、嵌套的输出对象、工具标记或地址。",
+    "tool": "本次只生成 JSON 数据，不调用工具。",
+    "empty": "请在 text 中写一条简短、可公开的动态，正文不能为空。",
+    "plan_coverage": "核对每个空档的可用时长和最低活动数，重新计算已覆盖分钟数，达到最低覆盖率并避开固定安排。",
+    "plan_window": "每项起止必须在同一个 free 空档内，开始早于结束。按时间排序，活动之间不得重叠，地点变化请预留路程。",
+    "schema": "逐项核对字段的类型、范围与必填项，严格按 Schema 返回一个对象。",
+}
+MESSAGE_ENVELOPE = '固定返回 JSON 对象 {"text":"聊天正文"}，不要直接输出裸句。人设、语气和可选的 text_guidance 只影响 text 的值。换行请转义，不写 @、账号或控制指令。放弃发言返回 {"text":""}。'
 TITLES = {
     "relationship": "关系",
     "dialogue": "对话",
@@ -302,7 +326,9 @@ class Prompts:
             schema = SCHEMAS[slot].model_json_schema()
             _strip_titles(schema)
             self.grammar[slot] = pack(schema)
-            self.field_order[slot] = tuple(dict.fromkeys((*_LEADING_FIELDS, *t["fields"])))
+            self.field_order[slot] = tuple(
+                dict.fromkeys((*_LEADING_FIELDS, *t["fields"], "text_guidance"))
+            )
             self._fixed[slot] = "\n\n".join(
                 (
                     self.default["background.fixed_instruction"],
@@ -350,12 +376,44 @@ class Prompts:
         return result
 
     def compile(
-        self, slot: str, data: Row, active: dict[str, tuple[str, int]], *, persona: str = ""
+        self,
+        slot: str,
+        data: Row,
+        active: dict[str, tuple[str, int]],
+        *,
+        persona: str = "",
+        output_hint: str = "",
     ) -> Request:
         """Separate stable instructions from serialized single-use facts without string evaluation."""
         if slot not in self.templates or set(data) != set(self.templates[slot]["fields"]):
             raise Problem("模板变量不完整或包含未声明字段。")
-        body = data.copy()
+        try:
+            body = evidence.named_inputs(slot, data)
+            if slot == "air":
+                body["thread"], choices = reply_choices(data)
+                body["rules"] = {**data["rules"], "reply_refs": choices}
+            elif slot == "plan":
+                projects = data["projects"]
+                evidence.references(projects)
+                keys = ("ref", "title", "goal", "next", "resources")
+                body["projects"] = [
+                    project
+                    if isinstance(project, dict)
+                    else dict(zip(keys, project, strict=False))
+                    for project in projects
+                ]
+            elif slot in ("feeling", "reschedule"):
+                event = data["event"]
+                evidence.references([event])
+                if not isinstance(event, dict):
+                    fields = (
+                        ("ref", "milestone", "facts")
+                        if slot == "feeling"
+                        else ("ref", "title")
+                    )
+                    body["event"] = dict(zip(fields, event, strict=False))
+        except (TypeError, ValueError, KeyError, IndexError):
+            raise Problem("本次任务的输入缺少必要字段或包含重复编号。") from None
         # Keep character data outside the shared task prefix, including when
         # deciding whether this character has anything useful to add.
         if "persona" in body:
@@ -390,29 +448,9 @@ class Prompts:
                     body.pop("viewpoint")
         instruction, version = active[slot]
         common = active["background.fixed_instruction"][0]
-        if slot == "air":
-            body["thread"] = [thread_message(row) for row in body["thread"]]
-        elif slot == "contact_profile":
-            body["turns"] = [
-                {"ref": ref, "sender": sender, "text": text}
-                for ref, sender, text in body["turns"]
-            ]
-        elif slot == "learning_review":
-            body["candidates"] = [
-                {"ref": ref, "candidate": candidate}
-                for ref, candidate in body["candidates"]
-            ]
-        elif slot == "diary":
-            body["events"] = [
-                {
-                    "ref": event[0],
-                    "milestone": event[1],
-                    "facts": event[2] if len(event) > 2 else "",
-                    **({"when": event[3]} if len(event) > 3 else {}),
-                }
-                for event in body["events"]
-            ]
         if slot in ("outreach", "group_line"):
+            if output_hint:
+                body["text_guidance"] = output_hint
             # The profile usually already contains several voice and boundary
             # notes. Omit exact repeats while retaining the declared field.
             key = "tone" if slot == "group_line" else "style"

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
-from typing import Annotated, Literal
+from collections import Counter
+from typing import Annotated, Literal, get_args
 
 from pydantic import (
+    BeforeValidator,
     Field,
     StringConstraints,
     ValidationError,
@@ -14,7 +15,10 @@ from pydantic import (
     model_validator,
 )
 
+from . import evidence, message_output, model_json
 from .core import Problem, Row
+from .group_turns import reply_choices
+from .model_json import OutputProblem
 from .settings import Anchor, Form, Hour, Line, PersonaData, Short, Title
 
 type Reason = Literal[
@@ -33,6 +37,17 @@ type Reason = Literal[
 ]
 type Text = Annotated[str, StringConstraints(max_length=1500)]
 type Refs = Annotated[list[Title], Field(max_length=60)]
+
+
+def _hour(value: object) -> object:
+    if isinstance(value, str) and (
+        match := re.fullmatch(r"([01]?[0-9]|2[0-3])[:：]([0-5][0-9])", value.strip())
+    ):
+        return f"{match[1]:0>2}:{match[2]}"
+    return value
+
+
+type ModelHour = Annotated[Hour, BeforeValidator(_hour)]
 
 
 class Air(Form):
@@ -97,19 +112,22 @@ class Outcome(Form):
 
 
 class Activity(Form):
-    day: Literal[0] = 0
+    day: int = Field(default=0, ge=0, le=0)
     outcome: Outcome | None = None
-    start: Hour
-    end: Hour
+    start: ModelHour
+    end: ModelHour
     project: Short | None
     activity: Title
     location: Short = ""
     outfit: Line = ""
 
 
+PLAN_ITEM_LIMIT = 24
+
+
 class PlanResult(Form):
     seed: Interest | None = None
-    items: list[Activity] = Field(max_length=24)
+    items: list[Activity] = Field(max_length=PLAN_ITEM_LIMIT)
 
 
 class Change(Form):
@@ -241,13 +259,15 @@ class Voice(Form):
 
 
 class GeneratedRoutineTime(Form):
-    value: Hour
+    value: ModelHour
     evidence: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)
     ]
 
 
 class GeneratedAnchor(Anchor):
+    start: ModelHour
+    end: ModelHour
     days: list[Annotated[int, Field(ge=1, le=7)]] = Field(min_length=1, max_length=7)
     evidence: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)
@@ -323,198 +343,247 @@ SCHEMAS = {
 }
 
 
-def _unique(items: list[tuple]) -> dict:
-    d = dict(items)
-    if len(items) != len(d):
-        raise ValueError("Repeated field")
-    return d
+_POSITIVE = {"open_invitation", "follow_up", "new_progress"}
+_REASONS = get_args(Reason.__value__)
+
+
+def _decision(slot: str, decoded: Row, data: Row) -> None:
+    for key in ("action", "reason", "tone"):
+        if isinstance(decoded.get(key), str):
+            decoded[key] = decoded[key].strip().lower()
+    action = decoded.get("action")
+    reason = decoded.get("reason")
+    if slot == "timing":
+        if reason not in _REASONS:
+            decoded["reason"] = reason = "uncertain"
+        if action == "now" and reason not in _POSITIVE:
+            decoded["action"] = (
+                "wait" if reason in ("occupied", "pair_chat", "pending_more") else "drop"
+            )
+        return
+    if decoded.get("tone") not in ("light", "neutral", "calm"):
+        decoded["tone"] = "neutral"
+    if action in ("skip", "wait", "exit"):
+        # Abstaining must never trigger a second draw just to pick a target.
+        if decoded.get("text") in (None, ""):
+            decoded.pop("text", None)
+        if reason not in _REASONS or reason in _POSITIVE:
+            decoded["reason"] = {
+                "wait": "pending_more",
+                "exit": "closed",
+                "skip": "uncertain",
+            }[action]
+        decoded.update(ref=None, intent="", use_fact=False)
+        return
+    if action != "reply":
+        raise OutputProblem("action")
+    if not isinstance(reason, str) or reason not in _POSITIVE:
+        # The decision and reason disagree. A negative reason cannot enable speech.
+        if reason not in _REASONS:
+            decoded["reason"] = "uncertain"
+        decoded.update(action="skip", ref=None, intent="", use_fact=False, tone="neutral")
+        return
+    turns, choices = reply_choices(data)
+    candidate = decoded.get("ref")
+    labels = {turn["ref"]: turn["text"].strip() for turn in turns}
+    ref = evidence.resolve_ref(candidate, set(choices), originals=labels)
+    if not ref and len(choices) == 1 and isinstance(candidate, str):
+        # A model can copy the complete question instead of its ref. Match it
+        # across history and current messages, including ineligible speakers.
+        text = candidate.strip()
+        matches = [key for key, value in labels.items() if value == text]
+        if (
+            len(text) >= 5
+            and len(matches) == 1
+            and matches == choices
+            and "…" not in text
+            and "..." not in text
+            and not re.search(r"[a-zA-Z]+\d+", text)
+            and not text.isnumeric()
+            and all(
+                text not in (turn["sender"].get("nickname"), turn["sender"].get("user_id"))
+                for turn in turns
+                if isinstance(turn.get("sender"), dict)
+            )
+        ):
+            ref = matches[0]
+    if not ref:
+        raise OutputProblem("target")
+    decoded["ref"] = ref
+    if decoded.get("intent") is None:
+        decoded["intent"] = ""
+    if not data.get("contribution", {}).get("公开经历") or decoded.get("use_fact") is None:
+        decoded["use_fact"] = False
+
+
+def _time_range(value: str) -> tuple[str, str] | None:
+    # Accept common punctuation only for two complete clock times. Never
+    # discard a date, an offset, a partial interval or a different duration.
+    time = r"((?:[01]?[0-9]|2[0-3])[:：][0-5][0-9])"
+    if isinstance(value, str) and (
+        match := re.fullmatch(rf"{time}\s*[-–—~～至到]\s*{time}", value.strip())
+    ):
+        return _hour(match[1]), _hour(match[2])
+    return None
+
+
+def _single_event(slot: str, decoded: Row, data: Row) -> None:
+    event = data["event"]
+    (ref,) = evidence.references([event])
+    labels = (
+        [event.get(key) for key in ("title", "milestone", "facts")]
+        if isinstance(event, dict)
+        else event[1:]
+    )
+    entries = [decoded] if slot == "feeling" else decoded.get("changes")
+    if not isinstance(entries, list) or len(entries) > 1:
+        raise OutputProblem("structure")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise OutputProblem("structure")
+        raw = entry.get("ref")
+        if not evidence.resolve_ref(raw, {ref}):
+            # Only these two tasks always carry one event. Recover a single
+            # mistyped event number, never mixed IDs or invented sources.
+            match = (
+                re.fullmatch(r"(e[0-9]+)(?:[\s:：]+(.+))?", raw.strip(), re.S)
+                if isinstance(raw, str)
+                else None
+            )
+            if (
+                not match
+                or not re.fullmatch(r"e[0-9]+", ref)
+                or (
+                    match[2]
+                    and (
+                        match[1] != ref
+                        or re.search(r"[A-Za-z]+\d+", match[2])
+                        or (match[2] != "活动记录" and match[2] not in labels)
+                    )
+                )
+            ):
+                raise OutputProblem("reference")
+        entry["ref"] = ref
+        if slot == "reschedule":
+            options = data["future_slots"]
+            if not isinstance(options, list) or not isinstance(entry.get("slot"), str):
+                raise OutputProblem("interval")
+            label = entry["slot"].strip()
+            if label not in options:
+                proposed = _time_range(label)
+                matches = [s for s in options if proposed and _time_range(s) == proposed]
+                if len(matches) != 1:
+                    raise OutputProblem("interval")
+                entry["slot"] = matches[0]
+
+
+def _independent(slot: str, decoded: Row, data: Row) -> None:
+    # A malformed field must not discard an independent verified update. A pair
+    # of conflicting updates cannot be decided by the order of the model output.
+    profile = slot == "contact_profile"
+    key, identity = ("changes", "field") if profile else ("items", "ref")
+    rows = decoded.get(key)
+    if not isinstance(rows, list) or not rows:
+        return
+    verified = []
+    for row in rows:
+        try:
+            if profile:
+                item = model_json.validate(ProfileChange, row)
+                if item.field not in data["fields"] or not item.refs:
+                    continue
+            else:
+                item = model_json.validate(ReviewDecision, row)
+        except ValidationError:
+            continue
+        verified.append(item.model_dump())
+    counts = Counter(item[identity] for item in verified)
+    unique = [item for item in verified if counts[item[identity]] == 1]
+    if not unique and not profile:
+        raise OutputProblem("reference")
+    decoded[key] = unique[:8] if profile else unique
 
 
 def parse(slot: str, raw: str, data: Row) -> Row:
-    """Validate both the grammar and every reference against the supplied source set."""
-    if not isinstance(raw, str) or len(raw) > 32000:
-        raise Problem("模型输出过长或非文字。", 422)
-    # Accept a single wrapped JSON object, never fragments embedded in prose.
-    raw = raw.strip().removeprefix("\ufeff").strip()
-    if raw.startswith("```") and (
-        wrapped := re.fullmatch(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.I | re.S)
-    ):
-        raw = wrapped[1]
+    """Check one assistant response against its task and the exact sources supplied.
+
+    Args:
+        slot: Model task whose schema and evidence rules apply.
+        raw: Complete response text, without transport metadata.
+        data: Input used to generate this response.
+
+    Returns:
+        A validated result with normalized references.
+
+    Raises:
+        OutputProblem: The response cannot be verified without guessing.
+    """
     try:
-        message_only = slot in ("group_line", "outreach")
-        try:
-            decoded = json.loads(raw, object_pairs_hook=_unique, strict=not message_only)
-        except json.JSONDecodeError:
-            # Dialogue generators may obey the persona's plain-text style even
-            # when asked for an envelope. Recover only a standalone chat line.
-            if (
-                not message_only
-                or not raw
-                or re.search(
-                    r"[{}<>]|```|\x00|(?:^|\n)\s*(?:assistant|user|system|分析|思考过程|判断|理由|回复内容|最终回复)\s*[:：]",
-                    raw,
-                    re.I,
-                )
-                or re.match(
-                    r"(?:error(?: code)?\s*[:：]|HTTP\s+[345]\d\d|请求失败\s*[:：]|模型服务异常)",
-                    raw,
-                    re.I,
-                )
-                or raw.startswith(("[", '"'))
-            ):
-                raise
-            decoded = {"text": raw}
-        if message_only and isinstance(decoded, str):
-            decoded = {"text": decoded}
-        if isinstance(decoded, dict) and slot == "feeling":
-            # This model sometimes appends an empty metadata placeholder.
-            if decoded.get("_") in (None, 0, "", [], {}):
-                decoded.pop("_", None)
-        if slot in ("feeling", "reschedule") and isinstance(decoded, dict):
-            event = data["event"]
-            ref = event["ref"] if isinstance(event, dict) else event[0]
-            entries = [decoded] if slot == "feeling" else decoded.get("changes", [])
-            if isinstance(entries, list):
-                for item in entries:
-                    if not isinstance(item, dict):
-                        continue
-                    candidate = item.get("ref")
-                    # Only these tasks have exactly one event. A malformed event
-                    # number cannot identify a different candidate in this input.
-                    if isinstance(candidate, str) and re.fullmatch(
-                        r"e\d+(?:[\s:：].*)?", candidate.strip(), re.S
-                    ):
-                        item["ref"] = ref
-        if slot == "contact_profile" and isinstance(decoded, dict):
-            changes = decoded.get("changes")
-            if isinstance(changes, list):
-                allowed = set(data["fields"])
-                references = {item[0] for item in data["turns"]}
-                verified = []
-                for change in changes:
-                    try:
-                        item = ProfileChange.model_validate(change)
-                    except ValidationError:
-                        continue
-                    if item.field in allowed and item.refs and set(item.refs) <= references:
-                        verified.append(item)
-                # Conflicting changes for the same field are ambiguous. Keep
-                # independent valid fields and leave the ambiguous ones untouched.
-                decoded["changes"] = [
-                    item.model_dump()
-                    for item in verified
-                    if sum(other.field == item.field for other in verified) == 1
-                ][:8]
-        if slot == "learning_review" and isinstance(decoded, dict):
-            decisions = decoded.get("items")
-            if isinstance(decisions, list) and decisions:
-                allowed = {item[0] for item in data["candidates"]}
-                verified_reviews = []
-                for decision in decisions:
-                    if (
-                        isinstance(decision, dict)
-                        and decision.get("reason_placeholder") is None
-                    ):
-                        decision.pop("reason_placeholder", None)
-                    try:
-                        item = ReviewDecision.model_validate(decision)
-                    except ValidationError:
-                        continue
-                    if item.ref in allowed:
-                        verified_reviews.append(item)
-                decoded["items"] = [
-                    item.model_dump()
-                    for item in verified_reviews
-                    if sum(other.ref == item.ref for other in verified_reviews) == 1
-                ]
-                if not decoded["items"]:
-                    raise ValueError("No verifiable review decisions")
-        result = SCHEMAS[slot].model_validate(decoded).model_dump()
-        if slot == "reschedule" and len(result["changes"]) > 1:
-            raise ValueError("Multiple changes for one event")
+        decoded = model_json.decode(raw, slot=slot)
+        if slot in ("air", "timing"):
+            _decision(slot, decoded, data)
+        elif slot in ("feeling", "reschedule"):
+            _single_event(slot, decoded, data)
+        else:
+            try:
+                decoded = evidence.resolve_output(slot, decoded, data)
+            except ValueError:
+                raise OutputProblem("reference") from None
+        if slot in ("contact_profile", "learning_review"):
+            _independent(slot, decoded, data)
+        result = model_json.validate(SCHEMAS[slot], decoded).model_dump()
         if slot == "plan":
-            if result["seed"] and (
-                data["projects"]
-                or not any(item["project"] == "new" for item in result["items"])
+            projects = evidence.references(data["projects"])
+            required = {
+                item["project"] for item in result["items"] if item["project"] is not None
+            }
+            if ("new" in required) != bool(result["seed"]) or (projects and result["seed"]):
+                raise OutputProblem("project")
+            if not required <= projects | {"new"}:
+                raise OutputProblem("project")
+        if slot in ("expression", "jargon", "diary"):
+            statements = result.get("items", result.get("senses", [result]))
+            if any(
+                not row["refs"] and (slot != "diary" or row["text"]) for row in statements
             ):
-                raise ValueError("Unnecessary project")
-            if (
-                any(row["project"] == "new" for row in result["items"])
-                and not result["seed"]
-            ):
-                raise ValueError("Missing project")
-        ref_field = {
-            "air": "thread",
-            "commitment": "turns",
-            "relation": "turns",
-            "contact_profile": "turns",
-            "expression": "samples",
-            "jargon": "contexts",
-            "learning_review": "candidates",
-            "diary": "events",
-            "progress": "evidence",
-        }.get(slot)
-        refs = {r[0] for r in data[ref_field]} if ref_field else set()
-        if slot == "learning_review":
-            seen = [item["ref"] for item in result["items"]]
-            if len(seen) != len(set(seen)):
-                raise ValueError("Duplicate decisions")
-        if slot == "contact_profile":
-            fields = [item["field"] for item in result["changes"]]
-            if len(fields) != len(set(fields)) or not set(fields) <= set(data["fields"]):
-                raise ValueError("Unknown or duplicate profile field")
-        if slot in ("feeling", "reschedule"):
-            event = data["event"]
-            refs = {event["ref"] if isinstance(event, dict) else event[0]}
-        if slot == "air" and result["action"] != "reply":
-            result["ref"] = None
-            result["intent"] = ""
-            result["use_fact"] = False
+                raise OutputProblem("reference")
         if slot == "vision":
-            refs = set(data["media_refs"])
-            if [v["ref"] for v in result["images"]] != data["media_refs"]:
-                raise ValueError("Image order")
-        for row in [
-            result,
-            *result.get("items", []),
-            *result.get("changes", []),
-            *result.get("senses", []),
-        ]:
-            if row.get("ref") is not None and row["ref"] not in refs:
-                raise ValueError("Unknown reference")
-            if "refs" in row and (
-                not set(row["refs"]) <= refs
-                or (not row["refs"] and (slot != "diary" or row.get("text")))
-            ):
-                raise ValueError("Unknown evidence")
+            refs = data["media_refs"]
             if (
-                "project" in row
-                and row["project"]
-                and row["project"] != "new"
-                and row["project"] not in {r[0] for r in data["projects"]}
+                not isinstance(refs, list)
+                or not refs
+                or len(set(refs)) != len(refs)
+                or [v["ref"] for v in result["images"]] != refs
             ):
-                raise ValueError("Unknown project")
-            if "milestone" in row and row["milestone"] not in {
-                r[0] for r in data["milestones"]
-            }:
-                raise ValueError("Invalid milestone")
-            if "slot" in row and row["slot"] not in data["future_slots"]:
-                raise ValueError("No such free interval")
-        if slot == "voice" and result["style"] not in data["allowed_styles"]:
-            raise ValueError("Unsupported voice")
-        if (
-            slot == "air"
-            and result["action"] == "reply"
-            and not any(
-                item[0] == result["ref"] and item[5] == "user" and item[6] == "current"
-                for item in data["thread"]
-            )
-        ):
-            raise ValueError("No current human reply target")
-        if slot == "image_brief" and any(
-            x in result["prompt"] for x in ("file://", "http://", "https://", "../", "..\\")
-        ):
-            raise ValueError("Routing in image prompt")
+                raise OutputProblem("image_order")
+        if slot == "voice":
+            allowed = data["allowed_styles"]
+            if not isinstance(allowed, list) or result["style"] not in allowed:
+                raise OutputProblem("style")
+        try:
+            message_output.validate(slot, result)
+        except ValueError:
+            raise OutputProblem("content") from None
         return result
-    except (ValueError, TypeError, ValidationError, KeyError, RecursionError, IndexError):
-        raise Problem("模型返回了无法验证的内容，已停止该步骤。", 422) from None
+    except OutputProblem:
+        raise
+    except ValidationError as exc:
+        error = exc.errors(include_url=False, include_input=False, include_context=False)[0]
+        if any(k in ("ref", "refs", "milestone") for k in error["loc"]):
+            raise OutputProblem("reference") from None
+        issue = {
+            "extra_forbidden": "extra",
+            "missing": "missing",
+            "literal_error": "enum",
+        }.get(error["type"], "schema")
+        raise OutputProblem(issue) from None
+    except (
+        Problem,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+        IndexError,
+        OverflowError,
+    ):
+        raise OutputProblem("schema") from None

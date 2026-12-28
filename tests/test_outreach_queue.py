@@ -19,10 +19,11 @@ from yunqi.domain.core import (
 )
 from yunqi.domain.decisions import job_row
 from yunqi.domain.settings import WorldConfig
-from yunqi.jobs import leases
-from yunqi.services import conversation, outreach, people
+from yunqi.jobs import background, leases
+from yunqi.jobs.dispatch import Dispatch
+from yunqi.services import conversation, outreach, people, preferences
 from yunqi.services.prompts import Prompts
-from yunqi.storage.database import migrate, value
+from yunqi.storage.database import Database, migrate, value
 from yunqi.web import forms, operations, views
 
 TARGET = Target("source", "local", "instance", "bot", "stable", "云")
@@ -31,7 +32,7 @@ NOW = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
 
 @pytest.fixture
 def queue(tmp_path):
-    with closing(migrate(tmp_path / "queue.sqlite")) as c:
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
         world = create_active(c, TARGET, "", "Asia/Shanghai", NOW)
         c.execute("UPDATE world_settings SET delivery=1")
         scope = people.ingest(
@@ -44,6 +45,49 @@ def queue(tmp_path):
             contact=scope.contact, topic="陶杯", start=NOW + 1800, end=NOW + 7200
         )
         yield c, world, plan, outreach.arrange(c, world, plan, NOW)
+
+
+@pytest.mark.asyncio
+async def test_paused_queue_sleeps_resumes_and_expires(queue, tmp_path, monkeypatch):
+    """A paused occurrence must neither busy-poll nor remain open after its expiry."""
+    c, world, plan, jid = queue
+    now = plan.start
+    monkeypatch.setattr(preferences, "clock", lambda: now)
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        store = preferences.Store(db, None)
+        await store.open()
+        dispatch = Dispatch(
+            db,
+            None,
+            None,
+            None,
+            None,
+            lambda: store.current.outbound_guard,
+            lambda *_: 0,
+            None,
+            now=lambda: now,
+        )
+        await store.save(preferences.Change(revision=store.revision, outbound_guard=True))
+        assert (world, jid) in leases.due(c, now)
+        await dispatch.process(world, jid)
+        assert background.next_wake(c, now, models=False) > now + 1
+        assert not leases.due(c, now + 1)
+        assert job_row(c, world, jid)["attempts"] == 0
+
+        now += 2
+        await store.save(
+            preferences.Change(revision=store.revision, outbound_guard=False, confirm=True)
+        )
+        assert (world, jid) in leases.due(c, now)
+        await store.save(preferences.Change(revision=store.revision, outbound_guard=True))
+        now = plan.end
+        await dispatch.process(world, jid)
+        assert job_row(c, world, jid)["state"] == "expired"
+        assert not leases.due(c, now)
+    finally:
+        await db.close()
 
 
 def test_leap_day_ritual_survives_a_non_leap_century():

@@ -129,10 +129,13 @@ def report(reason: str, *, host: bool = False) -> None:
         logger.warning("Yunqi model output unavailable source=%s reason=%s", *key)
 
 
-def _strip(parts: list[str]) -> tuple[list[str], str]:
+def _strip(
+    parts: list[str], context_stamp: tuple[int, int] | None = None
+) -> tuple[list[str], str]:
     """Treat adjacent Plain boundaries as lines, even if a marker spans components."""
     text = "".join(parts)
-    if "已送达主动消息" not in text and "正文输出为空" not in text:
+    echo = context_stamp and "yunqi_turn_context" in text
+    if not echo and "已送达主动消息" not in text and "正文输出为空" not in text:
         return parts, ""
     offsets = list(accumulate(map(len, parts), initial=0))
     left: dict[int, int | None] = dict.fromkeys(offsets)
@@ -141,6 +144,14 @@ def _strip(parts: list[str]) -> tuple[list[str], str]:
         left[token.end()] = token.start()
         right[token.start()] = token.end()
     deleted = []
+    if echo:
+        # Match only an exact copy of this turn's temporary part. Never strip
+        # unrelated JSON, user examples, or a different turn's wording.
+        size, fingerprint = context_stamp
+        for match in re.finditer("云栖本轮参考资料（", text):
+            start, end = match.start(), match.start() + size
+            if end <= len(text) and hash(text[start:end]) == fingerprint:
+                deleted.append((start, right.get(end) or end))
     for match in _FILTER.finditer(text):
         if match["fence"]:
             continue
@@ -172,6 +183,8 @@ def _strip(parts: list[str]) -> tuple[list[str], str]:
         deleted.append((start, end))
     if not deleted:
         return parts, ""
+    if echo:
+        deleted.sort()
     if not _BREAK.sub("", text[: deleted[0][0]]).strip():
         deleted[0] = 0, deleted[0][1]
     if not _BREAK.sub("", text[deleted[-1][1] :]).strip():
@@ -226,7 +239,7 @@ def checked_text(text: str) -> str:
     return parts[0]
 
 
-def _chain(owner: Any) -> bool:
+def _chain(owner: Any, context_stamp: tuple[int, int] | None = None) -> bool:
     """Clean separate runs, keeping non-text content and shared input components intact."""
     chain = owner.chain
     result = []
@@ -243,7 +256,7 @@ def _chain(owner: Any) -> bool:
             index += 1
         originals = chain[start:index]
         raw = [p.text for p in originals]
-        values, reason = _strip(raw)
+        values, reason = _strip(raw, context_stamp)
         if reason == "reasoning_blocked":
             report(reason, host=True)
             owner.chain = []
@@ -265,11 +278,12 @@ def _chain(owner: Any) -> bool:
     return changed and not result
 
 
-def clean_response(resp: Any) -> bool:
+def clean_response(resp: Any, *, context_stamp: tuple[int, int] | None = None) -> bool:
     """Remove artifacts before the native runner writes its assistant message.
 
     Args:
         resp: AstrBot LLMResponse. Tool and user messages remain untouched.
+        context_stamp: Length and ephemeral fingerprint of this turn's temporary part.
 
     Returns:
         True if the assistant's visible result should be suppressed.
@@ -290,10 +304,10 @@ def clean_response(resp: Any) -> bool:
         suppressed = True
         has_media = False
     elif content is not None:
-        suppressed = _chain(content)
+        suppressed = _chain(content, context_stamp)
         has_media = any(not isinstance(p, (At, Reply, Plain)) for p in content.chain)
     else:
-        cleaned, reason = _strip([text])
+        cleaned, reason = _strip([text], context_stamp)
         if text != cleaned[0]:
             resp.completion_text = cleaned[0]
         if reason == "reasoning_blocked":
@@ -316,11 +330,12 @@ def clean_response(resp: Any) -> bool:
     return False
 
 
-def clean_result(result: Any) -> bool:
+def clean_result(result: Any, *, context_stamp: tuple[int, int] | None = None) -> bool:
     """Check model-owned delivery chains, including third-party runner errors.
 
     Args:
         result: The outgoing MessageEventResult, if present.
+        context_stamp: Length and ephemeral fingerprint of this turn's temporary part.
 
     Returns:
         True when cleaning left no visible result to send.
@@ -338,4 +353,4 @@ def clean_result(result: Any) -> bool:
         if cause == "reasoning_blocked":
             result.chain = []
             return True
-    return _chain(result)
+    return _chain(result, context_stamp)

@@ -12,7 +12,7 @@ import {
   pick,
   type Row,
 } from "../state";
-import { modules, tint, status } from "../labels";
+import { modules, reasons, tint, status } from "../labels";
 import DateField from "./DateField.vue";
 import More from "./More.vue";
 import Sheet from "./Sheet.vue";
@@ -148,10 +148,17 @@ function open(r: Row) {
               <h3>{{ modules[r.kind] }}</h3>
               <time>{{ when(r.created_at) }}</time>
             </div>
-            <span :class="['badge', tint(r.state)]">{{ status[r.state] }}</span>
+            <span v-if="r.result.skipped" class="badge warm">{{
+              reasons.skipped
+            }}</span>
+            <span v-else :class="['badge', tint(r.state)]">{{
+              status[r.state]
+            }}</span>
           </div>
           <p v-if="r.reason">{{ info[r.reason] || r.reason }}</p>
-          <p v-if="r.result.count != null">已更新 {{ r.result.count }} 条</p>
+          <p v-if="r.result.count != null && !r.result.skipped">
+            已更新 {{ r.result.count }} 条
+          </p>
           <UiButton
             v-if="running(r)"
             class="link danger-text"
@@ -160,7 +167,11 @@ function open(r: Row) {
           >
             取消任务
           </UiButton>
-          <UiButton v-if="r.state === 'done'" class="link" @click="open(r)">
+          <UiButton
+            v-if="r.state === 'done' && !r.result.skipped"
+            class="link"
+            @click="open(r)"
+          >
             查看结果<ChevronRight />
           </UiButton>
         </li>

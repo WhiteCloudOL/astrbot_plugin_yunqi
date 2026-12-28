@@ -25,6 +25,10 @@ def test_background_fixed_prefix_survives_changes_in_role_and_facts():
     changed = {**data, "persona": 'A "new" voice', "fact": {"day": "tomorrow"}}
     other = prompts.compile("outreach", changed, active)
     assert reply.fixed == other.fixed
+    hint = '<yunqi_voice_delivery>用平常的语气说"你好"。</yunqi_voice_delivery>'
+    guided = prompts.compile("outreach", data, active, output_hint=hint)
+    assert json.loads(guided.dynamic) == {**data, "text_guidance": hint}
+    assert guided.fixed == reply.fixed and "text_guidance" not in data
     assert json.loads(other.dynamic) == changed
     assert (
         other.dynamic

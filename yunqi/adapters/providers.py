@@ -14,6 +14,7 @@ from astrbot.api import logger
 
 from ..diagnostics import aggregate
 from ..domain.core import Problem, Row, clock, digest
+from ..domain.model_json import OutputProblem
 from ..domain.outputs import parse
 from ..domain.policy import access, settings
 from ..domain.scopes import platform_key
@@ -21,7 +22,8 @@ from ..domain.settings import ModelRule, WorldConfig
 from ..services import clean_output, retries, usage
 from ..services.bindings import binding
 from ..services.model_scope import KINDS, SLOTS, cascade, generation_version
-from ..services.prompts import Prompts, estimate
+from ..services.prompts import OUTPUT_CORRECTIONS, Prompts, estimate
+from ..services.semantic_output import SemanticOutput
 from ..storage.database import DB, Database, value
 
 BREEZE = "astrbot_plugin_breezetts"
@@ -515,15 +517,9 @@ class Providers:
                 )
             if trial and instruction is not None:
                 active[slot] = (instruction, 0)
-            request = self.prompts.compile(slot, data, active, persona=persona)
-            if slot in ("group_line", "outreach") and output_hint:
-                request = replace(
-                    request,
-                    dynamic=request.dynamic
-                    + "\n聊天正文的表达要求（只应用于 text 字段）：\n"
-                    + output_hint
-                    + '\n最终返回 {"text":"聊天正文"}，仅用 JSON 转义表示正文换行。',
-                )
+            request = self.prompts.compile(
+                slot, data, active, persona=persona, output_hint=output_hint
+            )
             return (
                 b,
                 cfg,
@@ -562,6 +558,11 @@ class Providers:
             if check:
                 check(c)
 
+        # Retry feedback is local to this request and provider. Never include a
+        # rejected answer in a subsequent prompt or store it in diagnostics.
+        corrections: dict[str, str] = {}
+        rejected: set[tuple[str, str, int]] = set()
+
         async def attempt(spec: Row) -> Row:
             logger.debug(
                 "Yunqi inference route module=%s model=%s source=%s images=%d",
@@ -579,13 +580,18 @@ class Providers:
                 "group_line": 1024,
                 "outreach": 1536,
             }.get(slot, 2048)
+            request = req
+            if hint := corrections.get(spec["id"]):
+                request = replace(
+                    req, fixed=req.fixed + "\n\n请修正上次的输出格式。" + hint
+                )
             call = usage.Call(
                 w,
                 slot,
                 spec["id"],
                 spec["model"],
                 clock(),
-                req.estimate,
+                request.estimate,
                 output,
                 contact,
                 "trial" if trial else "plugin",
@@ -597,8 +603,8 @@ class Providers:
             async def invoke():
                 return await self.context.llm_generate(
                     chat_provider_id=spec["id"],
-                    system_prompt=req.fixed,
-                    prompt=req.dynamic,
+                    system_prompt=request.fixed,
+                    prompt=request.dynamic,
                     image_urls=images or [],
                     request_max_retries=1,
                     max_tokens=call.output,
@@ -608,18 +614,37 @@ class Providers:
 
             def validate(resp: Any):
                 text = getattr(resp, "completion_text", None)
+
+                def reject(issue: str, reason: str = "format"):
+                    corrections[spec["id"]] = OUTPUT_CORRECTIONS[issue]
+                    # A deterministic model can repeat the very same invalid
+                    # answer after a correction. Stop retrying that provider.
+                    key = (
+                        spec["id"],
+                        issue,
+                        hash(text.strip() if isinstance(text, str) else ""),
+                    )
+                    error = clean_output.ModelFailure(reason)
+                    error.retryable = key not in rejected
+                    rejected.add(key)
+                    logger.info(
+                        "Yunqi output rejected module=%s issue=%s repeated=%s",
+                        slot,
+                        issue,
+                        not error.retryable,
+                    )
+                    raise error from None
+
                 if getattr(resp, "role", "assistant") == "err":
                     raise clean_output.ModelFailure(clean_output.diagnose(text or ""))
                 if getattr(resp, "tools_call_name", None):
-                    raise clean_output.ModelFailure("format")
+                    reject("tool")
                 try:
                     content = parse(slot, clean_output.checked_text(text), data)
                 except clean_output.ModelFailure:
                     raise
-                except Problem as exc:
-                    if exc.code != 422:
-                        raise
-                    raise clean_output.ModelFailure("format") from None
+                except OutputProblem as exc:
+                    reject(exc.issue)
 
                 # JSON escapes can hide a standalone receipt until after schema validation.
                 def inspect_field(field):
@@ -637,16 +662,26 @@ class Providers:
                 if validate_output:
                     try:
                         validate_output(parsed)
-                    except clean_output.ModelFailure:
+                    except clean_output.ModelFailure as exc:
+                        if exc.reason == "plan_coverage":
+                            reject("plan_coverage", exc.reason)
+                        if exc.reason == "format":
+                            reject("schema")
                         raise
                     except Problem as exc:
                         if exc.code != 422:
                             raise
-                        raise clean_output.ModelFailure("format") from None
+                        reject(
+                            {
+                                "plan": "plan_window",
+                                "moment": "content",
+                                "image_brief": "content",
+                            }.get(slot, "schema")
+                        )
                 # A valid empty text is an intentional abstention for a proactive
                 # line. Retrying it could turn a deliberate skip into a message.
                 if slot == "moment" and not parsed["text"].strip():
-                    raise clean_output.ModelFailure("empty")
+                    reject("empty", "empty")
 
             await self.metered(
                 call,
@@ -708,6 +743,7 @@ class Providers:
 
         docs = docs[:24]
         texts = [r["title"] + " " + r["body"][:500] for r in docs]
+        checks = SemanticOutput()
 
         async def embed(spec: Row) -> tuple[list[float], list[list[float]]]:
             # Provider vectors may have different dimensions and coordinate systems.
@@ -733,20 +769,22 @@ class Providers:
             }
             missing = [i for i in range(len(keys)) if i not in vectors]
             payload = [query[:300], *(texts[i] for i in missing)]
+            result = []
 
             def validate(vec):
-                if (
-                    not vec
-                    or len(vec) != len(payload)
-                    or not vec[0]
-                    or any(
-                        len(v) != len(vec[0]) or not all(math.isfinite(x) for x in v)
-                        for v in vec
-                    )
-                ):
-                    raise clean_output.ModelFailure("format")
+                result.extend(checks.embeddings(spec["id"], vec, len(payload)))
+                width = len(result[0])
+                stale = [i for i, v in vectors.items() if len(v) != width]
+                if stale:
+                    # A hot-swapped model can retain its ID. Evict only stale rows
+                    # still owned by this attempt, then use the normal retry budget.
+                    for i in stale:
+                        current = self._vectors.get(keys[i])
+                        if current and current[1] is vectors[i]:
+                            del self._vectors[keys[i]]
+                    checks.reject(spec["id"], "dimension")
 
-            result = await self.metered(
+            await self.metered(
                 usage.Call(
                     w,
                     "embedding",
@@ -774,15 +812,10 @@ class Providers:
 
         query_vector, vectors = await self.request(cfg, "embedding", embed)
 
-        def score(i: int) -> float:
-            a, b = query_vector, vectors[i]
-            if len(a) != len(b):
-                return -1
-            return sum(x * y for x, y in zip(a, b, strict=True)) / (
-                math.hypot(*a) * math.hypot(*b) or 1
-            )
-
-        ranks = sorted(((score(i), i) for i in range(len(docs))), reverse=True)
+        ranks = sorted(
+            ((math.sumprod(query_vector, v), i) for i, v in enumerate(vectors)),
+            reverse=True,
+        )
         best = [i for similarity, i in ranks[:6] if similarity >= 0.7]
         if best and (
             self.configured(cfg, "rerank")[0] or self.policy(cfg, "rerank").fallback
@@ -793,11 +826,7 @@ class Providers:
                 ranker = self.context.get_provider_by_id(spec["id"])
 
                 def validate(items):
-                    if not items or any(
-                        type(r.index) is not int or not 0 <= r.index < len(selected)
-                        for r in items
-                    ):
-                        raise clean_output.ModelFailure("format")
+                    checks.ranking(spec["id"], items, len(selected))
 
                 return await self.metered(
                     usage.Call(

@@ -17,9 +17,60 @@ from yunqi.services import bindings, book
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, migrate, rows
 from yunqi.web import control, forms
-from yunqi.web.persona_import import Generate, ImportBooks, generate, save_books
+from yunqi.web.persona_import import (
+    Generate,
+    ImportBooks,
+    _profile_draft,
+    generate,
+    save_books,
+)
 
 TARGET = Target("source", "local", "instance", "bot", "stable", "云")
+
+
+def test_routine_evidence_binds_each_clock_to_its_original_role():
+    """Do not exchange waking and sleeping or silently invert a recurring interval."""
+    routine = "每天07:00起床，23:00睡觉。"
+    course = "每周三下午两点到四点在工坊画画。"
+    breakfast = "每周一08:00至09:00吃早餐，12:00至13:00吃午餐。"
+    draft = _profile_draft(
+        {
+            "occupation": "画师",
+            "sleep": {"value": "07:00", "evidence": routine},
+            "wake": {"value": "23:00", "evidence": routine},
+            "anchors": [
+                {
+                    "title": "早餐",
+                    "days": [1],
+                    "start": "09:00",
+                    "end": "08:00",
+                    "evidence": breakfast,
+                },
+                {
+                    "title": "散步",
+                    "days": [1],
+                    "start": "09:00",
+                    "end": "12:00",
+                    "evidence": breakfast,
+                },
+                {
+                    "title": "画画",
+                    "days": [3],
+                    "start": "14:00",
+                    "end": "16:00",
+                    "evidence": course,
+                },
+            ],
+        },
+        routine + course + breakfast,
+    )
+    assert draft["profile"] == {
+        "occupation": "画师",
+        "anchors": [
+            {"title": "画画", "days": [3], "start": "14:00", "end": "16:00", "location": ""}
+        ],
+    }
+    assert draft["routine_evidence"] == {"anchors": [course]}
 
 
 @pytest.mark.parametrize("provider", ["", "temporary"])

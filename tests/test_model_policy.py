@@ -251,6 +251,70 @@ def test_physical_attempts_switch_once_and_remain_metered(tmp_path):
     asyncio.run(verify())
 
 
+def test_repeated_rejection_gets_one_private_correction_then_fallback(tmp_path, caplog):
+    """Bound a deterministic failure without leaking output or rerolling a valid skip."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            world = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            prompts = Prompts()
+            seen = []
+            raw = '{"action":"reply","ref":"private-invalid-output","reason":"follow_up","tone":"light"}'
+
+            async def generate(**kw):
+                seen.append(kw)
+                return SimpleNamespace(
+                    completion_text=raw
+                    if len(seen) < 3
+                    else '{"action":"skip","reason":"uncertain"}'
+                )
+
+            services = [
+                SimpleNamespace(meta=lambda k=k: SimpleNamespace(id=k, model=k))
+                for k in ["main", "backup"]
+            ]
+            service = Providers(
+                SimpleNamespace(llm_generate=generate, get_all_providers=lambda: services),
+                db,
+                prompts,
+                lambda: False,
+                defaults=lambda: {"text": "main"},
+                policies=lambda: {"text": ModelRule(attempts=5, fallback="backup")},
+            )
+            data = prompts.examples["air"]["input"]
+            report = {}
+            result = await service.run(world, "air", data, report=report)
+            assert result["action"] == "skip" and report["attempts"] == 3
+            assert [v["chat_provider_id"] for v in seen] == ["main", "main", "backup"]
+            assert len({v["prompt"] for v in seen}) == 1
+            first, corrected, backup = [v["system_prompt"] for v in seen]
+            assert first == backup and corrected.startswith(first)
+            assert "reply_refs" in corrected[len(first) :]
+            assert "private-invalid-output" not in corrected + caplog.text
+            assert await db.read(
+                lambda c: [
+                    row[0]
+                    for row in c.execute("SELECT error FROM usage_request ORDER BY rowid")
+                ]
+            ) == ["format", "format", None]
+            await service.run(world, "air", data)
+            assert len(seen) == 4 and seen[-1]["system_prompt"] == first
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
+
+
 def test_full_day_plan_uses_and_reserves_extended_output_budget(tmp_path):
     """The provider reserves the full response and retries a sparse plan within policy."""
 

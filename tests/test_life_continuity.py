@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 from active_roles import create_active
 
-from yunqi.domain.core import Problem, Target, day_bounds, pack, zone
+from yunqi.domain.core import Conflict, Problem, Target, day_bounds, pack, unpack, zone
+from yunqi.domain.outputs import parse
 from yunqi.domain.settings import (
     _PREVIOUS_PLAN_PREFERENCE,
     DEFAULT_PLAN_PREFERENCE,
@@ -17,7 +18,7 @@ from yunqi.domain.settings import (
 )
 from yunqi.jobs import background
 from yunqi.services import life, planner
-from yunqi.storage.database import Database, migrate, value
+from yunqi.storage.database import Database, migrate, need, rows, value
 
 ROLE = Target("test", "local", "instance", "bot", "stable", "云")
 TZ = "Asia/Shanghai"
@@ -161,6 +162,76 @@ def test_one_day_plan_and_after_midnight_diary_use_role_dates(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_event", [False, True])
+async def test_empty_daily_review_is_not_a_failed_or_retried_task(
+    tmp_path, monkeypatch, has_event
+):
+    """No source or an explicit abstention skips only automatic diary entries."""
+    db = Database(tmp_path)
+    await db.open()
+    calls = []
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW - 3600)
+        c.execute(
+            "UPDATE world_settings SET settings=? WHERE world_id=?",
+            (pack({"features": ["diary"], "sleep": "00:45"}), w),
+        )
+        if has_event:
+            life.event(
+                c,
+                w,
+                life.Event(
+                    title="整理书架", start=NOW - 1800, end=NOW - 1200, status="finished"
+                ),
+                NOW - 60,
+            )
+        background.cycles(c, w, NOW - 60)
+        background.tick(c, NOW)
+        c.execute("UPDATE background_task SET state='running' WHERE kind='diary'")
+        return need(c, "SELECT * FROM background_task WHERE kind='diary'")
+
+    async def generate(_world, slot, fields, **kwargs):
+        calls.append(slot)
+        return parse(slot, '{"text":"","refs":[]}', fields)
+
+    async def session(*_):
+        return ""
+
+    try:
+        monkeypatch.setattr(background, "clock", lambda: NOW)
+        job = await db.write(seed)
+        identity = SimpleNamespace(
+            inventoried=True,
+            source=ROLE.host_key,
+            personas={ROLE.persona_name: SimpleNamespace(key=ROLE.persona_key)},
+            persona=lambda _: "",
+        )
+        worker = background.Work(
+            SimpleNamespace(
+                db=db,
+                identity=identity,
+                session=session,
+                providers=SimpleNamespace(run=generate),
+            )
+        )
+        worker.planner.now = lambda: NOW
+        await worker._perform(job)
+        await db.write(lambda c: background.tick(c, NOW + 60))
+        [row] = await db.read(
+            lambda c: rows(c, "SELECT * FROM background_task WHERE kind='diary'")
+        )
+        assert row["state"] == "done" and row["reason"]
+        assert unpack(row["result"]) == {"count": 0, "skipped": True}
+        assert calls == (["diary"] if has_event else [])
+        assert not await db.read(lambda c: value(c, "SELECT 1 FROM life_note"))
+        with pytest.raises(Problem, match="没有"):
+            await worker.planner.run(job["world_id"], job["epoch"], "diary", {}, "")
+    finally:
+        await db.close()
+
+
 def test_daily_plan_queues_at_midnight_and_catches_up_without_contacts(tmp_path):
     """A role can plan while asleep, with no route, once per local day."""
     with closing(migrate(tmp_path / "schedule.sqlite")) as c:
@@ -184,11 +255,15 @@ def test_daily_plan_queues_at_midnight_and_catches_up_without_contacts(tmp_path)
             (NOW, job["id"]),
         )
         assert background.plan_due(c, w, NOW, TZ) == NOW + 900
-        c.execute(
-            "UPDATE background_task SET result=? WHERE id=?",
-            (pack({"issue": "coverage"}), job["id"]),
-        )
-        assert background.plan_due(c, w, NOW, TZ) == end
+        for issue in ("coverage", "invalid_output"):
+            c.execute(
+                "UPDATE background_task SET result=? WHERE id=?",
+                (pack({"issue": issue}), job["id"]),
+            )
+            assert background.plan_due(c, w, NOW, TZ) == end
+        retry = background.enqueue(c, w, 1, background.Task(kind="plan"), NOW + 1)
+        assert retry != job["id"]
+        background.cancel(c, w, retry, 1, NOW + 2)
         c.execute("UPDATE background_task SET state='done' WHERE id=?", (job["id"],))
         assert background.plan_due(c, w, NOW, TZ) == end
         assert background.plan_due(c, w, end, TZ) == end
@@ -400,6 +475,175 @@ def test_daily_plan_adapts_to_remaining_waking_hours(tmp_path):
     )
     assert WorldConfig(plan_preference="晚间休息优先").plan_preference == "晚间休息优先"
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [18, 36])
+async def test_fragmented_calendar_requires_reachable_coverage(tmp_path, slots):
+    """Avoid billed retries and preserve existing plans when coverage is impossible."""
+    db = Database(tmp_path)
+    await db.open()
+
+    def hm(minutes):
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW)
+        start = life._stamp(date(2026, 1, 3), "07:00", TZ)
+        old = life.event(
+            c,
+            w,
+            life.Event(title="早饭", start=start, end=start + 900),
+            NOW,
+            automatic=True,
+        )
+        anchors = [
+            {"title": "预约", "start": hm(m + 15), "end": hm(m + 20)}
+            for m in range(420, 420 + slots * 20, 20)
+        ]
+        c.execute(
+            "UPDATE world_settings SET settings=? WHERE world_id=?",
+            (pack({"wake": "07:00", "sleep": hm(420 + slots * 20), "anchors": anchors}), w),
+        )
+        return w, old
+
+    async def generate(w, slot, fields, **kwargs):
+        assert slots == 18
+        rules = next(
+            r for r in fields["constraints"] if isinstance(r, dict) and "生成密度" in r
+        )
+        assert rules["最低活动数"] == 13
+        assert rules["建议活动数"][0] == 16
+        return {
+            "items": [
+                {"activity": "读书", "project": None, "start": hm(m), "end": hm(m + 15)}
+                for m in range(420, 420 + 16 * 20, 20)
+            ]
+        }
+
+    try:
+        w, old = await db.write(seed)
+        agent = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: NOW)
+        request = agent.run(w, 1, "plan", {"regenerate": True}, "")
+        if slots == 18:
+            assert (await request)["count"] == 16
+        else:
+            with pytest.raises(Problem, match="最低覆盖率"):
+                await request
+            assert (
+                await db.read(
+                    lambda c: value(c, "SELECT status FROM life_event WHERE id=?", (old,))
+                )
+                == "planned"
+            )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["diary", "feeling", "project"])
+async def test_generation_cannot_commit_with_stale_activity_evidence(tmp_path, kind):
+    """Changes made while a model runs must invalidate its original evidence."""
+    db = Database(tmp_path)
+    await db.open()
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW)
+        project = life.project(c, w, life.Project(title="陶艺"), NOW)
+        event = life.event(
+            c,
+            w,
+            life.Event(
+                title="试色",
+                project=project,
+                status="finished",
+                start=NOW - 900,
+                end=NOW - 60,
+                facts="选定了蓝釉",
+            ),
+            NOW,
+        )
+        return w, project, event
+
+    async def generate(w, slot, fields, **kwargs):
+        update = {
+            "diary": "visibility='private'",
+            "feeling": "status='cancelled'",
+            "project": "revision=revision+1",
+        }[slot]
+        await db.write(
+            lambda c: c.execute(
+                f"UPDATE life_event SET {update} WHERE world_id=? AND id=?", (w, event)
+            )
+        )
+        return parse(
+            slot,
+            pack(
+                {
+                    "diary": {"text": "蓝釉很好看。", "refs": ["e0"]},
+                    "feeling": {"ref": "e1", "impression": "很开心。", "mood": "happy"},
+                    "project": {"next": "再试试青釉"},
+                }[slot]
+            ),
+            fields,
+        )
+
+    try:
+        w, project, event = await db.write(seed)
+        agent = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: NOW)
+        with pytest.raises(Conflict):
+            await agent.run(
+                w, 1, kind, {"ref": project if kind == "project" else event}, ""
+            )
+        assert not await db.read(lambda c: value(c, "SELECT 1 FROM life_note"))
+        assert await db.read(lambda c: value(c, "SELECT revision FROM project")) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_reschedule_only_offers_usable_minute_starts(tmp_path):
+    """A copied candidate must fit the calendar and never precede its dependency."""
+    db = Database(tmp_path)
+    await db.open()
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW)
+        eight = life._stamp(date(2026, 1, 3), "08:00", TZ)
+        work = life.event(
+            c, w, life.Event(title="上色", start=eight, end=eight + 2741), NOW
+        )
+        event = life.event(
+            c,
+            w,
+            life.Event(title="晾干", depends_on=work, start=eight + 3600, end=eight + 4800),
+            NOW,
+        )
+        return w, event
+
+    async def generate(w, slot, fields, **kwargs):
+        assert fields["future_slots"] == ["08:46–23:00"]
+        return parse(
+            slot,
+            pack(
+                {
+                    "changes": [
+                        {"ref": fields["event"]["ref"], "slot": fields["future_slots"][0]}
+                    ]
+                }
+            ),
+            fields,
+        )
+
+    try:
+        w, event = await db.write(seed)
+        agent = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: NOW)
+        assert (await agent.run(w, 1, "reschedule", {"ref": event}, ""))["ids"] == [event]
+        assert await db.read(
+            lambda c: value(c, "SELECT starts_at FROM life_event WHERE id=?", (event,))
+        ) == life._stamp(date(2026, 1, 3), "08:46", TZ)
+    finally:
+        await db.close()
 
 
 def test_dst_gap_only_changes_the_affected_recurring_time():

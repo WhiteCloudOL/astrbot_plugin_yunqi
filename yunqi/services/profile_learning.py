@@ -16,6 +16,7 @@ from ..domain.core import (
     speaker_identity,
     unpack,
 )
+from ..domain.evidence import named_inputs
 from ..domain.policy import access, contact_row
 from ..domain.settings import Profile
 from ..storage.database import DB, audit
@@ -23,6 +24,10 @@ from . import people
 from .air import SENSITIVE
 from .learning import Sample
 
+# Keep whole utterances within the original ten-by-240-character budget.
+# Host input at its 1600-character ceiling may already have lost a correction.
+_WINDOW = 2400
+_CAPTURE_LIMIT = 1600
 PERSONAL = re.compile(
     r"我(?:最|平时|最近|现在|一直|以前)?(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得|是|叫|学|工作|读|上班|在|玩|有|不太)|我(?:不|更)希望|平常我|我的(?:兴趣|爱好|工作|职业|生日|专业)|i (?:like|love|prefer|work|study|usually|enjoy|dislike|am)",
     re.I,
@@ -59,6 +64,7 @@ class ProfileSamples:
         if (
             inc.command
             or inc.bot
+            or len(inc.text) >= _CAPTURE_LIMIT
             or len(inc.text.strip()) < 4
             or SENSITIVE.search(inc.text)
         ):
@@ -67,10 +73,12 @@ class ProfileSamples:
         start, samples, last = self.windows.pop(key, (inc.at, [], 0))
         if inc.at - start > 1800:
             start, samples = inc.at, []
-        sample = Sample(s.subject, inc.fingerprint, inc.at, inc.text[:240])
+        sample = Sample(s.subject, inc.fingerprint, inc.at, inc.text.strip())
         if not any(x.contact == sample.contact and x.text == sample.text for x in samples):
             samples.append(sample)
         samples = samples[-10:]
+        while sum(len(x.text) for x in samples) > _WINDOW:
+            samples.pop(0)
         enough = (
             len(samples) >= 5 and len({item.contact for item in samples}) >= 2
             if group
@@ -87,7 +95,13 @@ class ProfileSamples:
 def permitted(c: DB, s: Scope, ident: str, members: tuple[str, ...], now: int):
     try:
         ctx = access(c, s.world, ident, now)
-        if ctx.version != s.policy or ctx.effects["analysis"]["hard"]:
+        if (
+            ctx.version != s.policy
+            or ctx.effects["analysis"]["hard"]
+            or ctx.contact["audience_id"] != s.audience
+            or ident not in {s.subject, s.contact}
+            or (ident == s.subject and any(member != ident for member in members))
+        ):
             return None
         if not all(ctx.allows(x) for x in ("learn", "record", "reference", "relation")):
             return None
@@ -108,14 +122,26 @@ def prepare(
     c: DB, s: Scope, samples: list[tuple[str, str]], group: bool, now: int
 ) -> Row | None:
     """Reserve one bounded inference interval and capture the editable revision."""
-    clean = [
-        (member, text[:240])
-        for member, text in samples
-        if text
-        and not SENSITIVE.search(text)
-        and not text.startswith("/")
-        and (group or member == s.subject)
-    ]
+    if group and not s.group:
+        return None
+    clean = []
+    remaining = _WINDOW
+    for member, text in reversed(samples):
+        if len(text) >= _CAPTURE_LIMIT:
+            continue
+        text = text.strip()
+        if (
+            not text
+            or SENSITIVE.search(text)
+            or text.startswith("/")
+            or (not group and member != s.subject)
+        ):
+            continue
+        if len(text) > remaining or len(clean) == 10:
+            break
+        clean.append((member, text))
+        remaining -= len(text)
+    clean.reverse()
     members = tuple(dict.fromkeys(member for member, _ in clean))
     if (
         group
@@ -150,8 +176,7 @@ def prepare(
             "platform_instance": contact["adapter"],
         }
     turns = [
-        [f"m{i + 1}", identities[member], text]
-        for i, (member, text) in enumerate(clean[-10:])
+        [f"m{i + 1}", identities[member], text] for i, (member, text) in enumerate(clean)
     ]
     known = {k: getattr(profile, k) for k in fields if getattr(profile, k)}
     return {
@@ -170,6 +195,12 @@ def prepare(
 
 def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
     """Apply high-confidence changes only while scope, edit revision and locks still match."""
+    if (
+        task["id"] != (s.contact if task["group"] else s.subject)
+        or task["data"]["kind"] != ("group" if task["group"] else "user")
+        or (task["group"] and not s.group)
+    ):
+        return 0
     ctx = permitted(c, s, task["id"], task["members"], now)
     if not ctx or ctx.contact["revision"] != task["revision"]:
         return 0
@@ -177,7 +208,30 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
     if not p.auto_update:
         return 0
     allowed = learned_fields(p, task["group"])
-    turns = {ref: (name, text) for ref, name, text in task["data"]["turns"]}
+    try:
+        rows = named_inputs("contact_profile", task["data"])["turns"]
+    except (TypeError, ValueError, KeyError):
+        return 0
+    # Names can collide, including inside one group. Recheck each cited ID
+    # against the original scope instead of treating a nickname as proof.
+    accounts = (
+        {contact_row(c, s.world, member)["account_id"] for member in task["members"]}
+        if task["group"]
+        else {ctx.contact["account_id"]}
+    )
+    turns = {}
+    for row in rows:
+        sender = row["sender"]
+        if (
+            isinstance(sender, dict)
+            and isinstance(sender.get("user_id"), str)
+            and sender["user_id"]
+            and sender["user_id"] in accounts
+            and sender.get("platform", ctx.contact["platform"]) == ctx.contact["platform"]
+            and sender.get("platform_instance", ctx.contact["adapter"])
+            == ctx.contact["adapter"]
+        ):
+            turns[row["ref"]] = (sender["user_id"], row["text"])
     values = p.model_dump()
     updated = 0
     for change in result["changes"]:
@@ -190,17 +244,7 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
         ):
             continue
         evidence = [turns[ref] for ref in refs]
-        if (
-            task["group"]
-            and len(
-                {
-                    speaker.get("user_id")
-                    for speaker, _ in evidence
-                    if speaker.get("user_id")
-                }
-            )
-            < 2
-        ):
+        if task["group"] and len({speaker for speaker, _ in evidence}) < 2:
             continue
         existing = values[key]
         if isinstance(existing, list):
