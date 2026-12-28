@@ -19,6 +19,19 @@ from yunqi.web import views
 TARGET = Target("local", "demo", "channel", "bot", "stable", "云")
 
 
+def test_group_jargon_needs_distinct_authors_before_ranking():
+    """One member cannot qualify a term, or crowd out another supported term."""
+    entries = [
+        learning.Sample("a", "1", 100, "明天「开窑」"),
+        learning.Sample("a", "2", 180, "刚刚开窑"),
+        learning.Sample("b", "3", 200, "青团到了"),
+    ]
+    assert learning._term(entries, group=True) == ""
+    assert learning._term(entries, group=False) == "开窑"
+    entries.append(learning.Sample("a", "4", 270, "送给青团"))
+    assert learning._term(entries, group=True) == "青团"
+
+
 def _ingest(c, text, at, user="a"):
     incoming = Incoming(
         TARGET, "channel:FriendMessage:" + user, user, "访客", "", "", uid(), at, text
@@ -175,6 +188,60 @@ def test_qq_group_wake_collects_only_clean_self_mentions_and_expires_idle_text(t
         assert len(learner.samples) == 1
         learner.expire(now + 86400)
         assert not learner.samples
+
+
+def test_uncertain_jargon_stays_visible_without_model_review(tmp_path):
+    """A model cannot approve uncertain senses, which still need human review."""
+
+    async def scenario():
+        db = Database(tmp_path)
+        await db.open()
+        now = clock()
+        try:
+            world = await db.write(
+                lambda c: create_active(c, TARGET, "", "Asia/Shanghai", now - 200)
+            )
+            await db.write(
+                lambda c: (
+                    c.execute(
+                        """UPDATE world_settings SET settings=json_set(settings,
+                    '$.study.review','model','$.study.expression',json('false'))"""
+                    ).rowcount
+                )
+            )
+            calls = []
+
+            class Local:
+                async def run(self, world, slot, data, **kw):
+                    await db.read(kw["check"])
+                    calls.append(slot)
+                    return {
+                        "senses": [
+                            {
+                                "meaning": "发布新图",
+                                "refs": ["m0", "m1"],
+                                "status": "uncertain",
+                            }
+                        ]
+                    }
+
+            scope, _ = await db.write(lambda c: _ingest(c, "今晚开窑", now))
+            await learning.Learning(db, Local()).learn(
+                scope,
+                [
+                    learning.Sample(scope.subject, "1", now - 120, "明天「开窑」"),
+                    learning.Sample(scope.subject, "2", now, "刚刚开窑"),
+                ],
+            )
+            assert calls == ["jargon"]
+            result = await db.read(
+                lambda c: views.library(c, world, "phrases", views.ListQuery())
+            )
+            assert result["summary"]["pending_jargon"] == 1
+        finally:
+            await db.close()
+
+    asyncio.run(scenario())
 
 
 def test_review_is_atomic_and_changes_immediately_affect_recall(tmp_path):

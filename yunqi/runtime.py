@@ -1074,7 +1074,9 @@ class Runtime:
                             sources=tuple(item.fingerprint for item in payload.parts),
                         )
                 elif kind == "contact_profile":
-                    if self.model_guard():
+                    if self.model_guard() or self.profile_samples.unchanged(
+                        s, payload["group"], payload["samples"], clock()
+                    ):
                         continue
                     work = await self.db.write(
                         lambda c, s=s, payload=payload: profile_learning.prepare(
@@ -1092,10 +1094,12 @@ class Runtime:
                         if not ctx or ctx.contact["revision"] != work["revision"]:
                             raise Problem("资料或权限已发生变化。", 409)
 
+                    profile_report = {}
                     result = await self.providers.run(
                         s.world,
                         "contact_profile",
                         work["data"],
+                        report=profile_report,
                         contact=work["id"],
                         umo=s.umo,
                         epoch=s.epoch,
@@ -1110,7 +1114,20 @@ class Runtime:
                         check(c)
                         return profile_learning.apply(c, s, work, result, clock())
 
-                    updated = await self.db.write(apply_profile)
+                    if result["changes"]:
+                        updated = await self.db.write(apply_profile)
+                    else:
+                        # Verify the same scope and edit revision before remembering
+                        # the no-op. Empty results do not need a writer transaction.
+                        await self.db.read(check_profile)
+                        updated = 0
+                    self.profile_samples.remember(
+                        s,
+                        payload["group"],
+                        payload["samples"],
+                        clock(),
+                        empty=profile_report.get("profile_empty", False),
+                    )
                     if updated:
                         logger.info(
                             "Yunqi profile learned scope=%s fields=%d",
@@ -1284,6 +1301,7 @@ class Runtime:
         while self.running:
             await asyncio.sleep(45)
             self.learning.expire(clock())
+            self.profile_samples.expire(clock())
             if not self.enabled:
                 continue
             if self.preferences.current.yunjian_enabled:

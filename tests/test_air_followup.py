@@ -1007,6 +1007,115 @@ def test_group_opening_prefers_recent_public_conversation_and_contextual_weather
     asyncio.run(exercise())
 
 
+def test_idle_group_timing_rechecks_new_evidence_and_keeps_the_last_chance(tmp_path):
+    """Only unchanged negative decisions can skip a scheduled group inference."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    db = Database(tmp_path)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    inc = Incoming(
+        target, "bot:GroupMessage:g", "one", "", "g", "", uid(), now - 900, "推荐个游戏吧"
+    )
+    calls = []
+    action = "wait"
+
+    async def generate(world, slot, data, **kwargs):
+        assert slot == "timing"
+        calls.append(now)
+        return {"action": action, "reason": "occupied"}
+
+    async def exercise():
+        nonlocal now, action
+        providers = SimpleNamespace(run=generate, prompts=Prompts())
+        service = air.Air(db, providers)
+        dispatcher = Dispatch(
+            db,
+            SimpleNamespace(persona=lambda _: "小云"),
+            providers,
+            None,
+            service,
+            lambda: False,
+            lambda *_: 0,
+            None,
+            now=lambda: now,
+        )
+        await db.open()
+        try:
+
+            def seed(c):
+                world = create_active(c, target, "", "Asia/Shanghai", now - 7200)
+                c.execute(
+                    "UPDATE world_settings SET delivery=1,settings=? WHERE world_id=?",
+                    (
+                        pack(
+                            {
+                                "rules": {
+                                    "air": "natural",
+                                    "recent": 0,
+                                    "use_timing": True,
+                                    "contacts": {"group_open": True},
+                                }
+                            }
+                        ),
+                        world,
+                    ),
+                )
+                scope = people.ingest(c, inc)
+                jid = outreach.create_job(
+                    c,
+                    world,
+                    outreach.Plan(
+                        contact=scope.contact,
+                        kind="group_open",
+                        topic="群内自然话题",
+                        start=now,
+                        end=now + 8 * 600,
+                    ),
+                    now,
+                    origin="life",
+                    source=uid(),
+                    reason="idle_contact",
+                )
+                return world, jid, scope
+
+            world, jid, scope = await db.write(seed)
+            service.remember(scope, inc)
+
+            async def check():
+                nonlocal now
+                job = await db.write(lambda c: leases.claim(c, world, jid, now))
+                assert job
+                decision = await dispatcher._text(
+                    job, lambda _: None, SimpleNamespace(prompt="")
+                )
+                assert decision.code == "timing"
+                await db.write(lambda c: leases.defer(c, job, decision, now))
+                now = decision.next_at
+
+            await check()
+            await check()
+            await check()
+            assert len(calls) == 2
+            action = "next_chat"
+            await check()
+            await check()
+            assert len(calls) == 3
+            # Even a verbatim new message is a new conversation generation.
+            updated = replace(inc, at=now - 30, fingerprint=uid())
+            new_scope = await db.write(lambda c: people.ingest(c, updated))
+            service.remember(new_scope, updated)
+            action = "wait"
+            await check()
+            await check()
+            assert len(calls) == 5
+            await check()
+            assert len(calls) == 6
+        finally:
+            service.clear()
+            await db.close()
+
+    asyncio.run(exercise())
+
+
 def test_group_target_keeps_personal_limits_after_an_interjection(tmp_path, monkeypatch):
     """A reaction from a different member cannot lift the questioner's daily cap."""
     now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())

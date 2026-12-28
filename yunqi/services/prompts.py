@@ -24,6 +24,12 @@ def _keys(c: DB, w: str, scope: str | list[str]) -> list[str]:
 
 GROUPS = ("relationship", "dialogue", "life_stage", "proactive_purpose", "address")
 _IDENTITY_TASKS = {"air", "group_line", "outreach", "timing"}
+_LEARNING_TASKS = {"expression", "jargon", "contact_profile", "learning_review"}
+_LEARNING_EVIDENCE = (
+    "先核对证据再归纳。区分本人陈述、引述、设定与玩笑，后文纠正优先。"
+    "重复、跟风和同一段转述不能当作多个独立依据。"
+    "不揣测亲疏或动机，不把贬损、冒犯解释为熟人打趣，不复述隐私。"
+)
 OUTPUT_CORRECTIONS = {
     "json": "只输出一个完整的 JSON 对象。字段和字符串用英文双引号，正文中的双引号和换行要转义。",
     "duplicate": "每个字段只能出现一次，不要拼接多个结果。",
@@ -192,6 +198,23 @@ def _strip_titles(node: object) -> None:
             _strip_titles(value)
 
 
+def _learning_schema(schema: Row) -> Row:
+    """Inline local references in the small, acyclic learning output contracts."""
+    definitions = schema.pop("$defs", {})
+
+    def expand(node):
+        if isinstance(node, list):
+            return [expand(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            name = node["$ref"].removeprefix("#/$defs/")
+            node = {**definitions[name], **node}
+        return {key: expand(value) for key, value in node.items() if key != "$ref"}
+
+    return expand(schema)
+
+
 def prune_duplicates(payload: Row, existing: tuple[str, ...]) -> None:
     """Drop repeated optional material without editing the host's own content.
 
@@ -325,13 +348,16 @@ class Prompts:
             parse(slot, pack(sample["output"]), sample["input"])
             schema = SCHEMAS[slot].model_json_schema()
             _strip_titles(schema)
-            self.grammar[slot] = pack(schema)
+            self.grammar[slot] = pack(
+                _learning_schema(schema) if slot in _LEARNING_TASKS else schema
+            )
             self.field_order[slot] = tuple(
                 dict.fromkeys((*_LEADING_FIELDS, *t["fields"], "text_guidance"))
             )
             self._fixed[slot] = "\n\n".join(
                 (
                     self.default["background.fixed_instruction"],
+                    *([_LEARNING_EVIDENCE] if slot in _LEARNING_TASKS else []),
                     t["instruction"],
                     *([IDENTITY_GUIDANCE] if slot in _IDENTITY_TASKS else []),
                     "输出 JSON Schema\n" + self.grammar[slot],
@@ -340,6 +366,10 @@ class Prompts:
             )
         if not all(isinstance(v, str) and v.strip() for v in self.default.values()):
             raise Problem("提示词缺少有效说明。")
+
+    def uses_default(self, request: Request) -> bool:
+        """Require both the built-in task and the unmodified common instructions."""
+        return request.fixed == self._fixed[request.slot]
 
     def active(
         self, c: DB, w: str, scope: str | list[str] = ""
@@ -482,6 +512,7 @@ class Prompts:
             fixed = "\n\n".join(
                 (
                     common,
+                    *([_LEARNING_EVIDENCE] if slot in _LEARNING_TASKS else []),
                     instruction,
                     *([IDENTITY_GUIDANCE] if slot in _IDENTITY_TASKS else []),
                     "输出 JSON Schema\n" + self.grammar[slot],

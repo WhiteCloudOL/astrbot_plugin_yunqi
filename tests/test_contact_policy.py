@@ -434,3 +434,70 @@ def test_profile_sampler_collects_ordinary_dialogue_and_isolates_subjects(role):
     )
     sampler.clear(world)
     assert not sampler.windows
+
+
+def test_profile_only_reuses_unchanged_success_in_same_scope(role):
+    """Suppress exact no-change repeats without consuming the next correction."""
+    from dataclasses import replace
+
+    from yunqi.services.profile_learning import ProfileSamples, worthwhile
+
+    c, world = role
+    sampler = ProfileSamples()
+    inc = Incoming(
+        BOT, "default:FriendMessage:101", "101", "A", "", "", uid(), NOW, "我最近喜欢喝茶"
+    )
+    s = people.ingest(c, inc)
+    assert all(worthwhile(text) for text in ("我在广州", "我有一只猫", "我有乳糖不耐受"))
+    assert not worthwhile("我在吗？")
+    assert sampler.collect(s, inc)
+    samples = [(s.subject, inc.text)]
+    sampler.remember(s, False, samples, NOW, empty=True)
+    repeat = replace(inc, at=NOW + 910, fingerprint=uid())
+    assert not sampler.collect(s, repeat)
+    correction = replace(repeat, at=NOW + 911, fingerprint=uid(), text="我现在改喝咖啡了")
+    assert worthwhile("最近改喝无糖乌龙茶，下午尽量不喝咖啡")
+    assert not worthwhile("他最近改喝咖啡了")
+    assert sampler.collect(s, correction)[-1].text == correction.text
+    assert not sampler.unchanged(replace(s, policy=s.policy + 1), False, samples, NOW + 912)
+    assert not sampler.unchanged(replace(s, audience="other"), False, samples, NOW + 912)
+    assert not sampler.unchanged(s, False, samples, NOW + 86400)
+    sampler.remember(s, False, samples, NOW + 912, empty=False)
+    assert not sampler.unchanged(s, False, samples, NOW + 913)
+    sampler.remember(s, False, samples, NOW + 914, empty=True)
+    sampler.clear(world)
+    assert not sampler.unchanged(s, False, samples, NOW + 915)
+
+
+def test_profile_waits_for_content_in_both_group_paths(role):
+    """Reaction-only bursts must not consume the next useful learning interval."""
+    from yunqi.services.profile_learning import ProfileSamples, prepare
+
+    c, _ = role
+    c.execute("UPDATE world_settings SET delivery=1")
+    sampler = ProfileSamples()
+    samples = []
+    for i, text in enumerate(("哈哈哈哈", "嘿嘿嘿嘿", "！！！！", "收到！！", "嗯嗯嗯嗯")):
+        user = str(100 + i % 2)
+        inc = Incoming(
+            BOT, "default:GroupMessage:g", user, user, "g", "茶室", uid(), NOW + i, text
+        )
+        s = people.ingest(c, inc)
+        samples.append((s.subject, text))
+        assert not sampler.collect(s, inc, group=True)
+    assert not prepare(c, s, samples, True, NOW + 5)
+    inc = Incoming(
+        BOT,
+        "default:GroupMessage:g",
+        user,
+        user,
+        "g",
+        "茶室",
+        uid(),
+        NOW + 6,
+        "我们每周都来交换手绘卡片吧",
+    )
+    assert sampler.collect(s, inc, group=True)[-1].text == inc.text
+    assert prepare(c, s, [*samples, (s.subject, inc.text)], True, NOW + 6)
+    sampler.expire(NOW + 2000)
+    assert not sampler.windows

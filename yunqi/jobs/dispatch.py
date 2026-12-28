@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -91,6 +93,14 @@ def _report(
         )
 
 
+@dataclass(slots=True)
+class _TimingHold:
+    evidence: str
+    revision: int
+    until: int
+    delay: int
+
+
 class Dispatch:
     """A bounded worker pool owns delivery, never a model, API request or per-user timer."""
 
@@ -120,6 +130,7 @@ class Dispatch:
         self.delivery = delivery
         self.queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(128)
         self.queued: set[tuple[str, str]] = set()
+        self._holds: OrderedDict[tuple[str, str], _TimingHold] = OrderedDict()
         self.running = True
 
     async def schedule(self) -> None:
@@ -152,6 +163,82 @@ class Dispatch:
             or self.guard()
             or self.generation(j["umo"], j["group"]) != j["local_tick"]
         )
+
+    async def _timing(
+        self,
+        j: Row,
+        data: Row,
+        prompts: dict[str, tuple[str, int]],
+        generate: Callable[[str, Row], Awaitable[Row]],
+    ) -> Decision | None:
+        """Back off negative reviews only for unchanged automatic group small talk."""
+        key = j["world_id"], j["id"]
+        hold = self._holds.pop(key, None)
+        step = (
+            {"quiet": 1800, "natural": 600, "active": 300}[j["ctx"].rules.initiative_level]
+            if j["group"]
+            else 1800
+        )
+        evidence = ""
+        if (
+            j["kind"] == "group_open"
+            and j["origin"] == "life"
+            and not j["event"]
+            and not j["asset"]
+            and not j["commitment_id"]
+            and not prompts["timing"][1]
+            and not prompts["background.fixed_instruction"][1]
+        ):
+            # The model still receives the original timestamps. Only the comparison
+            # ignores ticking clocks, never new messages, policy or context changes.
+            progress = data["progress"].copy()
+            local_date = progress.pop("角色当地")["日期"][:10]
+            turns = progress.pop("recent_dialogue", [])
+            evidence = digest(
+                j["epoch"],
+                j["umo"],
+                j["generation"],
+                j.get("local_tick"),
+                j["policy_version"],
+                j["ctx"].contact["last_in"],
+                local_date,
+                progress,
+                [{k: v for k, v in turn.items() if k != "minutes_ago"} for turn in turns],
+                {k: v for k, v in data["last_turn"].items() if k != "距上次来讯分钟"},
+            )
+            # Only a normal deferral and the next claim may separate these checks.
+            if hold and (hold.evidence != evidence or hold.revision + 2 != j["revision"]):
+                hold = None
+            if hold and self.now() < hold.until:
+                hold.revision = j["revision"]
+                self._holds[key] = hold
+                return Decision("timing", self.now() + step)
+
+        result = await generate("timing", data)
+        logger.debug(
+            "Yunqi proactive timing job=%s kind=%s action=%s reason=%s",
+            j["id"][:8],
+            j["kind"],
+            result["action"],
+            result["reason"],
+        )
+        if result["action"] == "now":
+            return None
+        if result["action"] == "drop":
+            return Decision("empty", action="stop")
+        if not j["group"] and result["action"] == "next_chat":
+            return Decision("next_chat", j["expires_at"], "next_chat")
+        if evidence:
+            # Keep the usual local polling cadence for new evidence. A next-chat
+            # decision needs a new turn. A plain wait gets a final chance before expiry.
+            delay = min(1800, 2 * hold.delay) if hold else step
+            until = j["expires_at"]
+            if result["action"] == "wait":
+                until = min(until - step - 1, self.now() + delay)
+            self._holds[key] = _TimingHold(evidence, j["revision"], until, delay)
+            if len(self._holds) > 256:
+                self._holds.popitem(last=False)
+        return Decision("timing", self.now() + step)
 
     async def _text(
         self,
@@ -625,8 +712,8 @@ class Dispatch:
                 timing_fact["recent_dialogue"] = tail
             if j["group"] and profile.get("group_rules"):
                 timing_fact["群规"] = profile["group_rules"]
-            result = await generate(
-                "timing",
+            deferred = await self._timing(
+                j,
                 {
                     "kind": kind,
                     "progress": timing_fact,
@@ -660,25 +747,11 @@ class Dispatch:
                         else "",
                     },
                 },
+                prompts,
+                generate,
             )
-            logger.debug(
-                "Yunqi proactive timing job=%s kind=%s action=%s reason=%s",
-                jid[:8],
-                kind,
-                result["action"],
-                result["reason"],
-            )
-            if result["action"] != "now":
-                if j["group"] and result["action"] in ("wait", "next_chat"):
-                    delay = {"quiet": 1800, "natural": 600, "active": 300}[
-                        ctx.rules.initiative_level
-                    ]
-                    return Decision("timing", self.now() + delay)
-                return {
-                    "wait": Decision("timing", self.now() + 1800),
-                    "next_chat": Decision("next_chat", j["expires_at"], "next_chat"),
-                    "drop": Decision("empty", action="stop"),
-                }[result["action"]]
+            if deferred:
+                return deferred
         style = [
             ctx.rules.persona_style,
             boundaries,

@@ -42,6 +42,20 @@ def test_background_fixed_prefix_survives_changes_in_role_and_facts():
     )
 
 
+def test_learning_prefix_and_schema_are_independent_of_private_samples():
+    """Task prefixes share evidence constraints but never a speaker or a sample."""
+    prompts = Prompts()
+    active = {k: (v, 0) for k, v in prompts.default.items()}
+    prefixes = set()
+    for slot in ("expression", "jargon", "contact_profile", "learning_review"):
+        sample = prompts.examples[slot]["input"]
+        request = prompts.compile(slot, sample, active)
+        prefixes.add(tuple(request.fixed.split("\n\n")[:2]))
+        assert '"$ref"' not in prompts.grammar[slot]
+        assert json.loads(prompts.grammar[slot])["additionalProperties"] is False
+    assert len(prefixes) == 1
+
+
 def test_temporary_material_suppresses_only_covered_facts():
     """An unrelated temporary plugin block must not hide a pending promise."""
     story = "The last cup has a blue handle."

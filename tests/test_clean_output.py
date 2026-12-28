@@ -63,7 +63,17 @@ def test_profile_changes_keep_only_independent_verified_fields():
     raw = '{"changes":[{"field":"interest","value":["摄影"],"refs":["m1"],"confidence":0.95},{"field":"group_rules","value":"新规则","refs":["m1"],"confidence":0.99}]}'
     result = parse("contact_profile", raw, data)
     assert [item["field"] for item in result["changes"]] == ["interest"]
-    assert parse("contact_profile", '{"changes":[]}', data) == {"changes": []}
+    report = {}
+    assert parse("contact_profile", '{"changes":[]}', data, report=report) == {
+        "changes": []
+    }
+    assert report["profile_empty"]
+    localized = raw.replace('"interest"', '"兴趣"')
+    assert parse("contact_profile", localized, data) == result
+    data["fields"]["likes"] = "兴趣"
+    assert not parse("contact_profile", localized, data, report=report)["changes"]
+    assert not report["profile_empty"]
+    assert parse("contact_profile", raw.replace("group_rules", "兴趣"), data) == result
 
 
 def test_marker_must_be_a_standalone_record_outside_code():

@@ -490,6 +490,14 @@ def _independent(slot: str, decoded: Row, data: Row) -> None:
         try:
             if profile:
                 item = model_json.validate(ProfileChange, row)
+                if item.field not in data["fields"]:
+                    # Some providers emit the displayed label instead of its key.
+                    # Only accept an exact, unambiguous match among unlocked fields.
+                    matches = [
+                        key for key, label in data["fields"].items() if label == item.field
+                    ]
+                    if len(matches) == 1:
+                        item = item.model_copy(update={"field": matches[0]})
                 if item.field not in data["fields"] or not item.refs:
                     continue
             else:
@@ -504,13 +512,14 @@ def _independent(slot: str, decoded: Row, data: Row) -> None:
     decoded[key] = unique[:8] if profile else unique
 
 
-def parse(slot: str, raw: str, data: Row) -> Row:
+def parse(slot: str, raw: str, data: Row, *, report: Row | None = None) -> Row:
     """Check one assistant response against its task and the exact sources supplied.
 
     Args:
         slot: Model task whose schema and evidence rules apply.
         raw: Complete response text, without transport metadata.
         data: Input used to generate this response.
+        report: Optional diagnostics, without raw response text.
 
     Returns:
         A validated result with normalized references.
@@ -529,6 +538,11 @@ def parse(slot: str, raw: str, data: Row) -> Row:
                 decoded = evidence.resolve_output(slot, decoded, data)
             except ValueError:
                 raise OutputProblem("reference") from None
+        if slot == "contact_profile" and report is not None:
+            # Invalid fields or conflicting changes can also leave an empty list.
+            report["profile_empty"] = (
+                isinstance(decoded, dict) and decoded.get("changes") == []
+            )
         if slot in ("contact_profile", "learning_review"):
             _independent(slot, decoded, data)
         result = model_json.validate(SCHEMAS[slot], decoded).model_dump()

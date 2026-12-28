@@ -8,13 +8,108 @@ import pytest
 from pydantic import ValidationError
 
 from yunqi.adapters.images import ImageSettings
-from yunqi.adapters.providers import Providers
+from yunqi.adapters.providers import Providers, _background_client
 from yunqi.domain.core import Problem, Target, clock
 from yunqi.domain.settings import ModelRule, WorldConfig
 from yunqi.services import bindings, retries, usage
 from yunqi.services.clean_output import ModelFailure
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database
+
+
+def test_light_extraction_keeps_explicit_settings_and_chat_intact():
+    raw = {"type": "openai_chat_completion", "custom_extra_body": {"temperature": 0.3}}
+    provider = SimpleNamespace(
+        provider_config=raw, get_model=lambda: "deepseek-v4.1-flash-eco"
+    )
+    light = _background_client(provider, "expression")
+    assert light.provider_config["custom_extra_body"] == {
+        "temperature": 0.3,
+        "thinking": {"type": "disabled"},
+    }
+    assert provider.provider_config["custom_extra_body"] == {"temperature": 0.3}
+    for slot in (
+        "group_line",
+        "air",
+        "outreach",
+        "contact_profile",
+        "jargon",
+        "learning_review",
+    ):
+        assert _background_client(provider, slot) is None
+    for override in (
+        {"thinking": {"type": "enabled"}},
+        {"reasoning_effort": "high"},
+        {"extra_body": {"thinking": {"type": "enabled"}}},
+        {"model": "another-model"},
+    ):
+        raw["custom_extra_body"] = override
+        assert _background_client(provider, "expression") is None
+
+
+def test_gateway_rejection_restores_native_options_within_budget(tmp_path):
+    """A gateway declining the flag must not repeatedly consume a paid attempt."""
+
+    async def verify():
+        db = Database(tmp_path)
+        await db.open()
+        try:
+            world = await db.write(
+                lambda c: bindings.create(
+                    c,
+                    Target("test", "local", "id", "bot", "one", "role"),
+                    "",
+                    "Asia/Shanghai",
+                    clock(),
+                )
+            )
+            seen = []
+
+            class Model:
+                provider_config = {"type": "openai_chat_completion"}
+
+                def get_model(self):
+                    return "deepseek-v4.1-flash"
+
+                def meta(self):
+                    return SimpleNamespace(id="main", model=self.get_model())
+
+                async def text_chat(self, **kwargs):
+                    seen.append("custom_extra_body" in self.provider_config)
+                    if seen[-1]:
+                        raise ValueError("HTTP 400 unsupported parameter")
+                    return SimpleNamespace(completion_text='{"items":[]}')
+
+            model = Model()
+            prompts = Prompts()
+            service = Providers(
+                SimpleNamespace(
+                    llm_generate=model.text_chat,
+                    get_provider_by_id=lambda _: model,
+                    get_all_providers=lambda: [model],
+                ),
+                db,
+                prompts,
+                lambda: False,
+                defaults=lambda: {"text": "main"},
+                policies=lambda: {"text": ModelRule(attempts=2)},
+            )
+            for _ in range(2):
+                result = await service.run(
+                    world, "expression", prompts.examples["expression"]["input"]
+                )
+                assert result == {"items": []}
+            assert seen == [True, False, False]
+            assert await db.read(
+                lambda c: [
+                    r[0]
+                    for r in c.execute("SELECT error FROM usage_request ORDER BY rowid")
+                ]
+            ) == ["http_400", None, None]
+        finally:
+            await db.close()
+
+    asyncio.run(verify())
 
 
 def test_cancelling_before_provider_starts_releases_pending_quota(tmp_path):

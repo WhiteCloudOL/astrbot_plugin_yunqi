@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import math
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -28,6 +30,51 @@ from ..storage.database import DB, Database, value
 
 BREEZE = "astrbot_plugin_breezetts"
 BREEZE_MODEL = "plugin://astrbot_plugin_breezetts"
+
+
+def _background_client(provider: Any, slot: str) -> Any:
+    """Request direct extraction without changing chat or explicit model options.
+
+    Args:
+        provider: Live AstrBot provider selected for this attempt.
+        slot: Task whose output is validated before it can be applied.
+
+    Returns:
+        A private view of a compatible provider, or None for native generation.
+    """
+    if slot != "expression":
+        return None
+    raw = getattr(provider, "provider_config", None)
+    if not isinstance(raw, dict) or raw.get("type") != "openai_chat_completion":
+        return None
+    extra = raw.get("custom_extra_body") or {}
+    if not isinstance(extra, dict) or {
+        "thinking",
+        "reasoning",
+        "reasoning_effort",
+        "enable_thinking",
+        "think",
+        "extra_body",
+        "chat_template_kwargs",
+    }.intersection(raw.keys() | extra.keys()):
+        return None
+    model = extra.get("model") or provider.get_model()
+    if not re.fullmatch(
+        r"(?:.*/)?deepseek-(?:v4(?:\.\d+)?-(?:flash(?:-eco)?|pro)|flash)(?:-\d{4,8})?",
+        str(model),
+        re.I,
+    ):
+        return None
+    # The host merges custom_extra_body at dispatch time. Per-call kwargs
+    # alone do not reach compatible endpoints on all supported host versions.
+    client = copy.copy(provider)
+    if client is provider:
+        return None
+    client.provider_config = {
+        **raw,
+        "custom_extra_body": {**extra, "thinking": {"type": "disabled"}},
+    }
+    return client
 
 
 def breeze_api(context: Any) -> Any:
@@ -81,6 +128,7 @@ class Providers:
         self.policies = policies
         self._pool = asyncio.Semaphore(4)
         self._limits: dict[str, asyncio.Semaphore] = {}
+        self._native_only: set[tuple[str, str]] = set()
         self._vectors: OrderedDict[str, tuple[float, list[float]]] = OrderedDict()
 
     def catalog(self) -> list[Row]:
@@ -600,14 +648,32 @@ class Providers:
                 endpoint=route,
             )
 
+            route_key = (spec["id"], spec["model"])
+            optimized = False
+
             async def invoke():
-                return await self.context.llm_generate(
-                    chat_provider_id=spec["id"],
+                nonlocal optimized
+                options = dict(
                     system_prompt=request.fixed,
                     prompt=request.dynamic,
                     image_urls=images or [],
                     request_max_retries=1,
                     max_tokens=call.output,
+                )
+                if (
+                    slot == "expression"
+                    and self.prompts.uses_default(request)
+                    and route_key not in self._native_only
+                    and hasattr(self.context, "get_provider_by_id")
+                ):
+                    client = _background_client(
+                        self.context.get_provider_by_id(spec["id"]), slot
+                    )
+                    if client is not None:
+                        optimized = True
+                        return await client.text_chat(**options)
+                return await self.context.llm_generate(
+                    chat_provider_id=spec["id"], **options
                 )
 
             parsed = {}
@@ -640,7 +706,9 @@ class Providers:
                 if getattr(resp, "tools_call_name", None):
                     reject("tool")
                 try:
-                    content = parse(slot, clean_output.checked_text(text), data)
+                    content = parse(
+                        slot, clean_output.checked_text(text), data, report=report
+                    )
                 except clean_output.ModelFailure:
                     raise
                 except OutputProblem as exc:
@@ -683,15 +751,29 @@ class Providers:
                 if slot == "moment" and not parsed["text"].strip():
                     reject("empty", "empty")
 
-            await self.metered(
-                call,
-                invoke,
-                usage.normalize_usage,
-                deadline=max(deadline, 120) if slot == "plan" and not trial else deadline,
-                budget_until=budget_until,
-                before=before,
-                validate=validate,
-            )
+            try:
+                await self.metered(
+                    call,
+                    invoke,
+                    usage.normalize_usage,
+                    deadline=max(deadline, 120)
+                    if slot == "plan" and not trial
+                    else deadline,
+                    budget_until=budget_until,
+                    before=before,
+                    validate=validate,
+                )
+            except clean_output.ModelFailure as exc:
+                # Some gateways expose the model but reject the optional flag.
+                # Use the existing retry budget and meter each physical call.
+                if optimized and exc.reason in (
+                    "http_400",
+                    "http_422",
+                    "reasoning_blocked",
+                ):
+                    self._native_only.add(route_key)
+                    exc.retryable = True
+                raise
             return parsed
 
         pinned = bool(

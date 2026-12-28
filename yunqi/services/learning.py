@@ -27,7 +27,7 @@ from ..domain.decisions import forbidden
 from ..domain.policy import access
 from ..domain.settings import Form, LearningOptions, Line, Stamp, Title
 from ..storage.database import DB, Database, audit, changed, need, rows, value
-from .air import SENSITIVE, SERIOUS
+from .air import SENSITIVE, SERIOUS, SMALL_TALK
 from .lexicon import Catalog
 from .life import Entry
 
@@ -200,7 +200,12 @@ class Sample:
     text: str
 
 
-def _term(batch: list[Sample]) -> str:
+def substantive(text: str) -> bool:
+    """Keep reactions as context, but wait for content before spending a batch."""
+    return not SMALL_TALK.fullmatch(text) and any(ch.isalnum() for ch in text)
+
+
+def _term(batch: list[Sample], *, group: bool) -> str:
     """Rank repeated bounded spans in different utterances, with priority to explicit slang."""
     repeated: dict[str, set[int]] = defaultdict(set)
     explicit = set()
@@ -229,10 +234,12 @@ def _term(batch: list[Sample]) -> str:
         )
     choices = []
     for term, refs in repeated.items():
-        if (
-            len(refs) < 2
-            or max(batch[i].at for i in refs) - min(batch[i].at for i in refs) < 60
-        ):
+        if len(refs) < 2:
+            continue
+        authors = len({batch[i].contact for i in refs})
+        if group and authors < 2:
+            continue
+        if max(batch[i].at for i in refs) - min(batch[i].at for i in refs) < 60:
             continue
         if (
             term not in explicit
@@ -245,7 +252,7 @@ def _term(batch: list[Sample]) -> str:
             (
                 term in explicit,
                 len(refs),
-                len({batch[i].contact for i in refs}),
+                authors,
                 len(term),
                 term,
             )
@@ -344,6 +351,7 @@ class Learning:
             or inc.at < self.until.get(key, 0)
             or (s.world, s.audience) in self.running
             or (s.group and len({x.contact for x in buf}) < 2)
+            or not any(substantive(x.text) for x in buf)
         ):
             return []
         self.until[key] = inc.at + 60 * options.interval
@@ -394,7 +402,7 @@ class Learning:
         options = await self.db.read(validate)
         mapping = {f"m{i}": item for i, item in enumerate(batch)}
         samples = [[k, v.text] for k, v in mapping.items()]
-        repeated = _term(batch) if options.jargon else ""
+        repeated = _term(batch, group=bool(s.group)) if options.jargon else ""
         jobs = []
         if options.expression:
             jobs.append(
@@ -512,6 +520,25 @@ class Learning:
             options.review,
         )
         if options.review != "model":
+            return
+        # Uncertain senses always require a human. Other candidates may already
+        # have been reviewed or retracted while a second extractor was running.
+        eligible = tuple(ident for ident, item in pending.items() if not item["uncertain"])
+        if not eligible:
+            return
+        current_ids = await self.db.read(
+            lambda c: {
+                row[0]
+                for row in c.execute(
+                    f"""SELECT id FROM phrase WHERE world_id=? AND audience_id=?
+                    AND revision=1 AND state='pending' AND expires_at>?
+                    AND id IN ({",".join("?" for _ in eligible)})""",
+                    (s.world, s.audience, clock(), *eligible),
+                )
+            }
+        )
+        pending = {ident: item for ident, item in pending.items() if ident in current_ids}
+        if not pending:
             return
         candidates = {f"p{i}": ident for i, ident in enumerate(pending)}
         refs = {ref for item in pending.values() for ref in item["refs"]}
