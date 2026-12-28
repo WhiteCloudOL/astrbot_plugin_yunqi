@@ -246,8 +246,10 @@ Reading can continue with publishing off. Comments require publishing to be enab
 
 ## Upgrading
 
+**From v1.2.4 to v1.2.5** · The database stays at schema 37. Built-in prompts update automatically. Saved overrides remain in effect. If you customized **读空气**, tell the model to copy its target ID from `rules.reply_refs`. To use a built-in prompt, keep a copy of your edits, open **模型与用量 → 提示词**, restore the default or inherited prompt for that task and save.
+
 1. Back up the plugin, data and legacy configuration together. Stop the old instance, upload the replacement ZIP and keep the data folder in place.
-2. Updating from v1.2.3 to v1.2.4 runs migrations **036** and **037**. Yunqi retains active bot connections with message history and moves role preferences to known platforms and conversations. A profile with no known platform keeps its preferences until the first platform selection.
+2. Updating from v1.2.3 to v1.2.4 or later runs migrations **036** and **037**. Yunqi retains active bot connections with message history and moves role preferences to known platforms and conversations. A profile with no known platform keeps its preferences until the first platform selection.
 3. Verify **设置 → 启用平台** and **角色 → 平台与人设**. Disabled routes retire pending plans. Affected posts return to drafts and one-time follow-ups need fresh confirmation.
 4. Check contact settings, model choices, prompts and budgets, especially when several roles share one bot.
 
