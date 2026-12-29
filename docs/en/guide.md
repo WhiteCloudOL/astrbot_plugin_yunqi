@@ -260,6 +260,8 @@ Reading can continue with publishing off. Comments require publishing to be enab
 
 ## Upgrading
 
+**From v1.2.6 to v1.2.7** · Schema 37, platform selections, prompts and model settings stay in place. Review any YunJian follow-ups awaiting confirmation after a reload. If several accounts share a OneBot connection and the outbound API cannot select a sender, use separate platform instances for proactive messages. Replies to incoming events with a verified account still work.
+
 **From v1.2.5 to v1.2.6** · No database migration is needed. Built-in learning prompts update automatically. Saved overrides remain in effect. Expression learning optimizations leave group participation and chat reasoning settings unchanged.
 
 **From v1.2.4 to v1.2.5** · The database stays at schema 37. Built-in prompts update automatically. Saved overrides remain in effect. If you customized **读空气**, tell the model to copy its target ID from `rules.reply_refs`. To use a built-in prompt, keep a copy of your edits, open **模型与用量 → 提示词**, restore the default or inherited prompt for that task and save.
