@@ -119,7 +119,9 @@ class Turns:
     def observe(self, s: Scope, model: str, req: Any) -> None:
         """Compare the first changing request block. Never retain input text, names or tool arguments."""
         now = time.monotonic()
+        self.expire(now)
         key = (s.world, s.epoch, s.subject, s.policy, digest(self._key, s.umo, model))
+        previous = self._last.pop(key, None)
         tools = [
             getattr(t, "name", "") for t in (getattr(req.func_tool, "tools", None) or [])
         ]
@@ -133,6 +135,25 @@ class Turns:
                 [getattr(p, "text", "") for p in req.extra_user_content_parts or []],
             ],
         ]
+        # Provider history may embed several MiB of base64 in nested content
+        # parts. Bound the walk before formatting any container on the chat loop.
+        remaining = 64000
+
+        def fits(value: Any, depth: int = 0) -> bool:
+            nonlocal remaining
+            remaining -= len(value) if isinstance(value, str) else 1
+            if remaining < 0 or depth > 16:
+                return False
+            if isinstance(value, dict):
+                return all(
+                    fits(k, depth + 1) and fits(v, depth + 1) for k, v in value.items()
+                )
+            if isinstance(value, (list, tuple)):
+                return all(fits(v, depth + 1) for v in value)
+            return value is None or isinstance(value, (str, int, float, bool))
+
+        if not fits(raw):
+            return
         total = 0
         blocks = []
         for value in raw:
@@ -141,9 +162,6 @@ class Turns:
             if total > 64000:
                 return
             blocks.append(digest(self._key, preview))
-        while self._last and next(iter(self._last.values()))[0] < now - 900:
-            self._last.popitem(last=False)
-        previous = self._last.pop(key, None)
         self._last[key] = (now, tuple(blocks))
         if len(self._last) > 256:
             self._last.popitem(last=False)
@@ -163,9 +181,19 @@ class Turns:
             )
             self._changes.append((now, s.world, changed))
 
-    def counters(self, w: str) -> dict[str, int]:
-        """Return anonymous counts over the last fifteen minutes, restricted to one world."""
-        cutoff = time.monotonic() - 900
+    def expire(self, now: float) -> None:
+        """Discard stale request digests even in idle conversations.
+
+        Args:
+            now: Current time from the monotonic clock.
+        """
+        cutoff = now - 900
+        while self._last and next(iter(self._last.values()))[0] < cutoff:
+            self._last.popitem(last=False)
         while self._changes and self._changes[0][0] < cutoff:
             self._changes.popleft()
+
+    def counters(self, w: str) -> dict[str, int]:
+        """Return anonymous counts over the last fifteen minutes, restricted to one world."""
+        self.expire(time.monotonic())
         return dict(Counter(k for _, world, k in self._changes if world == w))

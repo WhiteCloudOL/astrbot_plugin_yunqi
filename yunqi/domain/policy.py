@@ -301,6 +301,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
                 "allowed": r["effect"] == "allow",
                 "source": scope,
                 "hard": r["effect"] == "deny",
+                "local": is_local,
                 "expires_at": r["expires_at"],
             }
     grants = {}  # Legacy response field; effective permissions are stored in policy.
@@ -310,7 +311,13 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
         # The same session values are visible when a different persona handles the conversation.
         compact = dict(local_rules)
         if "per_kind" in compact:
-            compact["per_kind"] = cfg.rules.per_kind
+            # Expired values remain available for an explicit restoration.
+            # The effective map already reflects only the active parent.
+            compact["per_kind"] = (
+                {k: v for k, v in compact["per_kind"].items() if v is not None}
+                if s.get("expired")
+                else cfg.rules.per_kind
+            )
         a["overrides"] = pack(compact)
         if not s.get("expired"):
             windows.insert(0, s["parent_rules"])
@@ -349,6 +356,7 @@ def access(c: DB, w: str, contact: str, now: int) -> Access:
             if (
                 default
                 and key not in cfg.rules.contacts
+                and not effects[key]["hard"]
                 and effects[key]["source"] in ("全局默认", "平台设置", "会话设置")
             ):
                 effects[key] = {"allowed": True, "source": "参与方式", "hard": False}
@@ -413,6 +421,40 @@ def _inside(at: str, start: str, end: str) -> bool:
     return (start <= at < end) if start <= end else (at >= start or at < end)
 
 
+def _next_boundary(local: datetime, hour: str) -> int:
+    """Wake at the next wall-clock boundary or an earlier UTC-offset change."""
+    h, m = map(int, hour.split(":"))
+    candidate = local.replace(hour=h, minute=m, second=0, microsecond=0)
+    if candidate <= local:
+        candidate += timedelta(days=1)
+    end = int(candidate.timestamp())
+    offset = local.utcoffset()
+    # A skipped hour can make a window eligible immediately. A repeated
+    # hour can place the clock back inside one. Re-evaluate at the jump.
+    if datetime.fromtimestamp(end, local.tzinfo).utcoffset() != offset:
+        start = int(local.timestamp())
+        while end - start > 1:
+            mid = (start + end) // 2
+            if datetime.fromtimestamp(mid, local.tzinfo).utcoffset() == offset:
+                start = mid
+            else:
+                end = mid
+    return end
+
+
+def rest_until(config: WorldConfig, now: int) -> int:
+    """Return the next sleep schedule check or zero while the role is awake.
+
+    Args:
+        config: Role schedule in its own time zone.
+        now: Current Unix timestamp.
+    """
+    local = datetime.fromtimestamp(now, zone(config.timezone))
+    if not _inside(local.strftime("%H:%M"), config.sleep, config.wake):
+        return 0
+    return _next_boundary(local, config.wake)
+
+
 def allowed_time(ctx: Access, now: int) -> tuple[str, int]:
     """Compute the next applicable boundary. An exception never overrides another layer."""
     if ctx.paused_until > now:
@@ -429,11 +471,6 @@ def calendar_window(windows: list[Rules], timezone: str, now: int) -> tuple[str,
         local = datetime.fromtimestamp(now, tz)
         today = local.date().isoformat()
         hm = local.strftime("%H:%M")
-        tomorrow = int(
-            (local + timedelta(days=1))
-            .replace(hour=0, minute=0, second=0, microsecond=0)
-            .timestamp()
-        )
         if today in rule.exceptions:
             continue
         holiday = today in rule.holidays
@@ -450,16 +487,18 @@ def calendar_window(windows: list[Rules], timezone: str, now: int) -> tuple[str,
             or (rule.holiday_mode in ("skip", "skip_cn") and holiday)
             or (rule.holiday_mode in ("only", "only_cn") and not holiday)
         ):
-            return "calendar", tomorrow
+            return "calendar", _next_boundary(local, "00:00")
         for start, end, code in (
             (rule.quiet_start, rule.quiet_end, "quiet"),
             (rule.from_time, rule.to_time, "window"),
         ):
             if start == end or _inside(hm, start, end) != (code == "quiet"):
                 continue
-            h, m = map(int, (end if code == "quiet" else start).split(":"))
-            candidate = local.replace(hour=h, minute=m, second=0, microsecond=0)
-            if candidate <= local:
-                candidate += timedelta(days=1)
-            return code, max(now + 1, int(candidate.timestamp()))
+            due = _next_boundary(local, end if code == "quiet" else start)
+            if (
+                rule.exceptions
+                and (local.date() + timedelta(days=1)).isoformat() in rule.exceptions
+            ):
+                due = min(due, _next_boundary(local, "00:00"))
+            return code, due
     return "eligible", now

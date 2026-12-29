@@ -120,7 +120,7 @@ def test_model_abstention_stops_retries_after_a_malformed_message(tmp_path):
     asyncio.run(run())
 
 
-def test_verified_vision_fallback_is_cached_only_for_the_same_route(tmp_path):
+def test_verified_vision_fallback_is_cached_only_for_the_same_route(tmp_path, monkeypatch):
     """One bad primary prediction must not restart retries for the same cached image."""
 
     async def run():
@@ -189,6 +189,17 @@ def test_verified_vision_fallback_is_cached_only_for_the_same_route(tmp_path):
             models["backup"].model = "changed"
             assert await vision.describe(*args) == answer
             assert calls == ["main", "backup"] * 2
+            # Invalidation can race the asynchronous provider lookup before a model call.
+            original = service.select
+
+            async def changing(*args, **kwargs):
+                selection = await original(*args, **kwargs)
+                vision.clear()
+                return selection
+
+            monkeypatch.setattr(service, "select", changing)
+            assert await vision.describe(*args) is None
+            assert not vision.cache and calls == ["main", "backup"] * 2
         finally:
             await files.close()
             await db.close()

@@ -36,6 +36,28 @@ def test_official_adjustment_is_local_and_optional():
     assert calendar_window(window, "Asia/Shanghai", moment)[0] == "eligible"
 
 
+def test_calendar_rechecks_midnight_exceptions_and_local_clock_changes():
+    """A clock jump can end quiet hours before the nominal local boundary."""
+    tz = zone("Asia/Shanghai")
+    start = int(datetime(2026, 12, 31, 23, 45, tzinfo=tz).timestamp())
+    midnight = int(datetime(2027, 1, 1, tzinfo=tz).timestamp())
+    rules = [Rules(exceptions=["2027-01-01"])]
+    assert calendar_window(rules, "Asia/Shanghai", start) == ("quiet", midnight)
+    assert calendar_window(rules, "Asia/Shanghai", midnight) == ("eligible", midnight)
+    rules.append(Rules(quiet_end="08:00"))
+    assert calendar_window(rules, "Asia/Shanghai", midnight) == (
+        "quiet",
+        midnight + 8 * 3600,
+    )
+
+    tz = zone("America/New_York")
+    start = int(datetime(2026, 3, 8, 1, 55, tzinfo=tz).timestamp())
+    end = int(datetime(2026, 3, 8, 3, 0, tzinfo=tz).timestamp())
+    rules = [Rules(quiet_end="02:30")]
+    assert calendar_window(rules, "America/New_York", start) == ("quiet", end)
+    assert calendar_window(rules, "America/New_York", end) == ("eligible", end)
+
+
 def test_weather_uses_only_opted_in_city_centers_and_expires(tmp_path, monkeypatch):
     """Two active roles share one reading. Pauses and deactivation must stop use."""
     now = clock()

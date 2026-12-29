@@ -265,7 +265,12 @@ class Publisher:
         for item in pending:
             try:
                 await self.publish(item["world_id"], item["id"])
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if (
+                    isinstance(exc, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    raise
                 logger.warning("Yunqi publication was interrupted (%s)", type(exc).__name__)
 
     async def publish(self, w: str, ident: str) -> None:

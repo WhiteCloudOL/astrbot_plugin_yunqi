@@ -123,6 +123,52 @@ def test_native_style_output_never_restarts_inference_or_bypasses_a_refusal():
     asyncio.run(run())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_cancelled_synthesis_cannot_return_audio_or_repeat_billing(wrapped):
+    """A native TTS SDK may swallow cancellation or translate it to a network error."""
+    entered = asyncio.Event()
+    attempts = []
+
+    async def native(text):
+        attempts.append(text)
+        if len(attempts) == 1:
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if wrapped:
+                    raise RuntimeError("HTTP 503") from None
+        return b"late"
+
+    async def permit(voice):
+        return None
+
+    async def prepare(data, **_):
+        return data
+
+    provider = SimpleNamespace(meta=lambda: SimpleNamespace(id="tts"), get_audio=native)
+    host = SimpleNamespace(
+        get_provider_by_id=lambda _: provider, get_all_tts_providers=lambda: [provider]
+    )
+    speech = Speech(
+        SimpleNamespace(context=host),
+        Providers(host, None, None, lambda: False),
+        SimpleNamespace(prepare=prepare),
+    )
+    options = Output(source="provider", provider="tts")
+    session = "test:FriendMessage:user"
+    route = await speech.lookup(options, session, "", WorldConfig())
+    task = asyncio.create_task(
+        speech.render(route, options, Spoken("你好", "你好"), session, "", permit)
+    )
+    await asyncio.wait_for(entered.wait(), 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert attempts == ["你好"]
+
+
 def test_breeze_scope_is_not_a_remote_failure():
     """An ordinary remote rejection can switch services. A local refusal cannot."""
 

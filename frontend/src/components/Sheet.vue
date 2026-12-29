@@ -44,7 +44,7 @@ onBeforeUnmount(() => {
       @cancel.prevent="close"
       @click.self="close"
     >
-      <section class="surface">
+      <section class="surface" :inert="state.saving" :aria-busy="state.saving">
         <header class="row between">
           <div>
             <h2>{{ title }}</h2>

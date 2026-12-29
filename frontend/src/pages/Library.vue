@@ -124,7 +124,7 @@ function edit(r?: Row, fresh = false) {
     audience: group.value,
     ...(r ? pick(r, ["id", "revision", ...Object.keys(defaults)]) : {}),
   };
-  d.open("books/" + (r?.id || "new"), values, fresh);
+  d.open("books/" + (r?.id || "new/" + group.value), values, fresh);
   const v = form.value;
   advanced.value = !!(
     v.start ||
@@ -187,11 +187,12 @@ function loadFile(e: Event) {
   const selected = input.files?.[0];
   input.value = "";
   if (!selected) return;
+  raw.value = "";
+  file.value = undefined;
   action(async () => {
     if (selected.size > 950000)
       throw new Error("请分批导入，每份 JSON 小于 950 KB。");
     raw.value = await selected.text();
-    file.value = undefined;
   });
 }
 function openImport() {
@@ -531,10 +532,16 @@ function triggers(r: Row) {
           type="file"
           accept=".json,application/json"
           aria-label="世界书文件"
+          :disabled="!!state.busy"
           @change="loadFile"
         />
         <label class="field"
-          >或粘贴 JSON<UiTextarea v-model="raw" rows="9" maxlength="950000" />
+          >或粘贴 JSON<UiTextarea
+            v-model="raw"
+            rows="9"
+            maxlength="950000"
+            :disabled="!!state.busy"
+          />
         </label>
       </template>
       <template v-else>
@@ -677,6 +684,7 @@ function triggers(r: Row) {
       ><span class="grow" />
       <UiButton
         class="secondary"
+        :disabled="!!state.busy"
         @click="
           mode === 'remove'
             ? (mode = 'edit')

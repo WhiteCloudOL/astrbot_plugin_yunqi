@@ -393,13 +393,21 @@ class Speech:
             if voice is None or voice.key != key:
                 raise Problem("语音服务已变化。", 409)
             requested = False
+            owner = asyncio.current_task()
+            cancelling = owner.cancelling() if owner else 0
             try:
                 async with asyncio.timeout(options.timeout), self._slots:
                     await self.verify(route, voice, options, umo, group, cfg, event=event)
                     request = await prepare_request(voice)
                     await check(voice)
                     requested = True
-                    result = await request()
+                    try:
+                        result = await request()
+                    finally:
+                        # A cancelled SDK may return late audio or wrap the
+                        # cancellation as a retryable transport error.
+                        if owner and owner.cancelling() > cancelling:
+                            raise asyncio.CancelledError
                     if voice.is_breeze and (
                         not isinstance(result, dict)
                         or not isinstance(result.get("audio"), bytes)

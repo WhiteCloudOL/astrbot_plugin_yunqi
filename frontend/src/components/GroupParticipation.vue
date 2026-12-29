@@ -43,7 +43,7 @@ function blocked(id: string) {
   if (id !== "watch") required.push("group_reply");
   if (id !== "watch" && id !== "rules") required.push("air_model");
   return required.some(
-    (k) => props.effects[k]?.hard && props.effects[k].source !== "本群",
+    (k) => props.effects[k]?.hard && !props.effects[k].local,
   );
 }
 </script>

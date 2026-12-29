@@ -23,6 +23,7 @@ from ..domain.contact_profile import profile_context
 from ..domain.core import (
     Problem,
     Row,
+    Target,
     clock,
     digest,
     normalize,
@@ -53,6 +54,8 @@ from ..services.usage import BudgetExceeded
 from ..storage.database import DB, Database, one, rows, value
 from . import leases
 from .sender import Sender, moderate
+
+_HOST_CHECK_TIMEOUT = 12
 
 
 def _report(
@@ -150,7 +153,14 @@ class Dispatch:
             key = await self.queue.get()
             try:
                 await self.process(*key)
-            except Exception:
+            except (Exception, asyncio.CancelledError) as exc:
+                # A cancelled adapter future can bubble up after the attempt
+                # was settled. Only shutdown cancels the worker itself.
+                if (
+                    isinstance(exc, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    raise
                 if count := aggregate("dispatch.interrupted"):
                     logger.warning("Yunqi proactive worker interrupted count=%d", count)
             finally:
@@ -493,6 +503,9 @@ class Dispatch:
                     j["target"].persona_name,
                     limit=ctx.rules.recent_dialogue_limit,
                     allow_unassigned=unassigned,
+                    after=self.air.last_recall(j["target"], j["group"])[0]
+                    if j["group"]
+                    else 0,
                 )
                 if recent:
                     recent = await self.db.read(
@@ -851,6 +864,22 @@ class Dispatch:
             chain.chain.append(Image.fromFileSystem(str(path)))
         return chain
 
+    async def _can_send(
+        self, target: Target, umo: str, group: str, *, verify_login: bool = False
+    ) -> bool:
+        try:
+            # Persona selection can wait on the host's conversation store.
+            async with asyncio.timeout(_HOST_CHECK_TIMEOUT):
+                return await self.host.can_send(
+                    target, umo, group, verify_login=verify_login
+                )
+        except TimeoutError:
+            return False
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            return False
+
     async def preflight(self, w: str, jid: str, at: int) -> tuple[bool, Decision | None]:
         """Inspect host readiness and resolved model limits without generation or grant consumption."""
         available, gate, _ = await self._inspect(w, jid, at)
@@ -881,21 +910,14 @@ class Dispatch:
                 return j["revision"], None
             ctx = access(c, w, j["contact_id"], at)
             target = bindings.audience_target(c, w, j["audience_id"], j["epoch"])
-            umo = value(
-                c,
-                """SELECT umo FROM route WHERE world_id=? AND audience_id=? AND epoch=?
-                          ORDER BY seen_at DESC,umo LIMIT 1""",
-                (w, j["audience_id"], j["epoch"]),
-            )
+            umo = leases.job_route(c, j)
             return j["revision"], (ctx, target, umo, generation_modules(j, ctx))
 
         revision, entry = await self.db.read(dependencies)
         if not entry:
             return True, None, revision
         ctx, target, umo, slots = entry
-        if not umo or not await self.host.can_send(
-            target, umo, ctx.contact["group_id"] or ""
-        ):
+        if not umo or not await self._can_send(target, umo, ctx.contact["group_id"] or ""):
             return False, Decision("unsupported", at + 600, source="平台与人设"), revision
         for slot in slots:
             if self.providers.guard():
@@ -906,7 +928,12 @@ class Dispatch:
                 )
             try:
                 spec = await self.providers.select(ctx.config, slot, umo)
-            except Problem:
+            except (Problem, asyncio.CancelledError) as exc:
+                if (
+                    isinstance(exc, asyncio.CancelledError)
+                    and asyncio.current_task().cancelling()
+                ):
+                    raise
                 return True, Decision("model", at + 900, source="模型与用量"), revision
             if await self.db.read(
                 lambda c, slot=slot, model=spec["model"]: blocked(
@@ -968,7 +995,7 @@ class Dispatch:
         outcome: Decision | None = None
         phase = "unknown"
         try:
-            if not await self.host.can_send(j["target"], j["umo"], j["group"]):
+            if not await self._can_send(j["target"], j["umo"], j["group"]):
                 outcome = Decision("login", self.now() + 300)
                 return
             gate = await self.db.read(
@@ -1049,7 +1076,7 @@ class Dispatch:
             if self._stale(j):
                 outcome = Decision("stale", self.now() + 30)
                 return
-            if not await self.host.can_send(
+            if not await self._can_send(
                 j["target"], j["umo"], j["group"], verify_login=True
             ):
                 outcome = Decision("login", self.now() + 300)
@@ -1058,22 +1085,35 @@ class Dispatch:
                 history_destination = await self.delivery.history.proactive_destination(
                     j["umo"], j["target"].persona_name
                 )
-            sealed = await self.db.write(
-                lambda c: leases.reserve(
-                    c,
-                    j,
-                    self.now(),
-                    guard=self._stale(j),
-                    ttl=plan.options.ttl,
-                    trace=trace,
+            phase = "blocked"
+            try:
+                sealed = await self.db.write(
+                    lambda c: leases.reserve(
+                        c,
+                        j,
+                        self.now(),
+                        guard=self._stale(j),
+                        ttl=plan.options.ttl,
+                        trace=trace,
+                    )
                 )
-            )
+            except asyncio.CancelledError:
+                # The writer drains its transaction before propagating a
+                # cancellation. Retire only this worker's committed intent.
+                sealed = await self.db.read(
+                    lambda c: bool(
+                        value(
+                            c,
+                            "SELECT 1 FROM job WHERE world_id=? AND id=? AND worker_id=? AND state='prepared'",
+                            (w, jid, j["worker_id"]),
+                        )
+                    )
+                )
+                raise
             if not sealed:
                 return
-            phase = "blocked"
             if j["origin"] == "yunjian":
                 if self._stale(j) or not await self.memory.resolve(j, "send"):
-                    phase = "blocked"
                     return
             sender = Sender(self.delivery, plan, verify=check, now=self.now)
             await sender.start()
@@ -1117,7 +1157,22 @@ class Dispatch:
             if sender and phase == "blocked":
                 phase = sender.incomplete()
             submitted_text = plan.submitted_dialogue if sealed and plan else ""
+            result = {"cancelled": "blocked", "partial": "unknown"}.get(phase, phase)
             try:
+                # Native history is optional and can be cancelled during a
+                # reload. Persist the actual send result before awaiting it.
+                if sealed:
+                    await self.db.write(
+                        lambda c: leases.finish(
+                            c,
+                            w,
+                            jid,
+                            result,
+                            self.now(),
+                            trace=trace,
+                            submitted_text=submitted_text,
+                        )
+                    )
                 if (
                     submitted_text
                     and not history_destination
@@ -1172,22 +1227,6 @@ class Dispatch:
                 finally:
                     await session.aclose()
             if sealed:
-                result = {"cancelled": "blocked", "partial": "unknown"}.get(phase, phase)
-
-                def finish(c: DB):
-                    leases.finish(c, w, jid, result, self.now(), trace=trace)
-                    if submitted_text:
-                        try:
-                            ctx = access(c, w, j["contact_id"], self.now())
-                            if ctx.allows("record") and ctx.allows("reference"):
-                                c.execute(
-                                    "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE world_id=? AND job_id=?",
-                                    (submitted_text[:5000], w, jid),
-                                )
-                        except Problem:
-                            pass
-
-                await self.db.write(finish)
                 log = logger.warning if result in ("unknown", "failed") else logger.info
                 log(
                     "Yunqi %s delivery job=%s platform=%s kind=%s result=%s parts=%d elapsed_ms=%d",

@@ -288,6 +288,77 @@ def test_rescheduled_activity_waits_for_material_and_hands_off(world):
     assert "保密的纹样" not in str(conversation.prepare(c, b, inc, prompts).payload)
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "我对足球没兴趣",
+        "他对陶杯没兴趣",
+        "我不是对陶杯没兴趣",
+        "你对陶杯没兴趣吗？",
+        "我是不是记错了，陶杯上釉要等两天吗？",
+        "陶杯上釉进展如何？我对足球没兴趣",
+        "别再提足球了，陶杯上釉进展怎么样？",
+        "这条消息是他发的：“别再提陶杯了”",
+        "我在想，这个话题别再提了",
+    ],
+)
+def test_unrelated_or_reported_declines_cannot_revoke_a_promise(world, message):
+    """Keep the sole private appointment until its owner addresses that topic."""
+    c, w = world
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    s, _ = receive(c)
+    plan = outreach.Plan(contact=s.contact, topic="陶杯上釉", start=NOON, end=NOON + 3600)
+    jid = outreach.arrange(c, w, plan, NOON, source="self")
+    receive(c, message, at=NOON + 10)
+    assert job_row(c, w, jid)["state"] in ("ready", "waiting")
+    receive(c, "陶杯的事，我没兴趣了", at=NOON + 20)
+    assert job_row(c, w, jid)["state"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("unrelated", "target", "decline"),
+    [
+        ("提醒我复诊", "提醒我看足球", "别再提醒我看足球了"),
+        ("周五下午去复诊", "周五下午去露营", "别再提醒我周五下午去露营了"),
+        ("周末去医院", "周末和朋友吃饭", "别再提醒我周末和朋友吃饭了"),
+        ("下班买牛奶", "下班买咖啡", "下班买咖啡的事别再提了"),
+        ("陶杯上釉", "足球", "别再提足球了，陶杯上釉进展怎么样？"),
+    ],
+)
+def test_reminder_verb_does_not_bind_a_different_topic(world, unrelated, target, decline):
+    """A shared delivery phrase is not the subject of a cancellation."""
+    c, w = world
+    c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+    s, _ = receive(c)
+    jobs = []
+    for topic in (unrelated, target):
+        plan = outreach.Plan(contact=s.contact, topic=topic, start=NOON, end=NOON + 3600)
+        jobs.append(outreach.arrange(c, w, plan, NOON, source="self"))
+    receive(c, decline, at=NOON + 20)
+    assert job_row(c, w, jobs[1])["state"] == "cancelled"
+    assert job_row(c, w, jobs[0])["state"] in ("ready", "waiting")
+
+
+def test_busy_and_available_are_speaker_statements(world):
+    """Questions and third-party reports do not change the contact's busy window."""
+    c, w = world
+    s, _ = receive(c, "我在开会")
+    query = "SELECT busy_until FROM contact WHERE world_id=? AND id=?"
+    assert value(c, query, (w, s.contact)) == NOON + 3600
+    for message in ("你忙完了吗？", "老板说他有空了", "等我下课了再说"):
+        receive(c, message, at=NOON + 10)
+        assert value(c, query, (w, s.contact)) >= NOON + 3600
+    receive(c, "终于忙完啦，可以聊了", at=NOON + 20)
+    assert value(c, query, (w, s.contact)) == 0
+    receive(c, "你现在忙不忙呀？", at=NOON + 30)
+    receive(c, "她现在上课，等下就有空了", at=NOON + 40)
+    assert value(c, query, (w, s.contact)) == 0
+    receive(c, "我忙完了，不过现在要开会", at=NOON + 50)
+    assert value(c, query, (w, s.contact)) == NOON + 3650
+    receive(c, "我散会了，现在能聊聊天吗？", at=NOON + 60)
+    assert value(c, query, (w, s.contact)) == 0
+
+
 def test_only_a_matching_reply_closes_a_promise(world):
     """An incidental completion word in an unrelated reply cannot settle a promise."""
     c, w = world
@@ -454,6 +525,19 @@ def test_atomic_quota_and_stable_prompt(world):
     first = p.compile("timing", sample, templates)
     second = p.compile("timing", {**sample, "last_turn": "已空闲"}, templates)
     assert first.fixed == second.fixed and first.dynamic != second.dynamic
+
+
+def test_pending_and_released_holds_are_not_cache_or_latency_samples(world):
+    """A local queue reservation has no provider cache verdict or response time."""
+    c, w = world
+    call = usage.Call(w, "air", "provider", "model", NOON, 50, 10)
+    usage.reserve(c, call)
+    usage.settle(c, usage.reserve(c, call), None, 2000, "cancelled", release=True)
+    usage.settle(c, usage.reserve(c, call), usage.Usage(50, 3, 0, "reported"), 150)
+    totals = usage.report(c, w, NOON - 1, NOON + 1, {})["totals"]
+    assert totals["requests"] == 3 and totals["cancelled"] == 1
+    assert totals["zero_hits"] == 1 and totals["missing_cache"] == 0
+    assert totals["p95"] == 150
 
 
 def test_usage_cancellation_is_distinct_from_model_failure(world):

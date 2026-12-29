@@ -7,11 +7,11 @@ import re
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
 
+from ..adapters.host_history import HostHistory
 from ..diagnostics import aggregate
 from ..domain.contact_profile import profile_context
 from ..domain.core import (
@@ -28,7 +28,6 @@ from ..domain.core import (
     speaker_identity,
     uid,
     unpack,
-    zone,
 )
 from ..domain.decisions import (
     REASONS,
@@ -41,7 +40,7 @@ from ..domain.decisions import (
 )
 from ..domain.group_turns import PEER, REVIEW_HORIZON, mark_audience, thread_message
 from ..domain.persona import persona_context
-from ..domain.policy import Access, access, allowed_time
+from ..domain.policy import Access, access, allowed_time, rest_until
 from ..storage.database import DB, Database, one, rows, value
 from . import life, people, project_mood
 from .outreach import RESERVED, Plan, create_job
@@ -51,7 +50,7 @@ CLOSED = re.compile(
     r"先这样|解决了|不用了|睡了|晚安|散了|知道了|明白了|先不聊|聊完了|好了谢谢"
 )
 CLOSED_END = re.compile(
-    rf"(?:^|[，,。！!\s])(?:问题|算了|已经)?(?:{CLOSED.pattern})[。！!~～\s]*$"
+    rf"(?:^|[，,。！!？?\s])(?:(?:这个)?问题|算了|大家|各位|我)?(?:已经)?(?:{CLOSED.pattern})[啦啊哦。！!~～\s]*$"
 )
 ANSWERED = re.compile(
     r"答案是|已经[有人]*答|已经说了|就是这个|明白了|试过了|搞定了|解决了|谢谢你|正确的是|应该选"
@@ -61,7 +60,7 @@ SERIOUS = re.compile(
     r"遗体|追悼|葬礼|节哀|病危|低落|分手了|亲人离世|情绪不好"
 )
 OPEN_ASK = re.compile(
-    r"有没有人|谁会|谁知道|来晒|分享一下|谁有|求推荐|有人[做试看遇用玩]|"
+    r"有没有人|谁会|谁知道|谁能|来晒|分享一下|谁有|求推荐|有人[做试看遇用玩]|"
     r"有人.{1,24}(?:吗|嘛|没|[?？])|有.{1,24}的(?:吗|嘛|没|[?？])|"
     r"(?:大家|大伙|各位|群友|有没有).{0,48}(?:吗|呢|[?？]|聊聊|推荐|晒晒|分享|什么|怎么|哪[个些]|有没)"
 )
@@ -70,7 +69,7 @@ ROLE_QUESTION = re.compile(
 )
 FOLLOW = re.compile(r"然后呢|后来呢|接着呢|怎么样了|那只呢|还有吗|结果呢|怎么说|有新进展吗")
 DECLINE = re.compile(
-    r"别[再提说聊问]|不要再|不用再|不要接话|别插话|别打扰|没兴趣|不感兴趣|不想聊|不想听|到此为止|"
+    r"(?<![特分区类个级识])别(?:再|提(?!多)|说|聊|问)|不要再|不用再|不要接话|别插话|别打扰|没兴趣|不感兴趣|不想聊|不想听|到此为止|"
     r"(?:算了|先不用(?:回(?:复)?|答|说)|不用(?:回(?:复)?|答)了)[吧啦哦。！!~～\s]*$"
 )
 DISPUTE = re.compile(
@@ -197,6 +196,14 @@ def _terms(text: str) -> set[str]:
     return tokens
 
 
+# A group endpoint records the first route, while each isolated speaker has
+# another. Old submissions without a pin are usable only on a unique route.
+_SAME_ORIGIN = """(json_extract(k.details,'$.route_key')=? OR
+    (json_extract(k.details,'$.route_key') IS NULL AND d.umo=? AND NOT EXISTS (
+        SELECT 1 FROM route r WHERE r.world_id=j.world_id AND r.audience_id=j.audience_id
+        AND r.epoch=b.epoch AND r.umo<>d.umo)))"""
+
+
 def recent_response(c: DB, ctx: Access, s: Scope, inc: Incoming) -> Row | None:
     """Link an actual response to a single recent submission, never infer delivery.
 
@@ -234,7 +241,7 @@ def recent_response(c: DB, ctx: Access, s: Scope, inc: Incoming) -> Row | None:
     # first could attach an answer to an older, unrelated message instead.
     attempts = rows(
         c,
-        """SELECT sub.job_id,sub.at,sub.responded_at,k.topic,k.event_id,k.generation,k.policy_version,
+        f"""SELECT sub.job_id,sub.at,sub.responded_at,k.topic,k.event_id,k.generation,k.policy_version,
                 k.event_version,o.phase,o.changed_at,e.status,e.visibility,e.ends_at,e.revision,
                 e.milestone,json_extract(e.detail,'$.topic') AS event_topic,a.stage
            FROM submission sub JOIN candidate k USING(world_id,job_id)
@@ -245,7 +252,7 @@ def recent_response(c: DB, ctx: Access, s: Scope, inc: Incoming) -> Row | None:
            LEFT JOIN audience_progress a ON a.world_id=e.world_id AND a.event_id=e.id
                  AND a.audience_id=j.audience_id
            WHERE sub.world_id=? AND sub.contact_id=? AND j.audience_id=? AND b.epoch=?
-             AND d.umo=? AND d.platform=? AND d.adapter=? AND d.bot_account=?
+             AND {_SAME_ORIGIN} AND d.platform=? AND d.adapter=? AND d.bot_account=?
              AND sub.at BETWEEN ? AND ?
            ORDER BY sub.at DESC LIMIT 2""",
         (
@@ -253,6 +260,7 @@ def recent_response(c: DB, ctx: Access, s: Scope, inc: Incoming) -> Row | None:
             s.contact,
             s.audience,
             s.epoch,
+            digest(s.umo),
             s.umo,
             inc.target.platform,
             inc.target.adapter,
@@ -382,14 +390,18 @@ def _boundary(
         return "topic_changed"
     if DECLINE.search(last.text if model else text):
         return "closed"
-    # A phrase like "解决了" may be followed by a new question or a punchline.
-    if model:
-        if CLOSED_END.search(last.text):
-            return "closed"
-    elif CLOSED.search(text):
+    if CLOSED_END.search(last.text):
         return "closed"
-    if not model and ANSWERED.search(text):
-        return "already_answered"
+    # A new public question can ask about a previous answer or solution.
+    # Explicit stop requests, addressed replies and peer chats still win.
+    if not model and not (
+        (called or OPEN_ASK.search(last.text))
+        and re.search(r"[吗呢？?]|(?:什么|怎么|哪[个种些]|几点|如何)", last.text)
+    ):
+        if CLOSED.search(text):
+            return "closed"
+        if ANSWERED.search(text):
+            return "already_answered"
     if not model and (
         any(m.quoted or m.mentions or "@" in m.text for m in msgs)
         or (
@@ -613,7 +625,12 @@ class Air:
 
     def last_recall(self, target: Target, group: str) -> tuple[int, int]:
         """Return the local withdrawal timestamp and arrival sequence for this login."""
-        return self._recalls.get((target.adapter, target.bot_account, group), (0, -1))
+        route = (target.adapter, target.bot_account, group)
+        if route in self._recalls:
+            return self._recalls[route]
+        if isinstance(self.host_history, HostHistory):
+            return self.host_history.group_cutoff(*route), -1
+        return 0, -1
 
     def retract(
         self,
@@ -753,11 +770,7 @@ class Air:
             code, _ = allowed_time(target, at)
             if code != "eligible":
                 return pacing, Decision(code)
-        local = datetime.fromtimestamp(at, zone(ctx.config.timezone)).strftime("%H:%M")
-        sleep, wake = ctx.config.sleep, ctx.config.wake
-        if (sleep < wake and sleep <= local < wake) or (
-            sleep > wake and (local >= sleep or local < wake)
-        ):
+        if rest_until(ctx.config, at):
             return pacing, Decision("rest")
         # Count in the group's day with the stricter member and group ceilings.
         limits = replace(
@@ -845,13 +858,13 @@ class Air:
         """Return the role's submitted speech on the current group binding only."""
         return rows(
             c,
-            """SELECT k.job_id,k.kind,k.generation,k.policy_version,o.changed_at,o.phase,
+            f"""SELECT k.job_id,k.kind,k.generation,k.policy_version,o.changed_at,o.phase,
                sub.at AS submitted_at,sub.responded_at,json_extract(k.details,'$.sent_text') AS text
                FROM submission sub JOIN candidate k USING(world_id,job_id)
                JOIN job j ON j.world_id=sub.world_id AND j.id=sub.job_id
                JOIN outbox o USING(world_id,job_id) JOIN job_binding b USING(world_id,job_id)
                JOIN audience_endpoint d ON d.world_id=j.world_id AND d.audience_id=j.audience_id
-               WHERE j.world_id=? AND j.audience_id=? AND sub.contact_id=? AND b.epoch=? AND d.umo=?
+               WHERE j.world_id=? AND j.audience_id=? AND sub.contact_id=? AND b.epoch=? AND {_SAME_ORIGIN}
                AND sub.at BETWEEN ? AND ? AND k.policy_version=? AND o.phase IN ('submitted','confirmed')
                ORDER BY sub.at DESC,j.id LIMIT 24""",
             (
@@ -859,6 +872,7 @@ class Air:
                 ctx.contact["audience_id"],
                 ctx.contact["id"],
                 epoch,
+                digest(umo),
                 umo,
                 since,
                 until,
@@ -2152,11 +2166,25 @@ class Air:
                 reason=reason,
                 priority=max(-4, min(4, round((weight - 100) / 15))),
             )
-            if opening and opening["job_id"]:
-                c.execute(
-                    "UPDATE candidate SET details=json_set(details,'$.opening_job',?) WHERE world_id=? AND job_id=?",
-                    (opening["job_id"], s.world, jid),
-                )
+            details: Row = {"route_key": digest(s.umo)}
+            if opening:
+                if opening["job_id"]:
+                    details["opening_job"] = opening["job_id"]
+                # A short answer may omit the topic from the role's question.
+                # Carry only configured matches through the delivery gate.
+                exchange = normalize(opening["text"] + " " + answered.text)
+                matched = []
+                for rule in fresh.windows:
+                    for tag in rule.topics:
+                        if mentions_topic(exchange, tag):
+                            matched.append(tag)
+                            break
+                if matched:
+                    details["opening_topics"] = matched
+            c.execute(
+                "UPDATE candidate SET details=json_patch(details,?) WHERE world_id=? AND job_id=?",
+                (pack(details), s.world, jid),
+            )
             return jid, reason
 
         jid, final_reason = await self.db.write(save)

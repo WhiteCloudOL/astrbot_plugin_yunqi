@@ -173,6 +173,10 @@ function eventName(code: string) {
 }
 watch([target, group], () => (preview.value = undefined));
 function open(s: string, b = "") {
+  if (s === "import") {
+    token.value = fileName.value = target.value = group.value = "";
+    preview.value = undefined;
+  }
   name.value = b;
   dialog.value = s;
 }
@@ -187,6 +191,9 @@ function upload(e: Event) {
     file = input.files?.[0];
   input.value = "";
   if (!file) return;
+  // A failed replacement must never leave a previously verified package active.
+  token.value = fileName.value = "";
+  preview.value = undefined;
   const key = snapshot();
   action(async () => {
     if (file.size > 48 * 1024 * 1024)
@@ -196,7 +203,6 @@ function upload(e: Event) {
     if (!result.token) throw new Error(result.message || "上传失败");
     token.value = result.token;
     fileName.value = file.name;
-    preview.value = undefined;
   }, "文件已暂存，尚未导入");
 }
 const stage = computed(() =>
@@ -546,7 +552,8 @@ async function apply() {
       </template>
     </template>
     <template #footer
-      ><UiButton class="secondary" @click="dialog = ''">返回</UiButton
+      ><UiButton class="secondary" :disabled="!!state.busy" @click="dialog = ''"
+        >返回</UiButton
       ><UiButton
         :class="
           ['portable', 'restore'].includes(dialog) ? 'destructive' : 'primary'

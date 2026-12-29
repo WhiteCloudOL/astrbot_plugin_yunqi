@@ -100,7 +100,9 @@ const remove = ref(false);
 function reset(fresh = true) {
   const values = defaults[type];
   d.open(
-    type + "/" + (item?.id || "new"),
+    type +
+      "/" +
+      (item?.id || "new/" + JSON.stringify([date, project, props.entry.kind])),
     {
       ...values,
       ...(item

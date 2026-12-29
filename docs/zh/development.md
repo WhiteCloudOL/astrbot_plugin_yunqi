@@ -184,6 +184,8 @@ Set-Location frontend
 pnpm install --frozen-lockfile
 pnpm format
 pnpm build
+pnpm exec playwright install chromium
+pnpm test
 Set-Location ..
 python -m ruff format --check .
 python -m ruff check .
@@ -191,7 +193,7 @@ python -m pytest -q tests
 python scripts/package.py
 ```
 
-- `pnpm build` 覆盖插件的 `views/dashboard/`。Bridge 联调需要宿主插件页。
+- `pnpm build` 覆盖插件的 `views/dashboard/`。浏览器测试读取该构建目录，用模拟数据检查草稿和保存失败场景。已安装对应版本 Chromium 时可跳过安装步骤。Bridge 联调需要宿主插件页。
 - 打包器向插件同级的 `dist/` 输出安装包、源码包、本地模拟 Git 归档和 SHA-256 清单。每个包严格小于 **16,000,000 字节**。
 - 打包前检查分块、资源和迁移，归档后校验 CRC 和源字节。市场归档使用隔离索引及 `.gitattributes` 模拟。
 - 发布前在临时目录验证安装与卸载，用本地接收器检查防重。默认测试避免真实收件人和计费请求。

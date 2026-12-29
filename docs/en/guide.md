@@ -61,6 +61,8 @@ Existing overrides stay in effect.
 
 Open **设置 → 启用平台 → 选择平台 / 管理**, select bots, then click **保存平台**. The top role menu and **角色 → 平台与人设** also provide shortcuts.
 
+When searching, **全选结果** and **关闭结果** affect only matching bots. Clear the search to review the full list.
+
 - Each adapter instance has a separate ID. Regular personas can use several. A group or account role can use only its bound instance.
 - The conversation’s AstrBot persona determines routing. The dashboard selector changes only the management view. New roles and bots start off.
 - Select offline bots in advance. Sign in before chatting. WebChat is excluded.
@@ -104,7 +106,9 @@ To restore inheritance, reset an option and save. On the floating save bar, choo
 
 Go to **角色 → 日程与兴趣**, choose a date and select **生成日程** or **重新生成**. Under **生成设置**, choose **舒缓** (relaxed), **均衡** (balanced) or **充实** (full).
 
-When enabled, planning runs at midnight in the role’s time zone. A late start covers the remaining waking hours. Regeneration preserves appointments, edited or locked plans and activities already under way.
+When enabled, planning runs at midnight in the role’s time zone. A late start covers the remaining waking hours.
+
+Regeneration only replaces unedited, unlocked automatic plans that have yet to start. It keeps activities referenced by approved or scheduled drafts. It also keeps activities linked to pending contact plans and their prerequisites until the contact plans expire or are cancelled.
 
 Open **任务** to check the outcome. An automatic diary entry shows **已跳过** (skipped) with a reason if there is nothing to record or an entry already exists. If available intervals cannot meet the required coverage or model attempts end in invalid output, automatic planning preserves the existing schedule and stops for that day. You can adjust the density, fixed activities or model and run it manually.
 
@@ -122,6 +126,8 @@ Filter **用户与群聊** by platform or type. Each private chat and group memb
 - **Group** · Select **关闭** (off), **仅观察** (observe), **规则接话** (rules) or **模型读空气** (model). Model levels are **克制**, **自然** and **活跃**.
 - **Starting a topic** · Use **群聊主动消息** separately. Starting conversations and replying have separate daily limits.
 - **Messages and speech** · Open **会话操作 → 消息设置 / 语音设置** for a single conversation. Global settings are under **设置 → 消息 / 语音**.
+
+Select several contacts and choose **批量调整 → 预览变更** to compare each value and its expiry. A temporary denial becoming permanent appears as a change. Editing the daily limit or quiet hours preserves the expiry of an active contact policy. If it has already expired, only the edited fields take effect.
 
 The model considers quotes, mentions and speakers. Each group runs one decision at a time. New turns supersede stale results.
 
@@ -156,6 +162,8 @@ You can pause all outbound contact, a platform or a conversation. When a parent 
 2. Click **下一步 → 保存安排**. Use the pending notice on the profile to edit the plan in place.
 3. Open **待发队列与历史**. Filter by **待发送** (pending), **已发送** (sent) or **已结束** (closed). Check **处理轨迹** for progress and **决定记录** for the reason.
 4. Edit the window and click **保存修改**. Administrator-created plans also allow changes to wording. Submitted and closed plans cannot be rewritten.
+
+Close the new plan drawer or press `Esc` to resume later from the same shortcut. Choose **取消** to discard it. The open dashboard also retains pending edits to queued plans, primary user preferences and daily limits across tabs. Save before refreshing or closing the dashboard.
 
 **Example.** To show 阿澈 a finished bowl tonight, check the bot and private chat allow outreach. Choose **约定兑现** with a 19:40–20:30 window. Contact limits and quiet hours still apply.
 
@@ -193,6 +201,8 @@ In **模型与用量**, set a default text provider and a background provider un
 
 Check **用量统计** for failed tasks. Yunqi validates fields and references locally and gives the model a correction specific to the error if another attempt is allowed. Repeating the same invalid answer ends that model’s attempts early. A configured fallback can still run. Each actual request counts toward usage.
 
+**请求记录** includes pending and released reservations. Cache and latency statistics exclude both. A zero cache hit requires evidence from the provider.
+
 For custom group decision prompts, ask the model to copy one ID from `rules.reply_refs` into `ref`. Names, accounts and message text are unreliable identifiers. When people are talking to each other, the topic is closed or the audience is unclear, the role can stay quiet.
 
 Use **平台与会话模型 → 会话** to change one conversation. For example, choose a group and open **主动消息** to select separate models for deciding whether to speak and composing the reply. Models and prompts use the conversation override first, then the bot instance, then installation defaults. An individual group member can also inherit the group's settings. Background tasks without a destination use the only enabled bot instance or, when ambiguous, installation defaults.
@@ -221,6 +231,8 @@ Supported versions can sync activities, works and facts linked to journals. Priv
 
 A verified OneBot withdrawal stops affected pending learning and removes traceable automatic suggestions. Reviewed terms remain. Sent messages and requests already submitted to a provider cannot be recalled.
 
+Yunqi keeps one withdrawal timestamp per conversation and group, plus fingerprints of the last 2,048 withdrawn messages. This record contains no message text. After a restart, quote checks still apply. When filling in host history after a withdrawal, Yunqi only uses entries verified to be newer.
+
 ## Artwork and QQ Space
 
 Open **设置 → 绘图服务**. The search field jumps directly to settings across all three tabs.
@@ -241,6 +253,8 @@ QQ Space requires AiocqHttp (OneBot v11) and SnowLuma 2.x with the matching exte
 4. Choose **保存草稿 → 审核 → 排期发布**. Editing text or artwork requires a new review. Uncertain submissions are never replayed automatically.
 
 Timed posts and polling start off. Each enabled day reserves one slot in the role’s time zone. Friday 23:00 to Saturday 01:00 counts toward Friday. Polling defaults to 30 minutes and reads the first five eligible posts per source.
+
+Timed posts retry confirmed failures within the scheduled window. An activity post created while the publishing account is offline stays in **创作空间** for manual scheduling. If a submission has no receipt, check the platform before sending it again.
 
 Reading can continue with publishing off. Comments require publishing to be enabled. Model-assisted interaction sends relevant public text to the provider. Comments and replies share a default cap of five per role per day. See [QQ Space details](../zh/space.md).
 

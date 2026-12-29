@@ -98,11 +98,15 @@ class Vision:
                     images.extend(r for r in (p.chain or []) if isinstance(r, Image))
         if not images:
             return None
-        spec = await self.providers.select(ctx.config, "vision", s.umo)
         stamp = self._revision
+        spec = await self.providers.select(ctx.config, "vision", s.umo)
+        if stamp != self._revision:
+            return None
         async with asyncio.timeout(18), self._gate:
             refs = {}
             for img in images[:3]:
+                if stamp != self._revision:
+                    return None
                 src = img.url or img.file or img.path
                 if not src:
                     continue
@@ -165,7 +169,8 @@ class Vision:
                     self.cache.move_to_end(key)
                     return cached
             if active := self._pending.get(key):
-                return await asyncio.shield(active)
+                result = await asyncio.shield(active)
+                return result if stamp == self._revision else None
             shared = asyncio.get_running_loop().create_future()
             self._pending[key] = shared
             report = {}

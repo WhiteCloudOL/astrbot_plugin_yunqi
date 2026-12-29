@@ -26,10 +26,17 @@ from ..services.bindings import binding
 from ..services.model_scope import KINDS, SLOTS, cascade, generation_version
 from ..services.prompts import OUTPUT_CORRECTIONS, Prompts, estimate
 from ..services.semantic_output import SemanticOutput
+from ..storage import settle_io
 from ..storage.database import DB, Database, value
 
 BREEZE = "astrbot_plugin_breezetts"
 BREEZE_MODEL = "plugin://astrbot_plugin_breezetts"
+
+
+async def _end_attempt(error: Exception, *_args: Any, **_kwargs: Any) -> None:
+    # The host's chat recovery loop can drop the only user message or retry
+    # an unsupported tool ten times. This copy has no disposable chat history.
+    raise error
 
 
 def _background_client(provider: Any, slot: str) -> Any:
@@ -75,6 +82,33 @@ def _background_client(provider: Any, slot: str) -> Any:
         "custom_extra_body": {**extra, "thinking": {"type": "disabled"}},
     }
     return client
+
+
+def _structured_client(
+    provider: Any, slot: str, *, direct: bool, output: int
+) -> tuple[Any, bool]:
+    """Isolate a single structured attempt from the host's chat recovery loop."""
+    client = _background_client(provider, slot) if direct else None
+    optimized = client is not None
+    raw = getattr(provider, "provider_config", None)
+    if (
+        isinstance(raw, dict)
+        and raw.get("type") == "openai_chat_completion"
+        and callable(getattr(provider, "_handle_api_error", None))
+        and callable(getattr(getattr(provider, "client", None), "with_options", None))
+    ):
+        if client is None:
+            client = copy.copy(provider)
+        if client is provider:
+            raise RuntimeError("Provider cannot isolate structured requests")
+        client.client = provider.client.with_options(max_retries=0)
+        client._handle_api_error = _end_attempt
+        # Only direct extraction has no reasoning budget. Explicit caps win.
+        if optimized:
+            extra = client.provider_config["custom_extra_body"]
+            if not {"max_tokens", "max_completion_tokens"}.intersection(extra):
+                extra["max_tokens"] = output
+    return client, optimized
 
 
 def breeze_api(context: Any) -> Any:
@@ -431,7 +465,8 @@ class Providers:
         if self.guard():
             raise Problem("云栖运行设置已禁止额外模型调用。", 403)
         limit = self._limits.setdefault(call.provider, asyncio.Semaphore(2))
-        async with self._pool, limit:
+        # Waiters for a saturated provider must not occupy slots for other models.
+        async with limit, self._pool:
             if self.guard():
                 raise Problem("额外模型调用已暂停。", 403)
             loop = asyncio.get_running_loop()
@@ -453,11 +488,15 @@ class Providers:
                 # The SQL lane drains its transaction before propagating cancellation.
                 # No provider was called yet, so an accepted hold can be released.
                 if ident:
-                    await self.db.write(
-                        lambda c: (
-                            usage.settle(c, ident, None, 0, "cancelled", release=True)
-                            if value(c, "SELECT 1 FROM usage_request WHERE id=?", (ident,))
-                            else None
+                    await settle_io(
+                        self.db.write(
+                            lambda c: (
+                                usage.settle(c, ident, None, 0, "cancelled", release=True)
+                                if value(
+                                    c, "SELECT 1 FROM usage_request WHERE id=?", (ident,)
+                                )
+                                else None
+                            )
                         )
                     )
                 raise
@@ -467,10 +506,37 @@ class Providers:
             until = loop.time() + deadline
             if budget_until is not None:
                 until = min(until, budget_until)
+            if self.guard() or loop.time() >= until:
+                expired = loop.time() >= until
+                await settle_io(
+                    self.db.write(
+                        lambda c: usage.settle(
+                            c,
+                            ident,
+                            None,
+                            0,
+                            "timeout" if expired else "cancelled",
+                            release=True,
+                        )
+                    )
+                )
+                if expired:
+                    raise clean_output.ModelFailure("timeout")
+                raise Problem("额外模型调用已暂停。", 403)
             attempt = asyncio.timeout_at(until)
+            owner = asyncio.current_task()
+            cancelling = owner.cancelling() if owner else 0
             try:
                 async with attempt:
-                    response = await operation()
+                    try:
+                        response = await operation()
+                    finally:
+                        # A provider may swallow cancellation or wrap it in a
+                        # transport error. Never turn a revoked call into a reply.
+                        if owner and owner.cancelling() > cancelling:
+                            raise asyncio.CancelledError
+                    if attempt.expired() or loop.time() >= until:
+                        raise TimeoutError
                 result = measure(response)
                 if validate:
                     validate(response)
@@ -483,7 +549,11 @@ class Providers:
             except Problem as exc:
                 error = clean_output.diagnose(exc)
                 clean_output.report(error)
-                if error.startswith("http_") or error in ("reasoning_blocked", "timeout"):
+                if error.startswith("http_") or error in (
+                    "reasoning_blocked",
+                    "timeout",
+                    "context_limit",
+                ):
                     raise clean_output.ModelFailure(error) from None
                 raise
             except Exception as exc:
@@ -509,8 +579,10 @@ class Providers:
                         duration,
                         count,
                     )
-                await self.db.write(
-                    lambda c: usage.settle(c, ident, result, duration, error)
+                # The SQL lane shields submitted work, but a busy database can
+                # still be waiting for admission when the caller disconnects.
+                await settle_io(
+                    self.db.write(lambda c: usage.settle(c, ident, result, duration, error))
                 )
 
     async def run(
@@ -650,9 +722,10 @@ class Providers:
 
             route_key = (spec["id"], spec["model"])
             optimized = False
+            option_rejected = False
 
             async def invoke():
-                nonlocal optimized
+                nonlocal optimized, option_rejected
                 options = dict(
                     system_prompt=request.fixed,
                     prompt=request.dynamic,
@@ -660,18 +733,33 @@ class Providers:
                     request_max_retries=1,
                     max_tokens=call.output,
                 )
-                if (
-                    slot == "expression"
-                    and self.prompts.uses_default(request)
-                    and route_key not in self._native_only
-                    and hasattr(self.context, "get_provider_by_id")
-                ):
-                    client = _background_client(
-                        self.context.get_provider_by_id(spec["id"]), slot
+                if hasattr(self.context, "get_provider_by_id"):
+                    provider = self.context.get_provider_by_id(spec["id"])
+                    client, optimized = _structured_client(
+                        provider,
+                        slot,
+                        direct=(
+                            slot == "expression"
+                            and self.prompts.uses_default(request)
+                            and route_key not in self._native_only
+                        ),
+                        output=call.output,
                     )
                     if client is not None:
-                        optimized = True
-                        return await client.text_chat(**options)
+                        try:
+                            return await client.text_chat(**options)
+                        except Exception as exc:
+                            # A generic 400 can be unrelated to our optional fields.
+                            option_rejected = optimized and bool(
+                                re.search(
+                                    r"\b(?:thinking|reasoning|enable_thinking|max_tokens|max_completion_tokens)\b"
+                                    r"|(?:unsupported|unknown|unrecognized) (?:parameter|field|argument)\b"
+                                    r"|不支持.{0,8}(?:思考|推理|参数)",
+                                    str(exc)[:4096],
+                                    re.I,
+                                )
+                            )
+                            raise
                 return await self.context.llm_generate(
                     chat_provider_id=spec["id"], **options
                 )
@@ -701,15 +789,18 @@ class Providers:
                     )
                     raise error from None
 
-                if getattr(resp, "role", "assistant") == "err":
+                role = getattr(resp, "role", "assistant")
+                if role == "err":
                     raise clean_output.ModelFailure(clean_output.diagnose(text or ""))
-                if getattr(resp, "tools_call_name", None):
+                if role != "assistant" or getattr(resp, "tools_call_name", None):
                     reject("tool")
                 try:
                     content = parse(
                         slot, clean_output.checked_text(text), data, report=report
                     )
-                except clean_output.ModelFailure:
+                except clean_output.ModelFailure as exc:
+                    if exc.reason == "empty":
+                        reject("blank", "empty")
                     raise
                 except OutputProblem as exc:
                     reject(exc.issue)
@@ -766,10 +857,10 @@ class Providers:
             except clean_output.ModelFailure as exc:
                 # Some gateways expose the model but reject the optional flag.
                 # Use the existing retry budget and meter each physical call.
-                if optimized and exc.reason in (
-                    "http_400",
-                    "http_422",
-                    "reasoning_blocked",
+                if optimized and (
+                    exc.reason == "reasoning_blocked"
+                    or option_rejected
+                    and exc.reason in ("http_400", "http_422")
                 ):
                     self._native_only.add(route_key)
                     exc.retryable = True
@@ -779,15 +870,21 @@ class Providers:
         pinned = bool(
             provider_id and not trial and slot in ("persona_profile", "persona_books")
         )
-        return await self.request(
-            cfg,
-            policy_slot if trial and policy_slot else slot,
-            attempt,
-            umo=umo,
-            override=provider_id if trial or pinned else "",
-            pinned=pinned,
-            report=report,
-        )
+        # Include provider resolution, queueing, backoff and fallback in the
+        # same budget, even for callers without their own timeout context.
+        try:
+            async with asyncio.timeout_at(budget_until):
+                return await self.request(
+                    cfg,
+                    policy_slot if trial and policy_slot else slot,
+                    attempt,
+                    umo=umo,
+                    override=provider_id if trial or pinned else "",
+                    pinned=pinned,
+                    report=report,
+                )
+        except TimeoutError:
+            raise clean_output.ModelFailure("timeout") from None
 
     async def semantic(
         self,

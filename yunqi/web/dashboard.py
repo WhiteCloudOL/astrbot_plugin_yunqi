@@ -8,8 +8,6 @@ import re
 import sqlite3
 import zipfile
 from collections import OrderedDict
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any
@@ -22,7 +20,7 @@ from .. import PLUGIN
 from ..domain.core import Conflict, Problem, Row, clock, uid
 from ..domain.policy import settings
 from ..services import bindings, media, usage
-from ..storage import portable
+from ..storage import portable, settle_io
 from ..storage.database import DB, audit, need
 from . import control
 from . import forms as f
@@ -173,25 +171,6 @@ class Dashboard:
             raise Problem("文件无内容或超过大小限制。", 413)
         return raw
 
-    @asynccontextmanager
-    async def _staging(self, rt: Any) -> AsyncIterator[set[str]]:
-        # Workers add addresses as each file is replaced, even on partial failures.
-        staged: set[str] = set()
-        try:
-            yield staged
-        except BaseException:
-            if staged:
-                # Retirement checks for live references across all worlds first.
-                await rt.files.settle(
-                    rt.db.write(
-                        lambda c: c.executemany(
-                            "INSERT OR IGNORE INTO pending_file VALUES(?)",
-                            [(key,) for key in staged],
-                        )
-                    )
-                )
-            raise
-
     async def _discard(self, rt: Any, path: Path) -> None:
         try:
             await rt.files.run(lambda: path.unlink(missing_ok=True))
@@ -206,7 +185,7 @@ class Dashboard:
             rt = self.owner.runtime
             await rt.db.read(lambda c: bindings.binding(c, world, int(epoch)))
             raw = await self._body(media.LIMIT)
-            async with rt.files.assets, self._staging(rt) as staged:
+            async with rt.files.assets, rt.files.staging(rt.db) as staged:
                 info = await rt.files.run(
                     lambda: media.store_image(rt.root, raw, staged=staged)
                 )
@@ -296,7 +275,7 @@ class Dashboard:
             return result
 
         require_ticket()
-        async with self._staging(rt) as staged:
+        async with rt.files.staging(rt.db) as staged:
             images = content.pop("images")
             if images:
                 install = partial(
@@ -308,7 +287,7 @@ class Dashboard:
                     content["files"][key] = await rt.files.run(install, raw)
                 await rt.identity.require_selected(t, p.group)
                 require_ticket()
-            return await rt.files.settle(commit(staged))
+            return await settle_io(commit(staged))
 
     async def _export(self, env: f.Envelope) -> Row:
         rt = self.owner.runtime
@@ -392,7 +371,7 @@ class Dashboard:
                 await rt.files.run(portable.read, rt.root, token)
             if self.owner.runtime is not rt:
                 raise Conflict("数据已恢复，请刷新页面。")
-            await rt.files.settle(finalize())
+            await settle_io(finalize())
         except BaseException:
             if token not in self._pending:
                 await self._discard(rt, path)

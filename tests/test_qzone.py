@@ -16,10 +16,10 @@ from PIL import Image
 from yunqi.adapters.images import Files, Images, ImageSettings
 from yunqi.adapters.publishing import Publisher
 from yunqi.domain import layers
-from yunqi.domain.core import Incoming, Target, clock, pack, uid, unpack, zone
+from yunqi.domain.core import Incoming, Problem, Target, clock, pack, uid, unpack, zone
 from yunqi.domain.scopes import platform_key
 from yunqi.jobs import background, space_comments
-from yunqi.services import bindings, media, people, space
+from yunqi.services import bindings, creative, life, media, people, space
 from yunqi.services.clean_output import ModelFailure
 from yunqi.storage.database import Database, migrate, one, value
 
@@ -32,6 +32,7 @@ class Peer:
         self.account = target.bot_account
         self.posts = []
         self.timeout = False
+        self.disconnected = False
         self.selections = {}
         self.login_checks = 0
         self.accounts = {target.adapter: (self, target.bot_account)}
@@ -60,12 +61,65 @@ class Peer:
             return {"user_id": int(self.account), "nickname": "Cloud"}
         assert action == "send_qzone_msg"
         self.posts.append(params)
+        if self.disconnected:
+            raise asyncio.CancelledError
         if self.timeout:
             raise TimeoutError
         return {"tid": "0123456789abcdef01234567", "time": clock()}
 
 
-def test_publication_requires_reviewed_sources_and_an_exact_login(tmp_path):
+@pytest.mark.asyncio
+async def test_space_request_accepts_the_actual_member_route_only(tmp_path):
+    """An isolated group does not share the first speaker's host route."""
+    peer = SpacePeer()
+    db = Database(tmp_path)
+    await db.open()
+    try:
+
+        def setup(c):
+            world = peer.setup(c)
+            c.execute(
+                """UPDATE world_settings SET settings=json_set(settings,
+                    '$.creative.requested_space',json('true')) WHERE world_id=?""",
+                (world,),
+            )
+            for user in ("a", "b"):
+                scope = people.ingest(
+                    c,
+                    Incoming(
+                        peer.target,
+                        f"instance:GroupMessage:{user}_g",
+                        user,
+                        "访客",
+                        "g",
+                        "手作社",
+                        uid(),
+                        peer.at,
+                        "请发一条动态",
+                    ),
+                )
+            people.consent(c, world, scope.subject, "publish", True, peer.at)
+            return scope
+
+        scope = await db.write(setup)
+        rt = peer.runtime(db)
+        with pytest.raises(Problem, match="OneBot"):
+            await creative.request(
+                rt, replace(scope, umo="instance:GroupMessage:other"), "空间", "杯子画好了"
+            )
+        result = await creative.request(rt, scope, "空间", "杯子画好了")
+        assert "已加入空间发布队列" in result
+        assert (
+            await db.read(lambda c: value(c, "SELECT contact_id FROM creative_post"))
+            == scope.subject
+        )
+        assert peer.posts == []
+    finally:
+        await db.close()
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_publication_requires_reviewed_sources_and_an_exact_login(tmp_path, disconnected):
     """Two image sources travel in one post, independently of proactive chat. A changed work or login cancels delivery."""
     target = Target("source", "aiocqhttp", "instance", "10001", "stable", "云")
     peer = Peer(target)
@@ -181,6 +235,7 @@ def test_publication_requires_reviewed_sources_and_an_exact_login(tmp_path):
                 ]
             assert len(peer.posts) == 3
             jid = await schedule("private")
+            peer.disconnected = disconnected
             peer.timeout = True
             await publisher.due()
             await publisher.due()
@@ -397,6 +452,121 @@ def test_space_schedule_and_scan_follow_selected_platform(tmp_path):
         assert not value(c, "SELECT 1 FROM space_scan")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption", ["scan", "cancel_timed", "cancel_event", "offline_event"]
+)
+async def test_post_handoff_observes_cancellation_and_survives_an_intervening_scan(
+    tmp_path, monkeypatch, interruption
+):
+    """Rescans and task cancellations may race either side of draft approval."""
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        now = peer.at = int(
+            datetime(2026, 12, 21, 12, tzinfo=zone("Asia/Shanghai")).timestamp()
+        )
+        for module in (background, creative):
+            monkeypatch.setattr(module, "clock", lambda: now)
+        monkeypatch.setattr(space, "randbelow", lambda _: 0)
+
+        def claim(c):
+            w = peer.setup(c)
+            if interruption in ("cancel_event", "offline_event"):
+                c.execute("""UPDATE world_settings SET settings=json_set(settings,'$.creative.auto_space',json('true'),
+                    '$.creative.space_timed',json('false'))""")
+                event = life.event(
+                    c,
+                    w,
+                    life.Event(
+                        title="绘画",
+                        visibility="public",
+                        status="finished",
+                        start=now - 900,
+                        end=now,
+                    ),
+                    now,
+                )
+                background.offer_space(c, w, 1, event, now)
+            else:
+                space.tick(c, now)
+            c.execute("UPDATE background_task SET state='running',revision=revision+1")
+            return one(c, "SELECT * FROM background_task")
+
+        task = await db.write(claim)
+        assert task and task["kind"] == "moment"
+        schedule = creative.schedule
+
+        async def interleave(*args, **kwargs):
+            if interruption == "scan":
+                await db.write(lambda c: space.tick(c, now))
+            return await schedule(*args, **kwargs)
+
+        async def verify(*args):
+            if interruption == "offline_event":
+                return False
+            if interruption != "scan":
+                await db.write(
+                    lambda c: background.cancel(
+                        c, task["world_id"], task["id"], task["revision"], now
+                    )
+                )
+            return True
+
+        monkeypatch.setattr(creative, "schedule", interleave)
+        monkeypatch.setattr(rt.publisher, "can_schedule", verify)
+        await background.Work(rt)._perform(task)
+        await db.write(lambda c: space.tick(c, now + 1))
+        await db.write(lambda c: space.tick(c, now + 301))
+        draft = await db.read(lambda c: one(c, "SELECT * FROM draft"))
+        assert len(peer.generated) == 1
+        if interruption == "scan":
+            assert draft["state"] == "scheduled"
+        elif interruption == "offline_event":
+            assert draft["state"] == "approved"
+            assert "未排期" in await db.read(
+                lambda c: value(c, "SELECT reason FROM background_task")
+            )
+        else:
+            assert draft["state"] not in ("scheduled", "publishing", "published")
+            assert not await db.read(
+                lambda c: value(c, "SELECT 1 FROM space_slot WHERE state='running'")
+            )
+    finally:
+        await db.close()
+
+
+def test_timed_post_cannot_duplicate_a_late_event_cover(tmp_path, monkeypatch):
+    """An event image may finish after a timed publication has selected its fact."""
+    with closing(migrate(tmp_path / "queue.sqlite")) as c:
+        peer = SpacePeer()
+        now = peer.at = int(
+            datetime(2026, 12, 21, 12, tzinfo=zone("Asia/Shanghai")).timestamp()
+        )
+        w = peer.setup(c)
+        c.execute("""UPDATE world_settings SET settings=json_set(settings,
+            '$.creative.auto_space',json('true'),'$.creative.space_daily',3)""")
+        event = life.event(
+            c,
+            w,
+            life.Event(
+                title="绘画",
+                visibility="public",
+                status="finished",
+                start=now - 900,
+                end=now,
+            ),
+            now,
+        )
+        monkeypatch.setattr(space, "randbelow", lambda _: 0)
+        space.tick(c, now)
+        assert value(c, "SELECT event_id FROM space_slot") == event
+        background.offer_space(c, w, 1, event, now)
+        assert value(c, "SELECT count(*) FROM background_task WHERE kind='moment'") == 1
+
+
 def test_timed_space_reserves_once_and_retries_the_same_draft(tmp_path, monkeypatch):
     """Catch rerolls after restart, missed text fallback and repeated generation on retry."""
 
@@ -522,6 +692,49 @@ def test_timed_draft_does_not_restart_exhausted_format_attempts(
             await db.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_space_poll_survives_cancelled_ack_without_repeating_reply(
+    tmp_path, monkeypatch
+):
+    """A remote cancellation leaves one uncertain reply and the next scan operational."""
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        action = peer.call_action
+
+        async def interrupted(name, **params):
+            result = await action(name, **params)
+            if name == "comment_qzone" and len(peer.comments) == 1:
+                raise asyncio.CancelledError
+            return result
+
+        monkeypatch.setattr(peer, "call_action", interrupted)
+        await db.write(peer.setup)
+        await space_comments.poll(rt)
+        for _ in range(2):
+            await db.write(
+                lambda c: (
+                    c.execute(
+                        "UPDATE space_scan SET next_at=0,since=?", (peer.at - 10,)
+                    ).rowcount
+                )
+            )
+            await space_comments.poll(rt)
+        assert len(peer.comments) == len({item["tid"] for item in peer.comments}) == 2
+        assert (
+            await db.read(
+                lambda c: value(
+                    c, "SELECT count(*) FROM space_interaction WHERE state='unknown'"
+                )
+            )
+            == 1
+        )
+    finally:
+        await db.close()
 
 
 def test_space_poll_routes_nested_replies_and_deduplicates_sources(tmp_path):

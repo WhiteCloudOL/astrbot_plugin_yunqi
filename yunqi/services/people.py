@@ -73,8 +73,8 @@ def _touch(
             return t
         c.execute(
             """UPDATE contact SET seen_at=max(seen_at,?),last_in=max(last_in,?),generation=generation+1,
-            name=CASE WHEN ?='' THEN name ELSE ? END,hidden=0 WHERE world_id=? AND id=?""",
-            (at, at, name, name, w, ident),
+            name=CASE WHEN ?<last_in OR ?='' THEN name ELSE ? END,hidden=0 WHERE world_id=? AND id=?""",
+            (at, at, at, name, name, w, ident),
         )
     return need(c, "SELECT * FROM contact WHERE world_id=? AND id=?", (w, ident))
 
@@ -238,13 +238,16 @@ def ingest(
         group = _touch(c, w, aid, None, inc.group_name, inc.at)
         if group["hidden"]:
             return None
+    # Persona resolution can finish out of order. A late message is still
+    # evidence, but cannot replace a newer display name or administrator flag.
+    latest = not former or inc.at >= former["last_in"]
     c.execute(
         """INSERT INTO membership VALUES(?,?,?,?,1) ON CONFLICT(world_id,audience_id,person_id) DO UPDATE SET
-       local_name=excluded.local_name,active=1""",
-        (w, aid, pid, inc.name),
+       local_name=CASE WHEN ? AND excluded.local_name<>'' THEN excluded.local_name ELSE local_name END,active=1""",
+        (w, aid, pid, inc.name, latest),
     )
     t = _touch(c, w, aid, pid, inc.name, inc.at, reopen=restore)
-    if inc.host_admin is not None:
+    if inc.host_admin is not None and latest:
         # Pin the member's actual origin even in a session-isolated group.
         prior = one(
             c, "SELECT * FROM primary_host WHERE world_id=? AND contact_id=?", (w, t["id"])
@@ -335,10 +338,15 @@ def attach(c: DB, recent: list[tuple[Target, str, str, str, int]], tz: str) -> i
         ):
             continue
         w = b["world_id"]
+        # Switching off per-member group sessions changes the origin string
+        # without changing the group or its existing contact policy.
         if value(
             c,
-            "SELECT 1 FROM audience_endpoint WHERE world_id=? AND platform=? AND adapter=? AND bot_account=? AND umo=?",
-            (w, *endpoint, umo),
+            """SELECT 1 FROM audience_endpoint d JOIN audience a
+               ON a.world_id=d.world_id AND a.id=d.audience_id
+               WHERE d.world_id=? AND d.platform=? AND d.adapter=? AND d.bot_account=?
+               AND (d.umo=? OR (?<>'' AND a.group_id=?)) LIMIT 1""",
+            (w, *endpoint, umo, group, group),
         ):
             continue
         _, cfg = settings(c, w, adapter=target.adapter)
@@ -1155,12 +1163,20 @@ def consent(
             key,
         )
     else:
+        if purpose == "all":
+            # Preserve independent refusals and their original expiry. Only
+            # the record switch itself is explicitly restored by the user.
+            c.execute(
+                """DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ?
+                   AND (action='record' OR effect='allow' OR expires_at<=?)""",
+                (*key, now),
+            )
+        else:
+            c.execute(
+                "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ? AND action=?",
+                (*key, purpose),
+            )
         for action in ACTIONS if purpose == "all" else (purpose,):
-            if purpose != "all" or not allowed:
-                c.execute(
-                    "DELETE FROM policy WHERE world_id=? AND audience_id=? AND person_id IS ? AND action=?",
-                    (*key, action),
-                )
             c.execute(
                 "INSERT OR IGNORE INTO policy VALUES(?,?,?,?,?,?,?,1)",
                 (

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+from copy import copy
 from dataclasses import replace
 from typing import Any
 
@@ -24,7 +25,7 @@ from ..domain.core import (
     unpack,
 )
 from ..domain.decisions import forbidden, job_row
-from ..domain.policy import access
+from ..domain.policy import Access, access
 from ..runtime import INTAKE, TURN, Runtime
 from ..services import bindings, conversation, media, usage
 from ..services.air import SENSITIVE, SERIOUS
@@ -245,11 +246,21 @@ async def attach_group_identity(rt: Runtime, event: Any, req: Any) -> None:
                     target = await rt.db.read(permitted)
                 except Problem:
                     target = None
+                # OneBot sends a recall under the author's isolated origin,
+                # not the member currently quoting that message.
+                origins = {s.umo}
+                if event.get_extra("_session_isolated"):
+                    origins.add(
+                        f"{identity['platform_instance']}:GroupMessage:{author}_{s.group}"
+                    )
                 if (
                     not target
                     or not rt.identity.current(target)
-                    or digest(target.adapter, bot, s.umo, author, str(quoted.id))
-                    in rt.recalled
+                    or any(
+                        digest(target.adapter, bot, origin, author, str(quoted.id))
+                        in rt.recalled
+                        for origin in origins
+                    )
                 ):
                     body = ""
                 elif rt.air.last_recall(target, s.group)[0]:
@@ -357,6 +368,34 @@ async def coalesce(rt: Runtime, event: Any) -> None:
         event.set_extra(FRAGMENTS, earlier)
 
 
+def scope_tools(req: Any, ctx: Access | None = None) -> None:
+    """Advertise only supported creative actions in this host request.
+
+    Args:
+        req: Host request whose tool list may be shared with another session.
+        ctx: Verified conversation settings, or None outside Yunqi's scope.
+    """
+    tools = getattr(req, "func_tool", None)
+    original = getattr(tools, "tools", None)
+    if not original:
+        return
+    disabled = {"yunqi_draw", "yunqi_publish_space"}
+    if ctx:
+        policy = ctx.config.creative
+        if policy.requested_draw and ctx.allows("record") and ctx.allows("reference"):
+            disabled.remove("yunqi_draw")
+        if (
+            policy.requested_space
+            and ctx.contact["platform"] == "aiocqhttp"
+            and ctx.allows("publish")
+        ):
+            disabled.remove("yunqi_publish_space")
+    if disabled and any(getattr(t, "name", "") in disabled for t in original):
+        scoped = copy(tools)
+        scoped.tools = [t for t in original if getattr(t, "name", "") not in disabled]
+        req.func_tool = scoped
+
+
 async def request(rt: Runtime, event: Any, req: Any) -> None:
     """Join a bounded intake pass without blocking chat on optional background tasks."""
     future = event.get_extra(INTAKE)
@@ -412,6 +451,7 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
         return
     # Claim the intake before any slow work, including concurrent hook re-entry.
     event.set_extra(CLAIM, True)
+    scope_tools(req, ctx)
     existing = [req.system_prompt] if req.system_prompt else []
     for item in req.extra_user_content_parts or ():
         if isinstance(item, dict):
@@ -586,7 +626,7 @@ async def request(rt: Runtime, event: Any, req: Any) -> None:
             await presentation.discard(rt, event)
             return
     if block:
-        # Copy the outer list only. Keep the original prompt, tools, history
+        # Copy the outer list only. Keep the original prompt, history
         # and every other plugin's part in their original order.
         req.extra_user_content_parts = [
             *(req.extra_user_content_parts or ()),
@@ -666,12 +706,19 @@ async def response(rt: Runtime, event: Any, resp: Any) -> None:
         if isinstance(raw, dict)
         else getattr(raw, "id", None) or getattr(raw, "response_id", None)
     )
-    request_id = getattr(resp, "id", None) or native_id
+    request_id = native_id or getattr(resp, "id", None)
     key = digest("reply", str(request_id)) if request_id else digest("object", id(resp))
     if key in turn.response_ids:
         return
-    observed = usage.normalize_usage(resp).complete(turn.host_usage.get("chunk"))
+    # A provider retry may follow a partial stream within the same turn.
+    # Equal token counts alone do not establish that the snapshots match.
+    stream_key = key if request_id else ""
+    previous = (
+        turn.host_usage.get("chunk") if turn.host_usage.get("id") == stream_key else None
+    )
+    observed = usage.normalize_usage(resp).complete(previous)
     if getattr(resp, "is_chunk", False):
+        turn.host_usage["id"] = stream_key
         turn.host_usage["chunk"] = observed
         return
     turn.host_usage.clear()
@@ -790,7 +837,7 @@ async def after_sent(rt: Runtime, event: Any) -> None:
         return
     turn.handled = True
     if partial := turn.host_usage.pop("chunk", None):
-        await _observed(rt, turn, "stream", partial)
+        await _observed(rt, turn, turn.host_usage.pop("id", "") or "stream", partial)
     image = any(isinstance(x, Image) and str(id(x)) == turn.proof for x in body)
     plain = "".join(x.text for x in body if isinstance(x, Plain))
     cfg = rt.context.get_config(turn.scope.umo)

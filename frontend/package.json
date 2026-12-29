@@ -10,7 +10,8 @@
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
     "build": "pnpm typecheck && vite build",
-    "format": "prettier --write src *.ts *.html package.json tsconfig.json"
+    "test": "playwright test",
+    "format": "prettier --write src tests *.ts *.html package.json tsconfig.json"
   },
   "dependencies": {
     "@lucide/vue": "1.92.0",

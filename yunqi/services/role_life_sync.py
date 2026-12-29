@@ -9,6 +9,8 @@ from ..domain.policy import settings
 from ..storage.database import DB, one, rows, value
 from .air import SENSITIVE
 
+_NO_RETRY = 253402300799  # End of year 9999 in Unix seconds.
+
 
 def enabled(c: DB) -> bool:
     """Read the current installation permission, including older preferences."""
@@ -187,6 +189,14 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
     if not item:
         return None
     key = (item["world_id"], item["kind"], item["local_id"])
+    if item["state"] == "revoked":
+        # Contract v1 keeps a permanent tombstone, even after a local edit.
+        # Move it beyond the due queue instead of retrying it on every scan.
+        c.execute(
+            "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+            (_NO_RETRY, *key),
+        )
+        return {"skip": True}
     w = key[0]
     # Time passing does not fire the SQLite triggers for edits. Wake up when
     # a future diary becomes eligible or an already shared one expires.
@@ -203,22 +213,11 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
     b = one(c, "SELECT * FROM instance_binding WHERE world_id=?", (w,))
     role = None
     payload = None
-    if b and b["state"] == "active":
-        target = Target.from_row(b)
-        person = identity.personas.get(target.persona_name)
-        if (
-            not identity.inventoried
-            or identity.source != target.host_key
-            or not person
-            or not person.reliable
-            or person.key != target.persona_key
-        ):
-            c.execute(
-                "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
-                (now + 300, *key),
-            )
-            return {"skip": True}
-        _, cfg = settings(c, w)
+    if b and b["state"] in ("active", "paused", "review"):
+        # Withdraw deleted, private or expired sources with the recorded
+        # owner even if that identity has since disappeared. Only new writes
+        # need a live persona and account.
+        _, cfg = settings(c, w, adapter=old_role.get("adapter_id") or b["bound_adapter"])
         denied = unpack(value(c, "SELECT permits FROM control WHERE id=1")).get("deny", [])
         if (
             not b["group_key"]
@@ -226,6 +225,23 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
             and "memory" not in cfg.denied
             and "memory" not in denied
         ):
+            payload = fact(c, item, cfg.timezone, now)
+        if payload:
+            target = Target.from_row(b)
+            person = identity.personas.get(target.persona_name)
+            if (
+                b["state"] != "active"
+                or not identity.inventoried
+                or identity.source != target.host_key
+                or not person
+                or not person.reliable
+                or person.key != target.persona_key
+            ):
+                c.execute(
+                    "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
+                    (now + 300, *key),
+                )
+                return {"skip": True}
             # Migration 016 retained the old adapter in a persona home's revision.
             # Keep previously synced facts on their original login.
             account = bool(b["bound_adapter"]) or old_role.get("scope") == "bot"
@@ -249,17 +265,11 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
                 )
             # A source cannot silently become another persona's fact after a
             # rebind or account replacement. Renames keep the same key.
-            if not old_role or all(
-                role.get(field) == old_role.get(field)
+            if old_role and any(
+                role.get(field) != old_role.get(field)
                 for field in ("persona_key", "scope", "platform_id", "adapter_id", "bot_id")
             ):
-                payload = fact(c, item, cfg.timezone, now)
-    elif b and b["state"] in ("paused", "review"):
-        c.execute(
-            "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
-            (now + 300, *key),
-        )
-        return {"skip": True}
+                payload = None
 
     source_id = item["source_id"] or digest("role-life", w, key[1], key[2])
     if payload:
@@ -278,7 +288,7 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
         return {"skip": True}
 
     unchanged = item["fingerprint"] == fingerprint
-    if unchanged and item["state"] in ("synced", "revoked", "blocked"):
+    if unchanged and item["state"] in ("synced", "blocked"):
         c.execute(
             "UPDATE role_life_sync SET next_at=? WHERE world_id=? AND kind=? AND local_id=?",
             (recheck, *key),
@@ -305,21 +315,31 @@ def prepare(c: DB, identity: Any, now: int) -> Row | None:
 
 def current(c: DB, item: Row) -> bool:
     """Reject a dispatch whose local source changed after preparation."""
-    return enabled(c) and bool(
+    valid = enabled(c) and bool(
         value(
             c,
             """SELECT 1 FROM role_life_sync r WHERE world_id=? AND kind=? AND local_id=?
            AND EXISTS(SELECT 1 FROM platform_enabled p WHERE p.world_id=r.world_id
              AND p.adapter=coalesce(json_extract(r.role,'$.adapter_id'),p.adapter))
-           AND revision=? AND generation=? AND state='pending' AND suppressed=0""",
+            AND revision=? AND generation=? AND action=? AND state='pending' AND suppressed=0""",
             (
                 item["world_id"],
                 item["kind"],
                 item["local_id"],
                 item["revision"],
                 item["generation"],
+                item["action"],
             ),
         )
+    )
+    if not valid or item["action"] == "revoke":
+        return valid
+    # A platform change can alter a persona's effective settings without
+    # touching its source. Withdrawals still belong to the recorded owner.
+    _, cfg = settings(c, item["world_id"], adapter=item["role"].get("adapter_id", ""))
+    denied = unpack(value(c, "SELECT permits FROM control WHERE id=1")).get("deny", [])
+    return (
+        "memory" in cfg.features and "memory" not in cfg.denied and "memory" not in denied
     )
 
 
@@ -350,11 +370,13 @@ def settle(c: DB, item: Row, result: Row, now: int) -> None:
     )
     if valid:
         state = "synced" if item["action"] == "write" else "revoked"
-        attempts, due = 0, item["recheck"]
+        attempts, due = 0, item["recheck"] if state == "synced" else _NO_RETRY
+    elif status == "unavailable" and result.get("reason") == "withdrawn":
+        state, attempts, due = "revoked", 0, _NO_RETRY
     elif (
-        status in ("conflict", "stale")
+        status in ("conflict", "stale", "invalid")
         or status == "unavailable"
-        and result.get("reason") in ("withdrawn", "unknown_source")
+        and result.get("reason") == "unknown_source"
     ):
         state, attempts, due = "blocked", item["attempts"], item["recheck"]
     else:

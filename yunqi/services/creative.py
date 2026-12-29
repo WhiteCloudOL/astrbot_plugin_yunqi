@@ -11,7 +11,7 @@ from astrbot.api.message_components import Image
 from ..adapters.images import config as drawing_config
 from ..domain.core import Problem, Row, Scope, Target, clock
 from ..domain.policy import access
-from ..storage.database import DB, need, one
+from ..storage.database import DB, changed, need, one
 from . import bindings, media, people, platforms
 
 
@@ -142,16 +142,30 @@ def permitted_space(c: DB, w: str, row: Row, now: int) -> Row:
 
 
 async def schedule(
-    rt, w: str, epoch: int, ident: str, *, automatic=False, contact=""
+    rt, w: str, epoch: int, ident: str, *, automatic=False, contact="", task_id=""
 ) -> bool:
     """Approve and schedule a verified explicit or enabled automatic publication."""
 
     def approve(c: DB):
+        if task_id:
+            # Persist the link before releasing the writer for platform checks.
+            # Cancellation can then revoke this specific approval atomically.
+            changed(
+                c.execute(
+                    """UPDATE background_task SET result=json_object('id',?)
+                WHERE world_id=? AND epoch=? AND id=? AND kind='moment' AND state='running'""",
+                    (ident, w, epoch, task_id),
+                )
+            )
         c.execute(
             "INSERT INTO creative_post VALUES(?,?,?,?)",
             (w, ident, contact or None, int(automatic)),
         )
-        row = need(c, "SELECT * FROM draft WHERE world_id=? AND id=?", (w, ident))
+        row = need(
+            c,
+            "SELECT * FROM draft WHERE world_id=? AND id=? AND state='draft' AND revision=1",
+            (w, ident),
+        )
         permitted_space(c, w, row, clock())
         media.change_moment(c, w, epoch, ident, row["revision"], "approve", clock())
         return row["revision"] + 1
@@ -161,6 +175,12 @@ async def schedule(
         return False
 
     def commit(c: DB):
+        if task_id:
+            need(
+                c,
+                "SELECT 1 FROM background_task WHERE world_id=? AND id=? AND state='running'",
+                (w, task_id),
+            )
         media.change_moment(c, w, epoch, ident, revision, "schedule", clock(), enabled=True)
 
     await rt.db.write(commit)
@@ -188,11 +208,7 @@ async def request(
                 ctx.require(required)
                 if s.group:
                     access(c, s.world, s.contact, now).require(required)
-        elif not one(
-            c,
-            "SELECT 1 FROM audience_endpoint WHERE world_id=? AND audience_id=? AND platform='aiocqhttp' AND umo=?",
-            (s.world, s.audience, s.umo),
-        ):
+        elif ctx.contact["platform"] != "aiocqhttp" or not bindings.has_route(c, s):
             raise Problem("空间功能仅支持 AiocqHttp（OneBot）会话。")
         elif not ctx.allows("publish"):
             # The member's effective permissions include the group's explicit
@@ -251,8 +267,19 @@ async def request(
     return "动态已保存，发布账号暂不可用，请在创作空间查看。"
 
 
-async def deliver_images(rt, w: str, epoch: int, data: dict, result: dict) -> None:
-    """Deliver the requested result only to its original conversation."""
+async def deliver_images(rt, w: str, epoch: int, data: dict, result: dict) -> bool:
+    """Deliver artwork only while it still belongs to the requesting contact.
+
+    Args:
+        rt: Current plugin runtime.
+        w: Owning role.
+        epoch: Binding revision that accepted the request.
+        data: Request payload with its original route and contact.
+        result: Saved drawing IDs.
+
+    Returns:
+        Whether the host accepted the message for submission.
+    """
     request = data["request"]
     contact = data["draw"]["contact"]
     umo = request["umo"]
@@ -282,17 +309,21 @@ async def deliver_images(rt, w: str, epoch: int, data: dict, result: dict) -> No
             WHERE r.world_id=? AND r.epoch=? AND r.audience_id=? AND r.umo=? AND d.state='active'""",
             (w, epoch, request["audience"], umo),
         )
-        return Target.from_row(route), [
-            media.asset(c, w, ident, clock())["hash"] for ident in result["ids"]
-        ]
+        images = [media.asset(c, w, ident, clock()) for ident in result["ids"]]
+        if any(a["contact_id"] != contact or a["visibility"] != "contact" for a in images):
+            raise Problem("作品的可见范围已变化。", 409)
+        return Target.from_row(route), [a["hash"] for a in images]
 
     target, hashes = await rt.db.read(load)
     if (
         rt.guard()
-        or not await rt.identity.can_send(target, umo, group)
+        or not await rt.identity.can_send(target, umo, group, verify_login=True)
         or await rt.db.read(load) != (target, hashes)
+        or rt.guard()
     ):
-        return
+        return False
     parts = [Image.fromFileSystem(str(media.image_path(rt.db.root, h))) for h in hashes]
     if parts and await rt.context.send_message(umo, MessageChain(chain=parts)):
         logger.info("Yunqi requested drawing delivered images=%d", len(parts))
+        return True
+    return False

@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import HelpTip from "../components/HelpTip.vue";
 import SearchSelect from "../components/SearchSelect.vue";
-import { computed, ref, watch, defineAsyncComponent } from "vue";
+import {
+  computed,
+  ref,
+  watch,
+  defineAsyncComponent,
+  onBeforeUnmount,
+} from "vue";
 import {
   ChevronLeft,
   ChevronRight,
@@ -102,13 +108,42 @@ const noteArt: Record<string, typeof BookOpen> = {
 const noteOptions = { "": "全部", ...noteKinds };
 const weekKey = computed(() => days.value[0]);
 const singleDay = ref("");
+const targetEvent = !journal && state.args.id;
+let pending = String(state.args.id || state.args.project || "");
+watch([date, kind, tasks, () => list.search, () => batch.selecting], () => {
+  pending = "";
+});
+onBeforeUnmount(() => {
+  pending = "";
+});
 // Fetch one week once. If the server paginates or limits recurring anchors,
 // use dated pages and never mark unobserved days as empty.
 const { data, loading, error, reload } = useLoad(
   async () => {
     if (journal) return {};
     const key = weekKey.value;
-    if (singleDay.value === key) return api("calendar", range(), true);
+    if (singleDay.value === key) {
+      const bounds = range();
+      const page = await api("calendar", bounds, true);
+      if (!pending || !targetEvent) return page;
+      // A decision or queued message may link past the first 60 entries on
+      // a busy day. Stop as soon as the selection changes.
+      const items = [...page.items];
+      let next = page.next;
+      const cursors = new Set<string>();
+      while (
+        pending &&
+        next &&
+        !cursors.has(next) &&
+        !items.some((r) => r.id === pending)
+      ) {
+        cursors.add(next);
+        const extra = await api("calendar", { ...bounds, after: next }, true);
+        items.push(...extra.items);
+        next = extra.next;
+      }
+      return { ...page, items, next };
+    }
     const result = await api(
       "calendar",
       { start: stamp(key), end: stamp(shift(key, 7)) },
@@ -159,8 +194,8 @@ function countFor(d: string) {
       ?.filter((r) => !["cancelled", "blocked"].includes(r.status)).length || 0
   );
 }
-const pending = ref<string>(state.args.id || "");
 function edit(type: string, item?: Row, project?: string, moved?: number) {
+  pending = "";
   if (item?.fixed) {
     go("persona", { focus: "anchors" });
     return;
@@ -182,13 +217,14 @@ watch(data, (x) => {
     return;
   }
   cursor.value = x?.next || "";
-  if (x && pending.value && !journal) {
-    const item = items.value.find((r) => r.id === pending.value);
+  if (x && pending && targetEvent) {
+    const item = items.value.find((r) => r.id === pending);
+    pending = "";
     if (item) edit("event", item);
-    pending.value = "";
+    else notice("这条日程已变更或不在所选日期。");
   }
 });
-const requested = journal ? pending.value : state.args.project;
+const requested = journal ? pending : state.args.project;
 if (requested) {
   const launch = state.visit;
   const unwatch = watch(
@@ -196,6 +232,7 @@ if (requested) {
     async (busy) => {
       if (busy || list.error || state.visit !== launch) return;
       unwatch();
+      if (!pending) return;
       const open = (record: Row) => edit(journal ? "note" : "project", record);
       const entry = list.rows.find((r) => r.id === requested);
       if (entry) open(entry);
@@ -206,7 +243,8 @@ if (requested) {
             { id: requested, limit: 1 },
             true,
           );
-          if (state.visit !== launch || editor.value) return;
+          if (state.visit !== launch || !pending) return;
+          pending = "";
           if (page.items.length) open(page.items[0]);
           else notice("这条记录已不存在");
         });
@@ -488,7 +526,7 @@ function move(d: string) {
             </UiButton>
             <HelpTip
               label="日程生成规则"
-              text="每天零点按角色作息和生成倾向安排全天日程，错过零点时覆盖当天剩余的清醒时段。重新生成会更新尚未开始、没有手动编辑或锁定的自动日程。"
+              text="每天零点按角色作息和生成倾向规划，错过时只补当天剩余的清醒时段。重新生成只替换未开始、未经手动编辑且未锁定的自动活动。保留有效待发安排关联的活动及其前置步骤，也保留已批准或定时发布的动态草稿所引用的活动。"
             />
           </div>
         </div>

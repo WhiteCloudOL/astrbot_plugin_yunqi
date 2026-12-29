@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from active_roles import create_active
 
 from yunqi.domain.core import Incoming, Scope, Target, digest, pack, uid, zone
+from yunqi.domain.policy import access
 from yunqi.jobs import leases
 from yunqi.jobs.dispatch import Dispatch
 from yunqi.services import (
@@ -43,6 +44,39 @@ def test_membership_notice_waits_for_an_actual_conversation_and_keeps_native_men
         )
         == "host_reply"
     )
+
+
+def test_public_question_is_not_an_answer_or_a_refusal():
+    """Do not suppress an open question because it mentions bedtime or a solution."""
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    msg = Incoming(
+        target, "local:GroupMessage:g", "user", "访客", "g", "", uid(), 100, "", wake=False
+    )
+    for model in (False, True):
+        for text in (
+            "大家有什么需要特别提醒的吗？",
+            "谁能分别说明两种釉色的区别？",
+            "大家觉得应该选哪种釉色？",
+            "谁知道答案是什么？",
+            "大家昨晚几点睡了呀？",
+            "问题解决了，大家还有什么想问的吗？",
+        ):
+            assert not air._boundary([replace(msg, text=text)], 101, model=model), text
+        for text in ("这个话题别再提了", "不用再回复了", "问题已经解决了", "大家晚安"):
+            assert air._boundary([replace(msg, text=text)], 101, model=model) == "closed", (
+                text
+            )
+        assert (
+            air._boundary(
+                [
+                    replace(msg, text="大家觉得应该选哪种釉色？"),
+                    replace(msg, text="不用了"),
+                ],
+                101,
+                model=model,
+            )
+            == "closed"
+        )
 
 
 def test_continuous_group_traffic_waits_for_a_pause():
@@ -120,6 +154,82 @@ def test_onebot_recall_does_not_reappear_in_a_queued_group_turn():
     assert list(window.parts) == [new]
     assert [item for _, item in service._history["w", "room", scope.umo]] == [new]
     service.release(window)
+
+
+def test_group_reply_keeps_the_origin_that_triggered_it(tmp_path, monkeypatch):
+    """Two isolated group speakers in the same second must not swap histories."""
+    now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
+    monkeypatch.setattr(air, "clock", lambda: now)
+    target = Target("demo", "local", "bot", "login", "stable", "小云")
+    db = Database(tmp_path)
+    service = air.Air(db, None)
+    first = Incoming(
+        target, "bot:GroupMessage:a_g", "a", "", "g", "", uid(), now - 4, "在做陶艺"
+    )
+    second = replace(
+        first,
+        umo="bot:GroupMessage:b_g",
+        user="b",
+        fingerprint=uid(),
+        text="小云，你在吗？",
+        wake=False,
+    )
+
+    def seed(c):
+        w = create_active(c, target, "", "Asia/Shanghai", now - 3600)
+        c.execute("UPDATE world_settings SET delivery=1 WHERE world_id=?", (w,))
+        s = people.ingest(c, first)
+        people.edit(
+            c,
+            w,
+            people.Edit.model_validate(
+                {
+                    "contact": s.contact,
+                    "revision": 1,
+                    "rules": {"air": "off"},
+                    "permissions": {
+                        k: {"effect": "allow"}
+                        for k in ("observe", "group_reply", "air_model")
+                    },
+                }
+            ),
+            now - 4,
+        )
+        return people.ingest(c, second, observing=True)
+
+    def submit(c):
+        ((w, jid),) = leases.due(c, now)
+        leased = leases.claim(c, w, jid, now)
+        assert leased and leased["umo"] == second.umo and service.valid(c, leased, now)
+        assert leases.reserve(c, leased, now)
+        leases.finish(c, w, jid, "submitted", now + 1, submitted_text="我在呀")
+        ctx = leased["ctx"]
+        assert not service._submissions(c, ctx, first.umo, leased["epoch"], now, now + 2)
+        (reply,) = service._submissions(c, ctx, second.umo, leased["epoch"], now, now + 2)
+        assert reply["text"] == "我在呀"
+        answer = replace(
+            second,
+            fingerprint=uid(),
+            at=now + 3,
+            text="然后呢？",
+            quoted=True,
+            reply_to="login",
+        )
+        s = people.ingest(c, answer, observing=True)
+        response = air.recent_response(c, access(c, w, s.subject, answer.at), s, answer)
+        assert response and response["job_id"] == jid
+
+    async def run():
+        await db.open()
+        try:
+            s = await db.write(seed)
+            service.feed(s, second, 3)
+            await service.evaluate(service.take(now)[0])
+            await db.write(submit)
+        finally:
+            await db.close()
+
+    asyncio.run(run())
 
 
 def test_group_reply_requires_recent_evidence_and_uses_only_public_fields(

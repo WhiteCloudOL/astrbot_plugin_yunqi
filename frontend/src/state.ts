@@ -152,6 +152,7 @@ export const state = reactive({
   compact: false,
   narrow: false,
   busy: 0,
+  saving: false,
   toast: "",
   alert: "",
   finder: false,
@@ -255,6 +256,35 @@ export function message(error: unknown) {
 export class Passed extends Error {}
 export const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
 const inFlight = new Map<string, Promise<Row>>();
+// Keep long-running model calls and cancellable previews interactive. These
+// operations replace an editor, pending decision, or role when they finish.
+const committing = new Set([
+  "activate",
+  "arrange",
+  "batch_remove",
+  "bind",
+  "book_import",
+  "bulk",
+  "enqueue",
+  "follow_rename",
+  "forget",
+  "import",
+  "job_change",
+  "mapping",
+  "mapping_remove",
+  "moment_change",
+  "person_change",
+  "person_undo",
+  "persona_book_import",
+  "phrase_review",
+  "prompt_reset",
+  "quota_remove",
+  "remove",
+  "restore",
+  "rollback",
+  "setup_finish",
+  "transfer",
+]);
 export async function api(
   operation: string,
   params: Row = {},
@@ -267,6 +297,12 @@ export async function api(
     params,
   });
   const code = operation + JSON.stringify(body);
+  if (
+    state.busy &&
+    !read &&
+    (operation.endsWith("_save") || committing.has(operation))
+  )
+    state.saving = true;
   const same = read && inFlight.get(code);
   const request = same || bridge().apiPost(operation, body);
   if (read) inFlight.set(code, request);
@@ -316,6 +352,7 @@ export async function action(fn: () => Promise<unknown>, ok = "") {
     }
     return false;
   } finally {
+    state.saving = false;
     state.busy--;
   }
 }
@@ -388,7 +425,8 @@ export function useLoad(
   const error = ref(""),
     loading = ref(false);
   let seq = 0,
-    timer = 0;
+    timer = 0,
+    accepted = -1;
   function reload(soft = true) {
     const id = ++seq;
     window.clearTimeout(timer);
@@ -415,18 +453,30 @@ export function useLoad(
       soft ? 0 : delay,
     );
   }
-  // Revalidate the same view in place after a save. A new scope still requires
-  // a new snapshot so editable data never belongs to the previous scope.
+  // A write returning the complete detail already contains its new revision.
+  // Publish it before edits resume and invalidate older reads of this view.
+  function accept(value: Row) {
+    seq++;
+    window.clearTimeout(timer);
+    error.value = "";
+    loading.value = false;
+    data.value = value;
+    accepted = ++state.version;
+  }
+  // Other views revalidate in place. A new scope always needs its own snapshot.
   watch(
     () => [state.version, JSON.stringify(deps())] as const,
-    (next, previous) => reload(!!previous && next[1] === previous[1]),
+    (next, previous) => {
+      const sameScope = !!previous && next[1] === previous[1];
+      if (!sameScope || next[0] !== accepted) reload(sameScope);
+    },
     { immediate: true },
   );
   onBeforeUnmount(() => {
     seq++;
     window.clearTimeout(timer);
   });
-  return { data, loading, error, reload };
+  return { data, loading, error, reload, accept };
 }
 export function useList(
   op: string | (() => string),
@@ -457,33 +507,41 @@ export function useList(
     timer = window.setTimeout(
       async () => {
         try {
-          const query = { ...params() };
-          if (!more && quiet && rows.value.length > (query.limit || 24))
-            query.limit = Math.max(
-              query.limit || 24,
-              Math.min(60, rows.value.length),
-            );
-          const result = await api(
-            typeof op === "string" ? op : op(),
-            {
-              q: search.value.trim(),
-              ...query,
-              after: more ? end.value : "",
-            },
-            true,
-          );
-          if (seq === id) {
-            platforms.value = result.platforms || [];
-            summary.value = result.summary || {};
-            if (more) {
-              const keys = new Set(rows.value.map((x) => x.id).filter(Boolean));
-              rows.value = [
-                ...rows.value,
-                ...result.items.filter((x: Row) => !x.id || !keys.has(x.id)),
-              ];
-            } else rows.value = result.items;
-            end.value = result.next;
-          }
+          const operation = typeof op === "string" ? op : op();
+          const query: Row = { q: search.value.trim(), ...params() };
+          const wanted = !more && quiet ? rows.value.length : 0;
+          if (wanted > (query.limit || 24)) query.limit = Math.min(60, wanted);
+          const items = more ? [...rows.value] : [];
+          const keys = new Set(items.map((x) => x.id).filter(Boolean));
+          const cursors = new Set<string>();
+          let after = more ? end.value : "";
+          let first: Row | undefined;
+          // The server caps a page at 60. Refresh the loaded window atomically,
+          // keeping its last cursor so the next page still follows the visible rows.
+          do {
+            cursors.add(after);
+            const page = await api(operation, { ...query, after }, true);
+            if (seq !== id) return;
+            first ??= page;
+            for (const item of page.items) {
+              if (item.id && keys.has(item.id)) continue;
+              if (item.id) keys.add(item.id);
+              items.push(item);
+            }
+            after = page.next;
+            if (
+              !after ||
+              items.length >= wanted ||
+              !page.items.length ||
+              cursors.has(after)
+            )
+              break;
+            query.limit = Math.min(60, wanted - items.length);
+          } while (true);
+          platforms.value = first.platforms || [];
+          summary.value = first.summary || {};
+          rows.value = items;
+          end.value = after;
         } catch (ex) {
           if (id === seq && !(ex instanceof Passed)) error.value = message(ex);
         } finally {
@@ -546,6 +604,16 @@ function sameDraft(current: unknown, stored: unknown): boolean {
 }
 
 const drafts = new Map<string, Row>();
+const openDrafts = new Set<() => boolean>();
+export function useDraftWarning(pending: () => boolean) {
+  openDrafts.add(pending);
+  onBeforeUnmount(() => openDrafts.delete(pending));
+}
+export function warnDrafts(event: BeforeUnloadEvent) {
+  if (!drafts.size && !Array.from(openDrafts).some((dirty) => dirty())) return;
+  event.preventDefault();
+  event.returnValue = true;
+}
 export function useDraft() {
   const original = shallowRef<Row>({}),
     form = ref<Row>({}),
@@ -564,13 +632,14 @@ export function useDraft() {
     original.value = clone(value);
     restored.value = !fresh && drafts.has(key.value);
     form.value = clone(restored.value ? drafts.get(key.value)! : value);
-    if (fresh) drafts.delete(key.value);
+    drafts.delete(key.value);
   }
   function discard() {
     if (key.value) drafts.delete(key.value);
     original.value = clone(form.value);
     restored.value = false;
   }
+  useDraftWarning(() => !!key.value && dirty.value);
   onBeforeUnmount(retain);
   return reactive({ form, original, dirty, open, discard, restored, retain });
 }

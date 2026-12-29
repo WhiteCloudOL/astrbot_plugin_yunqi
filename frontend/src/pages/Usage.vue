@@ -135,11 +135,13 @@ const rows = computed<Row[]>(() => [
 ]);
 const trend = computed<Row[]>(() => data.value?.trend || []);
 const cache = (r: Row) =>
-  r.cache_state === "unsupported"
-    ? "不支持"
-    : r.cached === null
-      ? "未上报"
-      : amount(r.cached);
+  r.state === "reserved" || r.state === "released"
+    ? "不适用"
+    : r.cache_state === "unsupported"
+      ? "不支持"
+      : r.cached === null
+        ? "未上报"
+        : amount(r.cached);
 const cost = (n: number | null) =>
   n == null
     ? "未定价"
@@ -202,7 +204,7 @@ const metrics = computed(() => [
   ],
   ["输入缓存读取率", percent(totals.value.hit_rate), "按已上报数据统计"],
   [
-    "调用次数",
+    "请求记录",
     amount(totals.value.requests),
     "失败 " +
       amount(totals.value.failures) +
@@ -435,7 +437,7 @@ function download() {
                   <h3>{{ item.model || "未识别模型" }}</h3>
                   <small>{{ item.provider_id || "未识别服务" }}</small>
                 </div>
-                <span class="badge">{{ amount(item.calls) }} 次调用</span>
+                <span class="badge">{{ amount(item.calls) }} 条记录</span>
               </header>
               <dl>
                 <div>
@@ -480,7 +482,7 @@ function download() {
                   <span
                     >缓存读取<HelpTip
                       label="缓存读取率"
-                      text="读取率仅统计有缓存明细的输入。长输入从 1,024 Token 起算。" /></span
+                      text="读取率只统计有缓存明细的输入。长输入从 1,024 Token 起算。预留中和已释放的记录不计入未上报。" /></span
                   ><b>{{ amount(totals.cached) }}</b>
                 </div>
                 <div class="fact">
@@ -517,7 +519,7 @@ function download() {
                   <span
                     >延迟 P95<HelpTip
                       label="延迟 P95"
-                      text="按最近最多 1,000 条已报告样本计算。95% 的请求耗时不超过该数值。" /></span
+                      text="按最近最多 1,000 条有耗时的记录计算，排除预留中和已释放的记录。95% 的请求耗时不超过该数值。" /></span
                   ><b>{{ amount(totals.p95) }} ms</b>
                 </div>
                 <div class="fact">

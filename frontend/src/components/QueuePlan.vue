@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount } from "vue";
+import { computed, ref, watch } from "vue";
 import {
   ArrowRight,
   Check,
@@ -27,6 +27,7 @@ import {
   go as navigate,
   api,
   action,
+  useDraft,
   useLoad,
   when,
   day,
@@ -51,7 +52,6 @@ const props = defineProps<{
   id: string;
   contact?: string;
   drawer?: boolean;
-  drafts?: Map<string, Row>;
 }>();
 const emit = defineEmits<{
   close: [];
@@ -131,42 +131,31 @@ const options = Object.fromEntries(
 );
 const edit = ref("");
 const asset = ref("");
-const draft = ref<Row>({});
-const pristine = ref<Row>({});
+const edits = useDraft();
+const draft = computed(() => edits.form);
+const pristine = computed(() => edits.original);
 const stale = computed(() => j.value?.revision !== draft.value.revision);
-const dirty = computed(() =>
-  Object.keys(pristine.value).some((k) => pristine.value[k] !== draft.value[k]),
-);
-function restore() {
+const dirty = computed(() => edits.dirty);
+function restore(fresh = true) {
   if (!j.value) return;
   const x = j.value;
-  pristine.value = {
-    revision: x.revision,
-    kind: x.kind,
-    topic: x.topic,
-    approved_text: x.approved_text || "",
-    start: x.starts_at,
-    end: x.expires_at,
-  };
-  draft.value = { ...pristine.value };
-  props.drafts?.delete(props.id);
+  edits.open(
+    "job/" + props.id,
+    {
+      revision: x.revision,
+      kind: x.kind,
+      topic: x.topic,
+      approved_text: x.approved_text || "",
+      start: x.starts_at,
+      end: x.expires_at,
+    },
+    fresh,
+  );
 }
 watch(j, (x) => {
   if (!x) return;
   emit("loaded", x);
-  if (!x.editable || !dirty.value) {
-    const saved = props.drafts?.get(props.id);
-    restore();
-    if (x.editable && saved && saved.revision === x.revision)
-      draft.value = { ...saved };
-  }
-});
-onBeforeUnmount(() => {
-  // A quick second selection may unmount this preview before its saved draft is restored.
-  if (!j.value) return;
-  if (dirty.value && j.value.editable && !stale.value)
-    props.drafts?.set(props.id, { ...draft.value });
-  else props.drafts?.delete(props.id);
+  if (!x.editable || !dirty.value) restore(!x.editable);
 });
 const invalid = computed(() => {
   const x = draft.value;
@@ -408,9 +397,9 @@ async function change(op: string) {
   } else if (op === "asset") update.asset = asset.value;
   const done = await action(
     async () => {
-      await api("job_change", update);
-      pristine.value = { ...draft.value };
-      props.drafts?.delete(props.id);
+      const result = await api("job_change", update);
+      if (typeof result.pending === "number") state.pending = result.pending;
+      edits.discard();
       edit.value = "";
       state.version++;
       emit("updated", op);
@@ -572,7 +561,7 @@ defineExpose({
             ><SkipForward />跳过一次</UiButton
           >
           <template v-if="canChange && dirty">
-            <UiButton class="secondary" @click="restore"
+            <UiButton class="secondary" @click="restore()"
               ><Undo2 />还原</UiButton
             >
             <UiButton

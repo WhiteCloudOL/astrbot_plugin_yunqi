@@ -769,6 +769,34 @@ def test_upgrade_group_reply_presets_and_explicit_contact_limits(tmp_path):
         assert access(c, w, group.contact, NOW).rules.air_daily == 2
 
 
+def test_recovered_updates_reserve_one_contact_at_a_time(tmp_path):
+    """Several completed activities should not flood the same conversation on recovery."""
+    with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
+        w, project = _world(c)
+        s = people.ingest(
+            c,
+            Incoming(
+                TARGET, "bot:FriendMessage:user", "user", "", "", "", uid(), NOW - 610
+            ),
+        )
+        people.consent(c, w, s.contact, "daily", True, NOW - 600)
+        c.execute("INSERT INTO primary_identity VALUES(?,?,'add')", (w, s.person))
+        people.update_relation(
+            c,
+            access(c, w, s.contact, NOW).contact,
+            Relation(familiarity=90, trust=90, shared=90),
+            NOW,
+        )
+        _step(c, w, "", "读书", 3600, share=True)
+        fresh = _step(c, w, project, "画完速写", 60, share=True)
+        initiative.consider(c, NOW)
+        initiative.nominate(c, w, NOW)
+        assert (
+            value(c, "SELECT count(*) FROM candidate WHERE contact_id=?", (s.contact,)) == 1
+        )
+        assert value(c, "SELECT event_id FROM candidate") == fresh
+
+
 def test_primary_ranking_respects_relationship_permission_and_minimum_gap(tmp_path):
     """Higher preference can win an eligible event, not override a hard limit."""
     with closing(migrate(tmp_path / "yunqi.sqlite")) as c:
@@ -954,10 +982,18 @@ def test_group_interest_needs_a_current_open_turn_and_model_agreement(
 
 
 @pytest.mark.parametrize(
-    ("mode", "next_reason"),
-    [("natural", "follow_up"), ("off", "follow_up"), ("natural", "new_progress")],
+    ("mode", "next_reason", "topic"),
+    [
+        ("natural", "follow_up", ""),
+        ("off", "follow_up", ""),
+        ("natural", "new_progress", ""),
+        ("natural", "follow_up", "游戏"),
+        ("off", "follow_up", "游戏"),
+    ],
 )
-def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, next_reason):
+def test_group_opener_short_answer_can_continue(
+    tmp_path, monkeypatch, mode, next_reason, topic
+):
     """An adjacent short answer to the role's own question can start a follow-up."""
     clock_at = [NOW]
     monkeypatch.setattr(air, "clock", lambda: clock_at[0])
@@ -983,7 +1019,7 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, nex
                 {
                     "contact": s.contact,
                     "revision": 1,
-                    "rules": {"air": mode},
+                    "rules": {"air": mode, "topics": [topic] if topic else []},
                     "permissions": {
                         k: {"effect": "allow"}
                         for k in ("group_open", "observe", "group_reply", "air_model")
@@ -1011,7 +1047,7 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, nex
             outreach.Plan(
                 contact=s.contact,
                 kind="group_open",
-                topic="群内自然话题",
+                topic=topic or "群内自然话题",
                 start=NOW - 30,
                 end=NOW + 3600,
             ),
@@ -1022,10 +1058,13 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, nex
         )
         leased = leases.claim(c, w, jid, NOW - 20)
         assert leased and leases.reserve(c, leased, NOW - 20)
-        leases.finish(c, w, jid, "submitted", NOW - 10)
-        c.execute(
-            "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE job_id=?",
-            ("你们有没有那种玩了好久还舍不得通关的游戏", jid),
+        leases.finish(
+            c,
+            w,
+            jid,
+            "submitted",
+            NOW - 10,
+            submitted_text="你们有没有那种玩了好久还舍不得通关的游戏",
         )
         return w, jid, old_scope, previous
 
@@ -1085,10 +1124,13 @@ def test_group_opener_short_answer_can_continue(tmp_path, monkeypatch, mode, nex
             def submit(c):
                 leased = leases.claim(c, w, jid, NOW)
                 assert leased and leases.reserve(c, leased, NOW)
-                leases.finish(c, w, jid, "submitted", NOW + 1)
-                c.execute(
-                    "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE job_id=?",
-                    ("游戏里的猫和狗你更喜欢哪个？", jid),
+                leases.finish(
+                    c,
+                    w,
+                    jid,
+                    "submitted",
+                    NOW + 1,
+                    submitted_text="游戏里的猫和狗你更喜欢哪个？",
                 )
 
             await db.write(submit)

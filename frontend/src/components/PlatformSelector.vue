@@ -29,6 +29,9 @@ const active = defineModel<string>({ required: true });
 const query = ref("");
 const available = computed(() => new Map(props.roles.map((r) => [r.world, r])));
 const role = computed(() => available.value.get(active.value));
+const enabled = computed(() => new Set(role.value?.enabled));
+const changedRoles = computed(() => new Set(props.changed.map((r) => r.world)));
+const search = computed(() => query.value.trim().toLowerCase());
 const options = computed(() =>
   state.worlds
     .filter((w) => available.value.has(w.id))
@@ -39,7 +42,7 @@ const options = computed(() =>
       description:
         (available.value.get(w.id)?.enabled.length || 0) +
         " 个平台已选" +
-        (props.changed.some((r) => r.world === w.id) ? " · 待保存" : ""),
+        (changedRoles.value.has(w.id) ? " · 待保存" : ""),
       keywords: [w.persona_name, w.group_key, w.adapter].join(" "),
     })),
 );
@@ -50,7 +53,7 @@ const instances = computed(() =>
   props.platforms.filter(
     (p) =>
       (p.configured && (!role.value?.adapter || p.id === role.value.adapter)) ||
-      role.value?.enabled.includes(p.id),
+      enabled.value.has(p.id),
   ),
 );
 const shown = computed(() =>
@@ -58,14 +61,17 @@ const shown = computed(() =>
     [p.id, p.platform, platformNames[p.platform], p.account]
       .join(" ")
       .toLowerCase()
-      .includes(query.value.trim().toLowerCase()),
+      .includes(search.value),
   ),
 );
 const selectable = computed(() =>
-  instances.value.filter((item) => item.configured),
+  shown.value.filter((item) => item.configured),
 );
 const selectedAll = computed(() =>
-  selectable.value.every((p) => role.value?.enabled.includes(p.id)),
+  selectable.value.every((p) => enabled.value.has(p.id)),
+);
+const checked = computed(() =>
+  shown.value.filter((p) => enabled.value.has(p.id)),
 );
 watch(active, () => {
   query.value = "";
@@ -78,11 +84,13 @@ function pick(id: string, on: boolean) {
   role.value.enabled = [...pending];
   if (instances.value.length <= 6) query.value = "";
 }
-function chooseAll() {
-  if (role.value)
-    role.value.enabled = Array.from(
-      new Set([...role.value.enabled, ...selectable.value.map((p) => p.id)]),
-    );
+function chooseAll(on: boolean) {
+  if (!role.value) return;
+  const pending = new Set(enabled.value);
+  if (on) for (const p of selectable.value) pending.add(p.id);
+  else for (const p of checked.value) pending.delete(p.id);
+  role.value.enabled = [...pending];
+  if (instances.value.length <= 6) query.value = "";
 }
 </script>
 <template>
@@ -113,17 +121,17 @@ function chooseAll() {
         >
         <div class="row tight">
           <UiButton
-            v-if="selectable.length > 1"
+            v-if="search || selectable.length > 1"
             class="link"
             :disabled="disabled || selectedAll"
-            @click="chooseAll"
-            ><CheckCheck />全选</UiButton
+            @click="chooseAll(true)"
+            ><CheckCheck />{{ search ? "全选结果" : "全选" }}</UiButton
           >
           <UiButton
             class="link"
-            :disabled="disabled || !role.enabled.length"
-            @click="role.enabled = []"
-            >全部关闭</UiButton
+            :disabled="disabled || !checked.length"
+            @click="chooseAll(false)"
+            >{{ search ? "关闭结果" : "全部关闭" }}</UiButton
           >
         </div>
       </div>
@@ -147,7 +155,7 @@ function chooseAll() {
         <div
           v-for="p in shown"
           :key="p.id"
-          :class="['instance', { checked: role.enabled.includes(p.id) }]"
+          :class="['instance', { checked: enabled.has(p.id) }]"
         >
           <span class="platform-icon"
             ><MessagesSquare v-if="p.configured" /><CloudOff v-else
@@ -166,10 +174,8 @@ function chooseAll() {
           >
           <Toggle
             :label="'启用平台 ' + p.id"
-            :model-value="role.enabled.includes(p.id)"
-            :disabled="
-              disabled || (!p.configured && !role.enabled.includes(p.id))
-            "
+            :model-value="enabled.has(p.id)"
+            :disabled="disabled || (!p.configured && !enabled.has(p.id))"
             @update:model-value="pick(p.id, $event)"
           />
         </div>

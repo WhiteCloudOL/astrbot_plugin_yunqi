@@ -60,10 +60,11 @@ class _Pending:
     kind: str
     recipient: str
     text: str
-    destination: _Destination
-    code: str
-    deadline: float
-    timer: asyncio.TimerHandle
+    source: str
+    destination: _Destination | None = None
+    code: str = ""
+    deadline: float = 0.0
+    timer: asyncio.TimerHandle | None = None
     claimed: bool = False
     submitting: bool = False
 
@@ -106,11 +107,7 @@ def _resolve(
         or inc.umo != s.umo
         or source.contact["audience_id"] != s.audience
         or bindings.audience_target(c, w, s.audience, s.epoch) != inc.target
-        or not value(
-            c,
-            "SELECT 1 FROM route WHERE world_id=? AND audience_id=? AND epoch=? AND umo=?",
-            (w, s.audience, s.epoch, s.umo),
-        )
+        or not bindings.has_route(c, s)
     ):
         raise Problem(_UNAVAILABLE)
     # Match the exact platform name or id. Never consult an alias, card from
@@ -223,7 +220,7 @@ class Relay:
         self._pending: dict[_Key, _Pending] = {}
 
     def _drop(self, key: _Key) -> None:
-        if item := self._pending.pop(key, None):
+        if (item := self._pending.pop(key, None)) and item.timer:
             item.timer.cancel()
 
     def _limits(self, s: Scope, dst: _Destination) -> list[tuple[int, int]]:
@@ -295,38 +292,50 @@ class Relay:
             ):
                 raise Problem("请填写准确的昵称、群名或账号。")
             text = _text(event, inc, body)
-            await self.rt.refresh_admins(s.world, force=True)
-            try:
-                destination = await self.rt.db.read(
-                    lambda c: _resolve(c, s, inc, kind, recipient, text)
-                )
-            except Problem:
-                raise Problem(_UNAVAILABLE, 403) from None
-            async with asyncio.timeout(5):
-                if not await self.rt.identity.can_send(
-                    inc.target, destination.umo, destination.group
-                ):
-                    raise Problem(_UNAVAILABLE, 403)
-            limits = self._limits(s, destination)
-            await self.rt.db.read(lambda c: _pace(c, s, destination, limits, reserve=False))
-            if self.rt.guard() or not self.rt.identity.current(inc.target):
-                raise Problem(_UNAVAILABLE)
+            if inc.fingerprint in self.rt.recalled:
+                raise Problem(_EXPIRED)
+            if (item := self._pending.get(key)) and item.submitting:
+                raise Problem("上一条转述正在提交，请稍后再试。")
+            # Reserve the slot before yielding. A cancellation, another draft or
+            # a world change must win over a late reachability response.
             self._drop(key)
             if len(self._pending) >= 128:
                 raise Problem("待确认的转述较多，请稍后再试。")
-            code = uid()[:8]
-            self._pending[key] = _Pending(
-                kind,
-                recipient,
-                text,
-                destination,
-                code,
-                loop.time() + 120,
-                loop.call_later(120, self._drop, key, context=contextvars.Context()),
-            )
+            item = self._pending[key] = _Pending(kind, recipient, text, inc.fingerprint)
+            try:
+                await self.rt.refresh_admins(s.world, force=True)
+                try:
+                    destination = await self.rt.db.read(
+                        lambda c: _resolve(c, s, inc, kind, recipient, text)
+                    )
+                except Problem:
+                    raise Problem(_UNAVAILABLE, 403) from None
+                async with asyncio.timeout(5):
+                    if not await self.rt.identity.can_send(
+                        inc.target, destination.umo, destination.group
+                    ):
+                        raise Problem(_UNAVAILABLE, 403)
+                limits = self._limits(s, destination)
+                await self.rt.db.read(
+                    lambda c: _pace(c, s, destination, limits, reserve=False)
+                )
+                if self._pending.get(key) is not item or item.source in self.rt.recalled:
+                    raise Problem(_EXPIRED)
+                if self.rt.guard() or not self.rt.identity.current(inc.target):
+                    raise Problem(_UNAVAILABLE)
+                item.destination = destination
+                item.code = uid()[:8]
+                item.deadline = loop.time() + 120
+                item.timer = loop.call_later(
+                    120, self._drop, key, context=contextvars.Context()
+                )
+            except BaseException:
+                if self._pending.get(key) is item:
+                    self._drop(key)
+                raise
             audience = "群聊" if destination.group else "私聊"
             shown = f"尾号 {recipient[-3:]}" if recipient.isdecimal() else recipient
-            return f"将发往{audience}「{shown}」\n{text}\n请在 2 分钟内由本人发送 /云栖 确认转述 {code}，或发送 /云栖 取消转述。"
+            return f"将发往{audience}「{shown}」\n{text}\n请在 2 分钟内由本人发送 /云栖 确认转述 {item.code}，或发送 /云栖 取消转述。"
         item = self._pending.get(key)
         if (
             op != "确认转述"
@@ -352,6 +361,8 @@ class Relay:
 
     async def _confirm(self, key: _Key, item: _Pending, s: Scope, inc: Incoming) -> str:
         rt, dst, target = self.rt, item.destination, inc.target
+        if dst is None:
+            raise Halt()
 
         def verify(c: DB) -> None:
             if _resolve(c, s, inc, item.kind, item.recipient, item.text) != dst:
@@ -360,6 +371,8 @@ class Relay:
         def current() -> bool:
             return (
                 self._pending.get(key) is item
+                and item.source not in rt.recalled
+                and inc.fingerprint not in rt.recalled
                 and asyncio.get_running_loop().time() < item.deadline
                 and not rt.guard()
                 and rt.identity.current(target)

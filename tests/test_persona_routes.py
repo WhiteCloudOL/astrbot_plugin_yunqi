@@ -8,8 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from active_roles import enable
+from active_roles import create_active, enable
 
+from yunqi.adapters.directory import Directory
 from yunqi.domain import layers
 from yunqi.domain.core import (
     Conflict,
@@ -25,12 +26,12 @@ from yunqi.domain.core import (
 from yunqi.domain.decisions import intensity
 from yunqi.domain.policy import access, address, relation, settings
 from yunqi.domain.settings import Address, Profile, Relation
-from yunqi.host.identity import HostIdentity, Persona
+from yunqi.host.identity import HostIdentity, Persona, login
 from yunqi.jobs import leases
 from yunqi.services import bindings, outreach, people, preferences, primary
 from yunqi.services.prompts import Prompts
 from yunqi.storage import portable
-from yunqi.storage.database import migrate, restore_file, value
+from yunqi.storage.database import Database, migrate, restore_file, value
 from yunqi.web import views
 
 QQ = Target("synthetic", "aiocqhttp", "default", "990001", "row:sample", "default")
@@ -345,6 +346,101 @@ def test_directory_reaches_current_conversation_after_archived_page():
     assert not asyncio.run(identity.recent())
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", ["role", "same", "replacement", "source", "recreated", "denied"]
+)
+async def test_late_selection_cannot_reopen_a_previous_route(change):
+    """A slow host lookup must not overwrite a newer persona or survive an account change."""
+    pending, release = asyncio.Event(), asyncio.Event()
+    alternate = replace(QQ, persona_name="second", persona_key="row:second")
+    if change == "same":
+        alternate = QQ
+    config = {}
+    adapter = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name=QQ.platform, id=QQ.adapter),
+        self_id=QQ.bot_account,
+    )
+
+    async def resolve(**kwargs):
+        if pending.is_set():
+            return alternate.persona_name, {"name": alternate.persona_name}, None
+        pending.set()
+        await release.wait()
+        return QQ.persona_name, {"name": QQ.persona_name}, None
+
+    identity = HostIdentity(
+        SimpleNamespace(
+            persona_manager=SimpleNamespace(resolve_selected_persona=resolve),
+            get_config=lambda _: config,
+            get_platform_inst=lambda _: adapter,
+        )
+    )
+    identity.source, identity.inventoried = QQ.host_key, True
+    identity.accounts = {QQ.adapter: (adapter, QQ.bot_account)}
+    identity.personas = {
+        t.persona_name: Persona(t.persona_key, t.persona_name, "", True)
+        for t in (QQ, alternate)
+    }
+    args = QQ.adapter, QQ.bot_account, UMO, ""
+    old = asyncio.create_task(identity.selected(*args))
+    await asyncio.wait_for(pending.wait(), 3)
+    if change in ("role", "same"):
+        assert await identity.selected(*args) == alternate
+    elif change == "replacement":
+        adapter = SimpleNamespace(**vars(adapter))
+        identity.accounts[QQ.adapter] = adapter, QQ.bot_account
+    elif change == "source":
+        identity.source = "other-host"
+    elif change == "recreated":
+        identity.personas = {
+            QQ.persona_name: Persona("row:different", QQ.persona_name, "", True)
+        }
+    else:
+        config["platform_settings"] = {"id_blacklist": [UMO]}
+    release.set()
+    assert await old == (QQ if change == "same" else None)
+    if change in ("role", "same"):
+        assert identity.selections[UMO] == (alternate, "")
+    else:
+        assert UMO not in identity.selections
+
+
+@pytest.mark.asyncio
+async def test_onebot_active_connections_override_a_stale_cached_login():
+    """An unaddressed proactive send requires one real login, even on a running adapter."""
+    clients = {QQ.bot_account: object()}
+    adapter = SimpleNamespace(
+        meta=lambda: SimpleNamespace(name=QQ.platform, id=QQ.adapter),
+        bot=SimpleNamespace(_wsr_api_clients=clients),
+        send_by_session=lambda *args: None,
+    )
+
+    async def selected(**kwargs):
+        return QQ.persona_name, {"name": QQ.persona_name}, None
+
+    identity = HostIdentity(
+        SimpleNamespace(
+            get_platform_inst=lambda _: adapter,
+            get_config=lambda _: {},
+            persona_manager=SimpleNamespace(resolve_selected_persona=selected),
+        )
+    )
+    identity.source, identity.inventoried = QQ.host_key, True
+    identity.accounts = {QQ.adapter: (adapter, QQ.bot_account)}
+    identity.personas = {
+        QQ.persona_name: Persona(QQ.persona_key, QQ.persona_name, "", True)
+    }
+    assert await identity.can_send(QQ, UMO, "")
+    clients["990002"] = object()
+    assert not await identity.can_send(QQ, UMO, "")
+    del clients[QQ.bot_account]
+    assert not identity.current(QQ)
+    assert login(adapter) == "990002"
+    clients.clear()
+    assert not identity.current(QQ)
+
+
 def test_first_directory_sync_is_not_an_incoming_message(role):
     """Metadata may seed a directory but must not invent activity or consent."""
     c, world, now = role
@@ -364,6 +460,156 @@ def test_first_directory_sync_is_not_an_incoming_message(role):
     assert current.contact == private["id"] and current.previous == 0
     assert value(c, "SELECT count(*) FROM inbox_seen") == 1
     assert value(c, "SELECT max(last_in) FROM contact") == now
+
+
+def test_directory_does_not_duplicate_an_isolated_group(role):
+    """An ordinary group session can replace member-isolated origins for the same login."""
+    c, world, now = role
+    group = "501001"
+    message = Incoming(
+        QQ,
+        f"default:GroupMessage:{USER}_{group}",
+        USER,
+        "访客",
+        group,
+        "手作社",
+        uid(),
+        now,
+    )
+    initial = people.ingest(c, message)
+    ordinary = f"default:GroupMessage:{group}"
+    assert people.attach(c, [(QQ, ordinary, group, "", now)], TZ) == 0
+    same = people.ingest(c, replace(message, umo=ordinary, fingerprint=uid()))
+    assert same.contact == initial.contact and same.subject == initial.subject
+    assert bindings.has_route(c, initial) and bindings.has_route(c, same)
+    assert not bindings.has_route(c, replace(same, epoch=same.epoch + 1))
+    assert not bindings.has_route(c, replace(same, umo="default:GroupMessage:unknown"))
+    assert value(c, "SELECT count(*) FROM audience WHERE world_id=?", (world,)) == 1
+
+
+def test_replaced_persona_inventory_is_not_a_generation_source():
+    """Never use a previous host prompt while the inventory is stale or ambiguous."""
+    manager = SimpleNamespace(personas_v3=None)
+    identity = HostIdentity(SimpleNamespace(persona_manager=manager))
+    identity.source, identity.inventoried = QQ.host_key, True
+    persona = Persona(QQ.persona_key, QQ.persona_name, "偏爱安静地读书", True)
+    identity.personas = {persona.name: persona}
+    assert identity.persona(QQ) == persona.prompt
+    manager.personas_v3 = []
+    assert not identity.persona(QQ)
+    manager.personas_v3 = None
+    identity.personas[persona.name] = replace(persona, reliable=False)
+    assert not identity.persona(QQ)
+
+
+@pytest.mark.asyncio
+async def test_pending_member_profile_cannot_revert_a_live_card(tmp_path):
+    """A stale OneBot response must not overwrite the next read or the stored group card."""
+    db = Database(tmp_path)
+    await db.open()
+    now = clock()
+    group = "501001"
+    first = Incoming(
+        QQ, f"default:GroupMessage:{group}", USER, "旧名片", group, "读书会", uid(), now
+    )
+    changed = replace(first, name="新名片", at=now + 1, fingerprint=uid())
+    pending, release = asyncio.Event(), asyncio.Event()
+
+    async def call(action, **kwargs):
+        if action == "get_login_info":
+            return {"user_id": QQ.bot_account}
+        if action == "get_group_info":
+            return {"group_id": group, "group_name": first.group_name}
+        assert action == "get_group_member_info"
+        card = changed.name
+        if not pending.is_set():
+            pending.set()
+            await release.wait()
+            card = first.name
+        return {"group_id": group, "user_id": USER, "card": card}
+
+    async def selected(*args):
+        return QQ
+
+    async def no_image(*args):
+        return {}
+
+    adapter = SimpleNamespace(get_client=lambda: SimpleNamespace(call_action=call))
+    directory = Directory(
+        SimpleNamespace(
+            enabled=True,
+            db=db,
+            context=SimpleNamespace(get_platform_inst=lambda _: adapter),
+            identity=SimpleNamespace(current=lambda t: t == QQ, selected=selected),
+        )
+    )
+    directory._avatar = no_image
+    try:
+        world = await db.write(lambda c: create_active(c, QQ, "", TZ, now))
+        scope = await db.write(lambda c: people.ingest(c, first))
+        read = asyncio.create_task(directory.read(world, scope.epoch, scope.subject))
+        await asyncio.wait_for(pending.wait(), 3)
+        latest = await db.write(lambda c: people.ingest(c, changed))
+        ctx = await db.read(lambda c: access(c, world, latest.subject, changed.at))
+        directory.observe(latest, changed, ctx)
+        release.set()
+        await read
+        profile = await directory.read(world, scope.epoch, scope.subject)
+        assert profile["card"] == changed.name
+        assert (
+            await db.read(
+                lambda c: value(c, "SELECT name FROM contact WHERE id=?", (latest.subject,))
+            )
+            == changed.name
+        )
+    finally:
+        release.set()
+        await directory.close()
+        await db.close()
+
+
+def test_late_group_arrival_cannot_revert_newer_names_or_admin_state(role):
+    """Host resolution may complete out of order for two messages from one member."""
+    c, world, now = role
+    newest = Incoming(
+        QQ,
+        "default:GroupMessage:501001",
+        USER,
+        "新名片",
+        "501001",
+        "新群名",
+        uid(),
+        now,
+        host_admin=False,
+    )
+    current = people.ingest(c, newest)
+    old = replace(
+        newest,
+        name="旧名片",
+        group_name="旧群名",
+        at=now - 2,
+        fingerprint=uid(),
+        host_admin=True,
+    )
+    assert people.ingest(c, old)
+    ctx = access(c, world, current.subject, now)
+    assert (ctx.contact["name"], ctx.audience["name"]) == ("新名片", "新群名")
+    assert value(c, "SELECT local_name FROM membership") == "新名片"
+    assert not ctx.primary
+
+
+def test_stop_resume_preserves_separate_denials(role):
+    """Restoring basic profile handling must not silently re-enable denied features."""
+    c, world, now = role
+    person = receive(c, QQ, now)
+    people.consent(c, world, person.subject, "memory", False, now)
+    people.consent(c, world, person.subject, "reference", False, now, expires=now + 120)
+    people.consent(c, world, person.subject, "all", False, now + 1)
+    people.consent(c, world, person.subject, "all", True, now + 2)
+    people.consent(c, world, person.subject, "record", True, now + 2)
+    ctx = access(c, world, person.subject, now + 3)
+    assert ctx.allows("record") and not ctx.allows("memory") and not ctx.allows("reference")
+    assert access(c, world, person.subject, now + 120).allows("reference")
 
 
 def test_legacy_webchat_job_never_reaches_the_queue(role):

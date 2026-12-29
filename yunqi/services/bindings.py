@@ -11,6 +11,7 @@ from ..domain.core import (
     Incoming,
     Problem,
     Row,
+    Scope,
     Target,
     clock,
     digest,
@@ -21,7 +22,7 @@ from ..domain.core import (
 from ..domain.policy import settings
 from ..domain.settings import LearningOptions, PersonaData, RoleDefaults, WorldConfig
 from ..storage.database import DB, audit, need, one, rows, value
-from . import model_scope, platforms
+from . import drawing_quota, model_scope, platforms
 
 if TYPE_CHECKING:
     from ..host.identity import HostIdentity
@@ -110,6 +111,26 @@ def audience_target(
     ):
         raise Conflict("这条会话的接入信息已变化，请重新选择用户或群聊。")
     return Target.from_row(target)
+
+
+def has_route(c: DB, s: Scope) -> bool:
+    """Match a verified origin, including a member-isolated group session.
+
+    Args:
+        c: Current database snapshot.
+        s: Original message scope, after binding and platform checks.
+
+    Returns:
+        Whether this exact origin belongs to the audience in the given epoch.
+        The representative UMO stored on a group profile may differ.
+    """
+    return bool(
+        value(
+            c,
+            "SELECT 1 FROM route WHERE world_id=? AND epoch=? AND audience_id=? AND umo=?",
+            (s.world, s.epoch, s.audience, s.umo),
+        )
+    )
 
 
 def binding(c: DB, w: str, epoch: int | None = None, *, editable: bool = True) -> Row:
@@ -416,10 +437,12 @@ def suspend(c: DB, w: str, now: int, *, reason: str = "binding_changed") -> None
         "UPDATE commitment SET state='paused',schedule_at=NULL,revision=revision+1 WHERE world_id=? AND state IN ('active','proposed')",
         (w,),
     )
-    c.execute(
-        "UPDATE background_task SET state='cancelled',reason=?,payload='{}',revision=revision+1 WHERE world_id=? AND state IN ('ready','running')",
-        (reason, w),
-    )
+    with drawing_quota.release_cancelled(c, w):
+        c.execute(
+            """UPDATE background_task SET state='cancelled',reason=?,payload='{}',updated_at=?,revision=revision+1
+            WHERE world_id=? AND state IN ('ready','running')""",
+            (reason, now, w),
+        )
     c.execute("DELETE FROM approval WHERE world_id=?", (w,))
     c.execute(
         "UPDATE draft SET state='draft',revision=revision+1 WHERE world_id=? AND state IN ('approved','scheduled')",
@@ -528,11 +551,12 @@ def rename(c: DB, b: Row, t: Target, now: int) -> None:
     c.execute(
         "UPDATE route SET epoch=? WHERE world_id=? AND epoch=?", (epoch, w, b["epoch"])
     )
-    c.execute(
-        """UPDATE background_task SET state='cancelled',reason='binding_changed',payload='{}',updated_at=?,revision=revision+1
-        WHERE world_id=? AND epoch<>? AND state='ready'""",
-        (now, w, epoch),
-    )
+    with drawing_quota.release_cancelled(c, w):
+        c.execute(
+            """UPDATE background_task SET state='cancelled',reason='binding_changed',payload='{}',updated_at=?,revision=revision+1
+            WHERE world_id=? AND epoch<>? AND state='ready'""",
+            (now, w, epoch),
+        )
 
 
 def destination(

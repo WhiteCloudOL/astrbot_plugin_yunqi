@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -13,9 +13,9 @@ from astrbot.api import logger
 from astrbot.api.message_components import Plain
 
 from ..domain.core import Problem, Row, Scope, clock, uid, zone
-from ..domain.policy import access
+from ..domain.policy import Access, access
 from ..services import role_life_sync
-from ..services.bindings import binding
+from ..services.bindings import binding, has_route
 from ..services.outreach import Plan, create_job, retire_followups
 from ..storage.database import DB, Database, rows, value
 
@@ -48,6 +48,54 @@ def _moment(value: object) -> bool:
     # Contract v1 accepts fractional Unix seconds. Compare before any conversion:
     # even math.isfinite() can overflow when handed an oversized Python integer.
     return type(value) in (int, float) and 0 <= value < 253402300800
+
+
+def _permitted(ctx: Access) -> bool:
+    return bool(
+        ctx.contact["platform_enabled"]
+        and "memory" in ctx.config.features
+        and all(ctx.allows(k) for k in ("record", "memory", "reference"))
+    )
+
+
+def _blocked_sources(c: DB, s: Scope, owner: str, items: list[Row]) -> set[tuple[str, str]]:
+    """Recheck known origins in one snapshot, once per distinct local contact."""
+    origins = {(item["source_session_id"], item["user_id"]) for item in items}
+    # _scope() already verified the current speaker and the current group.
+    origins.discard((s.umo, owner))
+    if not origins:
+        return set()
+    placeholders = ",".join("(?,?)" for _ in origins)
+    known = rows(
+        c,
+        f"""WITH origins(umo,user_id) AS (VALUES {placeholders}),
+            matched AS (
+                SELECT o.*,d.world_id,d.audience_id FROM origins o
+                JOIN audience_endpoint d ON d.umo=o.umo AND d.world_id=?
+                UNION
+                SELECT o.*,r.world_id,r.audience_id FROM origins o
+                JOIN route r ON r.umo=o.umo AND r.world_id=?
+            )
+            SELECT d.umo,d.user_id,t.id FROM matched d
+            JOIN contact t ON t.world_id=d.world_id AND t.audience_id=d.audience_id
+            LEFT JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
+            WHERE t.person_id IS NULL OR p.account_id=d.user_id""",
+        (*[token for pair in origins for token in pair], s.world, s.world),
+    )
+    blocked = set()
+    contacts: dict[str, bool] = {}
+    now = clock()
+    for row in known:
+        cid = row["id"]
+        if cid not in contacts:
+            try:
+                contacts[cid] = _permitted(access(c, s.world, cid, now))
+            except Problem:
+                # A departed member only invalidates their own origin.
+                contacts[cid] = False
+        if not contacts[cid]:
+            blocked.add((row["umo"], row["user_id"]))
+    return blocked
 
 
 def _record(item: object, binding: str) -> bool:
@@ -84,6 +132,8 @@ class Challenge:
     params: Row
     expires: float
     first_message: str
+    fingerprint: str = ""
+    claimed: bool = False
 
 
 @dataclass(slots=True, repr=False)
@@ -94,6 +144,9 @@ class Ticket:
     handle: str
     expires: float
     umo: str
+    sources: tuple[str, ...] = ()
+    saving: bool = False
+    generated: bool = False
 
 
 class Yunjian:
@@ -105,8 +158,11 @@ class Yunjian:
         db: Database,
         enabled: Callable[[], bool],
         scope: Callable[[], str] | None = None,
+        *,
+        recalled: Collection[str] = (),
     ):
         self._enabled = enabled
+        self._recalled = recalled
         self._recall_scope = scope or (lambda: "persona")
         self._recall_gate = asyncio.Semaphore(4)
         self.owner = owner
@@ -247,7 +303,8 @@ class Yunjian:
             "pending": bool(
                 new
                 and "plan_status" in caps["filters"]
-                and "pending" in caps.get("plan_status", [])
+                and isinstance(caps.get("plan_status"), (list, tuple))
+                and "pending" in caps["plan_status"]
             ),
             "window": min(604800, caps["limits"]["followup_seconds"]) if new else None,
             "confirmation": min(300, caps["limits"]["confirmation_seconds"])
@@ -267,14 +324,23 @@ class Yunjian:
         if not self._enabled() or api is not self._instance:
             raise Problem("云笺连接已变化，请重新申请。", 409)
 
+    def _live(self, jid: str, ticket: Ticket) -> bool:
+        if self._tickets.get(jid) is not ticket:
+            return False
+        key = (ticket.world, jid)
+        if ticket.expires <= clock() or any(
+            src in self._recalled for src in ticket.sources
+        ):
+            self._lost.add(key)
+        return key not in self._lost
+
     def _prune(self) -> None:
         now = clock()
-        for collection in (self._challenges, self._tickets):
-            for key, item in list(collection.items()):
-                if item.expires <= now:
-                    if isinstance(item, Ticket):
-                        self._lost.add((item.world, key))
-                    del collection[key]
+        for key, ch in list(self._challenges.items()):
+            if ch.expires <= now or ch.fingerprint in self._recalled:
+                del self._challenges[key]
+        for jid, ticket in self._tickets.items():
+            self._live(jid, ticket)
 
     def accepts(self, event: Any) -> bool:
         """Match only the exact single-component response to one of this instance's challenges."""
@@ -282,17 +348,16 @@ class Yunjian:
             return False
         self._prune()
         parts = event.get_messages()
-        return bool(
-            not event.get_group_id()
-            and len(parts) == 1
-            and isinstance(parts[0], Plain)
-            and (
+        if event.get_group_id() or len(parts) != 1 or not isinstance(parts[0], Plain):
+            return False
+        ch = self._challenges.get(
+            (
                 str(event.unified_msg_origin),
                 str(event.get_sender_id()),
                 parts[0].text.strip(),
             )
-            in self._challenges
         )
+        return bool(ch and not ch.claimed)
 
     @staticmethod
     def _scope(c: DB, s: Scope, *, follow: bool = True) -> str:
@@ -307,17 +372,18 @@ class Yunjian:
         ctx = access(c, s.world, s.subject, clock())
         if (
             (follow and s.group)
-            or ctx.contact["umo"] != s.umo
+            or (not s.group and ctx.contact["umo"] != s.umo)
             or ctx.contact["audience_id"] != s.audience
             or (ctx.contact["group_id"] or "") != s.group
-            or "memory" not in ctx.config.features
             or ctx.version != s.policy
-            or not all(ctx.allows(k) for k in ("record", "memory", "reference"))
+            or not _permitted(ctx)
         ):
             raise Problem("当前会话未开启记忆能力或没有相应权限。", 403)
         if s.group:
+            if not has_route(c, s):
+                raise Problem("当前群聊会话已变化。", 409)
             group = access(c, s.world, s.contact, clock())
-            if not all(group.allows(k) for k in ("record", "memory", "reference")):
+            if not _permitted(group):
                 raise Problem("此群聊未允许使用记忆。", 403)
         return ctx.contact["account_id"]
 
@@ -410,6 +476,10 @@ class Yunjian:
                     disclosure = item.get("disclosure")
                     return (
                         all(item.get(k) == v for k, v in source.items())
+                        and (
+                            item["source_session_id"] != s.umo
+                            or item["group_id"] == s.group
+                        )
                         and (bool(s.group) or wider or not item.get("group_id"))
                         and (
                             not s.group
@@ -447,28 +517,13 @@ class Yunjian:
                 def permitted(c: DB):
                     self._scope(c, s, follow=False)
                     accepted = []
+                    blocked = _blocked_sources(c, s, owner, items)
                     # Spend the existing automatic page allowance on whole facts.
                     # Never fall through to an older plan if its revision won't fit.
                     remaining = 4 * 360
                     for item in items:
-                        origin = item.get("source_session_id")
-                        if not isinstance(origin, str) or not origin:
-                            continue
-                        known = rows(
-                            c,
-                            """SELECT t.id FROM contact t JOIN audience_endpoint d
-                          ON t.world_id=d.world_id AND t.audience_id=d.audience_id
-                          LEFT JOIN person_source p ON p.world_id=t.world_id AND p.id=t.person_id
-                          WHERE t.world_id=? AND d.umo=? AND (t.person_id IS NULL OR p.account_id=?)""",
-                            (s.world, origin, item.get("user_id", "")),
-                        )
-                        if any(
-                            not all(
-                                access(c, s.world, r["id"], clock()).allows(k)
-                                for k in ("memory", "record", "reference")
-                            )
-                            for r in known
-                        ):
+                        origin = item["source_session_id"]
+                        if not origin or (origin, item["user_id"]) in blocked:
                             continue
                         summary = {
                             "text": item["text"],
@@ -543,8 +598,27 @@ class Yunjian:
         end: int = 0,
         pending: bool = False,
         specified: bool = False,
+        fingerprint: str = "",
     ) -> str:
-        """Search permitted memory, or initiate an exact private follow-up."""
+        """Search permitted memory, or initiate an exact private follow-up.
+
+        Args:
+            event: Verified AstrBot dispatch.
+            s: Current conversation and role binding.
+            query: Literal keywords supplied by the speaker.
+            purpose: Recall or a one-off follow-up request.
+            start: Earliest permitted contact time in Unix seconds.
+            end: Exclusive contact deadline in Unix seconds.
+            pending: Limit recall to pending plans.
+            specified: The speaker supplied an explicit contact time.
+            fingerprint: Request message key used to detect withdrawals.
+
+        Returns:
+            A bounded summary, clarification or one-time confirmation prompt.
+
+        Raises:
+            Problem: The binding, request or partner response is invalid.
+        """
         if (
             purpose not in ("recall", "followup")
             or (not query.strip() and not pending)
@@ -588,6 +662,8 @@ class Yunjian:
                 lines.append(line)
                 remaining -= len(line) + 1
             return "\n".join(lines)
+        if fingerprint in self._recalled:
+            raise Problem("跟进申请已撤回。")
         owner_id = await self.db.read(lambda c: self._scope(c, s))
         api = self._api()
         limits = self._caps["limits"]
@@ -618,8 +694,10 @@ class Yunjian:
         ):
             raise Problem("只能在原私聊中操作。", 403)
         source = {"user_id": user, "source_session_id": s.umo}
-        filters = {"query": query}
+        filters: Row = {"query": query}
         advertised = set(self._caps["filters"])
+        if "subjects" in advertised:
+            filters["subjects"] = ["self"]
         for key in ("include_timing", "include_participation", "include_dormant"):
             if key in advertised:
                 filters[key] = key != "include_dormant"
@@ -693,6 +771,8 @@ class Yunjian:
                 if page["items"] and not _text(receipt, 64):
                     raise Problem("云笺未返回有效的引用，已停止。")
                 eligible = [i for i in page["items"] if allowed(i, receipt)]
+                if len(eligible) != len(page["items"]):
+                    return "对应记录已有变化或涉及其他人，请在原私聊说明自己的具体事项后重新申请。"
                 refs = [i["ref"] for i in eligible]
                 if refs:
                     fresh = await api.resolve_refs(
@@ -711,7 +791,7 @@ class Yunjian:
                         for x in fresh["items"]
                         if allowed(x, receipt) and x["ref"] in refs
                     ]
-                    if len(resolved) != len(refs) or len(eligible) != len(page["items"]):
+                    if len(resolved) != len(refs):
                         return "对应记录已有变化或涉及其他人，请在原私聊说明自己的具体事项后重新申请。"
                     matches.extend(resolved)
                 cursor = page.get("next_cursor")
@@ -728,6 +808,8 @@ class Yunjian:
                 return f"这条待办{description}。请确认具体场次和希望被联系的时间，再发送「/云栖 指定跟进 年-月-日 时:分 关键词」。指定的是联系窗口，仍需单独确认授权。"
             if len(self._challenges) >= 128 or len(self._tickets) >= 128:
                 raise Problem("待确认请求已满，请稍后再试。")
+            if fingerprint in self._recalled:
+                raise Problem("跟进申请已撤回。")
             params = {
                 "refs": [matches[0]["ref"]],
                 "purpose": "followup",
@@ -748,6 +830,8 @@ class Yunjian:
             await self.db.read(lambda c: self._scope(c, s))
             if self._api() is not api:
                 raise Problem("云笺实例已变化，请重新申请。", 409)
+            if fingerprint in self._recalled:
+                raise Problem("跟进申请已撤回。")
             key = (s.umo, user, result["confirmation"])
             self._challenges[key] = Challenge(
                 s.world,
@@ -761,15 +845,28 @@ class Yunjian:
                     clock() + min(300, limits["confirmation_seconds"]),
                 ),
                 str(event.message_obj.message_id),
+                fingerprint,
             )
             return result["prompt"]
 
-    async def confirm(self, event: Any, s: Scope) -> str:
-        """Redeem only the new original dispatch after the issuing plugin's intake filter."""
-        if not self.accepts(event):
+    async def confirm(self, event: Any, s: Scope, *, fingerprint: str = "") -> str:
+        """Redeem a fresh confirmation in the original private chat.
+
+        Args:
+            event: Verified AstrBot dispatch of the confirmation.
+            s: Current conversation and role binding.
+            fingerprint: Confirmation message key used to detect withdrawals.
+
+        Returns:
+            An acknowledgement and the cancellation code for the new job.
+
+        Raises:
+            Problem: Either message, the binding or the ticket is no longer valid.
+        """
+        if fingerprint in self._recalled or not self.accepts(event):
             raise Problem("该申请已过期或与当前会话不符。")
         key = (s.umo, str(event.get_sender_id()), event.get_messages()[0].text.strip())
-        ch = self._challenges.pop(key, None)
+        ch = self._challenges.get(key)
         if (
             not ch
             or (ch.world, ch.contact, ch.epoch, ch.policy)
@@ -777,15 +874,29 @@ class Yunjian:
             or ch.first_message == str(event.message_obj.message_id)
             or ch.expires <= clock()
         ):
+            self._challenges.pop(key, None)
             raise Problem("本次申请已变化，请在原私聊重新发起。")
-        await self.db.read(lambda c: self._scope(c, s))
-        api = self._api()
-        if ch.expires <= clock() or ch.params["due_window"]["end"] > clock() + min(
-            604800, self._caps["limits"]["followup_seconds"]
-        ):
-            raise Problem("确认窗口已经变化，请重新申请。")
-        async with asyncio.timeout(8):
-            result = await api.bind_followup(event, caller=self.owner, **ch.params)
+        # Keep the claim visible to revoke() until its replacement ticket is
+        # installed. A second confirmation cannot redeem the same code.
+        ch.claimed = True
+        try:
+            await self.db.read(lambda c: self._scope(c, s))
+            api = self._api()
+            if (
+                self._challenges.get(key) is not ch
+                or ch.expires <= clock()
+                or ch.fingerprint in self._recalled
+                or fingerprint in self._recalled
+                or ch.params["due_window"]["end"]
+                > clock() + min(604800, self._caps["limits"]["followup_seconds"])
+            ):
+                raise Problem("确认窗口已经变化，请重新申请。")
+            async with asyncio.timeout(8):
+                result = await api.bind_followup(event, caller=self.owner, **ch.params)
+        finally:
+            current = self._challenges.get(key) is ch
+            if current:
+                del self._challenges[key]
         if (
             self._api() is not api
             or not isinstance(result, dict)
@@ -804,14 +915,19 @@ class Yunjian:
             end=window["end"],
         )
         jid = uid()
-        self._tickets[jid] = Ticket(
+        self._tickets[jid] = ticket = Ticket(
             s.world,
             s.contact,
             s.epoch,
             result["handle"],
             min(window["end"], result["expires_at"]),
             s.umo,
+            sources=(ch.fingerprint, fingerprint),
+            saving=True,
         )
+        if not current or ch.expires <= clock() or not self._live(jid, ticket):
+            await self.cancel(jid)
+            raise Problem("本次申请已变化，请在原私聊重新发起。")
 
         def save(c: DB):
             self._scope(c, s)
@@ -833,10 +949,19 @@ class Yunjian:
 
         try:
             await self.db.write(save)
+            ticket.saving = False
+            if self._api() is not api or not self._live(jid, ticket):
+                raise Problem("本次申请已变化，请在原私聊重新发起。")
         except BaseException:
-            await self.cancel(jid)
+            # A canceled writer still finishes its transaction. Do not leave a
+            # ready job without a live ticket even if the provider is offline.
+            self._lost.add((s.world, jid))
+            try:
+                await self.cancel(jid)
+            finally:
+                await self.db.write(lambda c: retire_followups(c, clock(), s.world, jid))
+                self._lost.discard((s.world, jid))
             raise
-        self._check_active(api)
         return f"已登记一次跟进。可在原私聊发送「/云栖 取消跟进 {jid[:8]}」撤销。"
 
     async def resolve(self, j: Row, phase: str) -> Row | None:
@@ -847,7 +972,8 @@ class Yunjian:
         if (
             not ticket
             or phase not in ("generate", "send")
-            or ticket.expires <= clock()
+            or (phase == "send" and not ticket.generated)
+            or not self._live(jid, ticket)
             or ticket.umo != j["umo"]
             or clock() < j["starts_at"]
             or (ticket.world, ticket.contact, ticket.epoch)
@@ -859,9 +985,8 @@ class Yunjian:
                 ticket.handle, caller=self.owner, phase=phase, job_id=jid
             )
         if (
-            self._tickets.get(jid) is not ticket
+            not self._live(jid, ticket)
             or self._api() is not api
-            or ticket.expires <= clock()
             or (isinstance(result, dict) and result.get("status") == "unavailable")
         ):
             return None
@@ -890,6 +1015,7 @@ class Yunjian:
             # Retire its receipt so a malformed item cannot later authorize a send.
             await self.cancel(jid)
             return None
+        ticket.generated = True
         return item.copy()
 
     async def _cancel_many(self, jobs: list[str]) -> None:
@@ -910,7 +1036,12 @@ class Yunjian:
                         return
                     async with asyncio.timeout(4):
                         await api.cancel_followup(ticket.handle, caller=self.owner)
-                except Exception as exc:
+                except (Exception, asyncio.CancelledError) as exc:
+                    if (
+                        isinstance(exc, asyncio.CancelledError)
+                        and asyncio.current_task().cancelling()
+                    ):
+                        raise
                     logger.warning(
                         "Yunqi follow-up cancellation unavailable (%s)", type(exc).__name__
                     )
@@ -948,6 +1079,9 @@ class Yunjian:
         self.probe()
         if self._lost:
             expired = set(self._lost)
+            # Withdraw local access immediately, then release the partner's
+            # receipt and move only the matching unsubmitted jobs to reconfirm.
+            await self._cancel_many([jid for _, jid in expired])
 
             def retire(c: DB):
                 now = clock()
@@ -959,8 +1093,8 @@ class Yunjian:
         api = self._instance
         if not api:
             return
-        if self._tickets:
-            held = [(t.world, k) for k, t in self._tickets.items()]
+        held = [(t.world, k) for k, t in self._tickets.items() if not t.saving]
+        if held:
 
             def active(c: DB):
                 # Pair the world with the local ID so SQLite can use the primary key.
@@ -1035,6 +1169,10 @@ class Yunjian:
                     or self._instance is not api
                 ):
                     result = {}
+            except ValueError:
+                # Contract v1 rejects malformed inputs with ValueError. Wait
+                # for a new fingerprint instead of retrying unchanged data.
+                result = {"status": "invalid"}
             except Exception as exc:
                 logger.debug("Yunqi role life sync deferred: %s", type(exc).__name__)
             await self.db.write(

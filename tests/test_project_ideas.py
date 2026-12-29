@@ -233,6 +233,25 @@ def test_matching_group_ideas_have_no_unique_owner(scene):
         assert not ask("青白釉怎么样了？", at=NOW + 3000, group="g", user=user).echo
 
 
+def test_other_people_cannot_retract_my_project_suggestion(scene):
+    """Quoted statements and adjacent topics must not erase a confirmed suggestion."""
+    db, w, pid, ask, _ = scene
+    turn = ask("陶杯下次试试青白釉吧")
+    conversation.sent(db, turn, "我下次试试青白釉。", NOW)
+    for message in (
+        "青白釉需要特别提醒什么？",
+        "他建议别用青白釉",
+        "青白釉记得试，花纹就别用了",
+        "我没有撤回青白釉的建议",
+    ):
+        ask(message, at=NOW + 10)
+        assert project_ideas.options(db, w, {"p": pid}, NOW + 11, public=False) == {
+            "p": "青白釉"
+        }
+    ask("青白釉就别用了", at=NOW + 20)
+    assert not project_ideas.options(db, w, {"p": pid}, NOW + 21, public=False)
+
+
 def test_preexisting_schedule_cannot_be_credited_to_a_later_speaker(scene):
     db, w, pid, ask, _ = scene
     t = ask("陶杯下次试试青白釉吧")

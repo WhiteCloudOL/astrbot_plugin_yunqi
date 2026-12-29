@@ -34,19 +34,31 @@ export const same = (a: unknown, b: unknown) =>
   JSON.stringify(a) === JSON.stringify(b);
 
 // A contact receives resolved limits and the exact set of categories it owns.
-export function contactDraft(p: Row) {
+export function contactDraft(p: Row, now: number) {
+  // Expired rules are still available to import explicitly. Start from the
+  // active parent so a new limit cannot silently renew unrelated preferences.
+  const expiredRules = !!p.rules.expires_at && p.rules.expires_at <= now;
+  const overrides = expiredRules ? {} : p.rules;
   return {
     base: p.inherited,
-    pinned: Object.keys(p.rules).filter(
+    expiredRules,
+    pinned: Object.keys(overrides).filter(
       (k) => k !== "per_kind" || !p.kind_pins,
     ),
-    kindPins: p.kind_pins,
-    rules: { ...p.inherited, ...p.rules },
+    kindPins: expiredRules && p.kind_pins ? [] : p.kind_pins,
+    rules: { ...p.inherited, ...overrides },
   };
 }
 
 // Compare with the original parent so an unrelated edit never pins a newer inherited limit.
-export function contactRuleChanges(form: Row, original: Row) {
+export function contactChanges(form: Row, original: Row, now: number) {
+  const permissions: Row = {};
+  for (const [key, command] of Object.entries<Row>(form.permissions)) {
+    if (same(command, original.permissions[key])) continue;
+    if (command.expires_at && command.expires_at <= now)
+      throw new Error("单项权限的截止时间已过，请清除或延长有效期。");
+    permissions[key] = command;
+  }
   const rules: Row = {};
   let kindPins: string[] | undefined;
   for (const [key, value] of Object.entries(form.rules || {})) {
@@ -70,11 +82,16 @@ export function contactRuleChanges(form: Row, original: Row) {
     }
   }
   const names = Object.keys(rules);
-  if (
-    names.length === Object.keys(original.rules).length &&
-    names.every((k) => same(rules[k], original.rules[k])) &&
-    same(kindPins, original.kind_pins ?? undefined)
-  )
-    return;
-  return { rules, kind_pins: kindPins };
+  const changed = form.expiredRules
+    ? !!names.length
+    : names.length !== Object.keys(original.rules).length ||
+      names.some((k) => !same(rules[k], original.rules[k])) ||
+      !same(kindPins, original.kind_pins ?? undefined);
+  if (changed && rules.expires_at && rules.expires_at <= now)
+    throw new Error("联系策略的截止时间已过，请清除或延长有效期。");
+  if (!changed && !Object.keys(permissions).length) return;
+  return {
+    ...(changed ? { rules, kind_pins: kindPins } : {}),
+    ...(Object.keys(permissions).length ? { permissions } : {}),
+  };
 }

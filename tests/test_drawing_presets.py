@@ -11,6 +11,7 @@ from active_roles import create_active
 from PIL import Image
 
 from yunqi.adapters.images import Files, Images, ImageSettings
+from yunqi.domain import layers
 from yunqi.domain.core import (
     Conflict,
     Incoming,
@@ -23,7 +24,8 @@ from yunqi.domain.core import (
     zone,
 )
 from yunqi.domain.decisions import assess, job_row
-from yunqi.domain.policy import settings
+from yunqi.domain.policy import access, settings
+from yunqi.domain.scopes import row_keys
 from yunqi.domain.settings import CreativePolicy, Profile, ScenePreset, WorldConfig
 from yunqi.jobs import background, leases
 from yunqi.services import creative, initiative, life, media, people
@@ -250,7 +252,10 @@ def test_space_cover_is_independent_and_falls_back_to_text(tmp_path, configured)
             )
 
 
-def test_autonomous_art_waits_and_attaches_to_one_permitted_candidate(tmp_path):
+@pytest.mark.parametrize("session_only", [False, True])
+def test_autonomous_art_waits_and_attaches_to_one_permitted_candidate(
+    tmp_path, session_only
+):
     now = int(datetime(2026, 12, 18, 12, tzinfo=zone("Asia/Shanghai")).timestamp())
     with closing(migrate(tmp_path / "test.sqlite")) as c:
         w = world(c, now)
@@ -305,6 +310,13 @@ def test_autonomous_art_waits_and_attaches_to_one_permitted_candidate(tmp_path):
         background.enqueue(
             c, w, 1, background.Task(kind="images", draw=draw), now, auto=True
         )
+        if session_only:
+            # A queued artwork is still relevant when delivery is narrowed to one chat.
+            c.execute("UPDATE world_settings SET delivery=0 WHERE world_id=?", (w,))
+            info = access(c, w, contact.contact, now).contact
+            scope = row_keys(info)[-1]
+            original = layers.lookup(c, [scope])[scope]["patch"]
+            layers.store(c, scope, {**original, "proactive_delivery": True}, "bot", info)
         assert initiative.consider(c, now)[0][:2] == ("wait", "asset")
         candidate = need(
             c,
@@ -329,6 +341,9 @@ def test_autonomous_art_waits_and_attaches_to_one_permitted_candidate(tmp_path):
         )
         leased = leases.claim(c, w, candidate["job_id"], now)
         assert leased and leased["asset"]["id"] == picture
+        if session_only:
+            assert leased["contact_id"] == contact.contact
+            layers.store(c, scope, original, "bot", info)
         assert initiative.consider(c, now) == []
         assert (
             c.execute(
@@ -340,7 +355,54 @@ def test_autonomous_art_waits_and_attaches_to_one_permitted_candidate(tmp_path):
         assert leases.recheck(c, leased, now).code == "delivery_off"
 
 
-def test_refinement_preserves_appearance_and_text_only_transport(tmp_path):
+@pytest.mark.asyncio
+async def test_retirement_rechecks_lost_last_reference_during_file_scan(
+    tmp_path, monkeypatch
+):
+    """Deleting a second copy during a sweep must not lose its pending cleanup."""
+    db = Database(tmp_path)
+    await db.open()
+    files = Files()
+    try:
+        now = clock()
+        buf = io.BytesIO()
+        Image.new("RGB", (16, 12), "white").save(buf, format="PNG")
+        file = media.store_image(tmp_path, buf.getvalue())
+        w = await db.write(lambda c: world(c, now))
+        ids = await db.write(
+            lambda c: [
+                media.save_asset(c, w, media.Asset(title=name), now, file=file)
+                for name in ("one", "two")
+            ]
+        )
+
+        async def remove(ident):
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE asset SET visibility='removed' WHERE world_id=? AND id=?",
+                    (w, ident),
+                )
+            )
+
+        await remove(ids[0])
+        worker = files.run
+
+        async def concurrently(scan):
+            await remove(ids[1])
+            return await worker(scan)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(files, "run", concurrently)
+            await files.retire(db)
+        await files.retire(db)
+        for small in (False, True):
+            assert not media.image_path(tmp_path, file["hash"], small).exists()
+    finally:
+        await files.close()
+        await db.close()
+
+
+def test_refinement_preserves_appearance_and_text_only_transport(tmp_path, monkeypatch):
     async def run():
         db = Database(tmp_path)
         await db.open()
@@ -408,6 +470,23 @@ def test_refinement_preserves_appearance_and_text_only_transport(tmp_path):
             result = await images.draw(job, draw, "")
             item = await db.read(lambda c: media.asset(c, w, result["ids"][0], now))
             assert item["source"] == "generate"
+            original = media.store_image
+            partial = []
+
+            def interrupt(root, raw, **kwargs):
+                buf = io.BytesIO()
+                Image.new("RGB", (13, 12), "pink").save(buf, format="PNG")
+                partial.append(original(root, buf.getvalue(), **kwargs)["hash"])
+                raise OSError("Thumbnail write failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(media, "store_image", interrupt)
+                with pytest.raises(OSError):
+                    await images.draw(job, draw, "")
+            await files.retire(db)
+            assert media.image_path(tmp_path, item["hash"]).exists()
+            for small in (False, True):
+                assert not media.image_path(tmp_path, partial[0], small).exists()
             await db.write(
                 lambda c: save_config(
                     c, w, cfg.model_copy(update={"self_prompt": "不同设定"}), now

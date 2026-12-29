@@ -60,7 +60,6 @@ const states: Record<string, string> = {
   sent: "已发送",
   stopped: "已结束",
 };
-const drafts = new Map<string, Row>();
 const queue = ref<HTMLElement>();
 const detail = ref<HTMLElement>();
 const planView = ref<InstanceType<typeof QueuePlan>>();
@@ -78,6 +77,13 @@ const list = useList(
 const filtered = computed(
   () => !!(list.search || selectedContact.value || kind.value),
 );
+watch(
+  () => list.summary,
+  (summary) => {
+    if (!filtered.value && typeof summary.pending === "number")
+      state.pending = summary.pending;
+  },
+);
 function clearFilters() {
   releasePin();
   list.search = "";
@@ -86,8 +92,8 @@ function clearFilters() {
   picked.value = {};
 }
 
-// A refresh only returns the first page. A missing row is not evidence that
-// the selected plan disappeared until we reach the end or reload its detail.
+// A partially loaded queue cannot prove that the selected plan disappeared.
+// Wait for the end of the list or a refresh of the plan itself.
 const chosenId = computed(() => selected.value || list.rows[0]?.id || "");
 watch(
   () => list.rows,
@@ -162,11 +168,14 @@ async function newFilteredPlan() {
   const id = selectedContact.value;
   if (id) {
     if (picked.value.id !== id) {
+      const visit = state.visit;
       const loaded = await action(async () => {
         const r = await api("person", { id }, true);
+        if (visit !== state.visit || selectedContact.value !== id) return;
         picked.value = { id, label: r.name, kind: r.kind };
       });
-      if (!loaded || selectedContact.value !== id) return;
+      if (!loaded || visit !== state.visit || selectedContact.value !== id)
+        return;
     }
     state.planSeed = { id, label: picked.value.label, kind: picked.value.kind };
   }
@@ -342,8 +351,8 @@ function person(r: Row) {
 function refresh() {
   if (document.hidden || state.busy || state.newPlan || history || policy)
     return;
-  // The jobs endpoint returns at most 60 rows. Keep an expanded queue intact
-  // until a manual refresh, a filter change or a successful mutation.
+  // Avoid polling more than one server page. A manual refresh or save still
+  // revalidates the entire loaded queue.
   if (!list.loading && list.rows.length <= 60) list.load(false, true);
   planView.value?.refresh();
   if (showOverview.value) reloadOverview(true);
@@ -532,7 +541,6 @@ onBeforeUnmount(() => clearInterval(timer));
           :key="chosenId"
           ref="planView"
           :id="chosenId"
-          :drafts="drafts"
           @loaded="openItem"
           @updated="updated"
         />

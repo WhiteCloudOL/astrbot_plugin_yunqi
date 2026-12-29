@@ -2,7 +2,7 @@
 import SearchSelect from "./SearchSelect.vue";
 import AudiencePicker from "./AudiencePicker.vue";
 import TimeWindowEditor from "./TimeWindowEditor.vue";
-import { computed, reactive, ref, onBeforeUnmount } from "vue";
+import { computed, reactive, ref, onBeforeUnmount, watch } from "vue";
 import {
   ArrowRight,
   Check,
@@ -22,6 +22,7 @@ import {
   api,
   state,
   current,
+  useDraft,
   useLoad,
   FOREVER,
   action,
@@ -102,6 +103,36 @@ if (!jobId && state.planSeed.event) {
   form.event = state.planSeed.event.id;
   chooseEvent(state.planSeed.event);
 }
+const draft = useDraft();
+if (!jobId) {
+  // A profile shortcut, an event and the general composer must not exchange
+  // recipients or content. Only explicit cancellation abandons a draft.
+  const { id, event: seed, scenario, start, topic } = state.planSeed;
+  draft.open(
+    "arrange/" +
+      JSON.stringify([id, seed?.id, seed?.revision, scenario, start, topic]),
+    {
+      values: form,
+      contact: contact.value ?? null,
+      event: event.value ?? null,
+    },
+  );
+  Object.assign(form, draft.form.values);
+  draft.form.values = form;
+  contact.value = draft.form.contact ?? undefined;
+  event.value = draft.form.event ?? undefined;
+  watch([contact, event], ([target, source]) => {
+    draft.form.contact = target ?? null;
+    draft.form.event = source ?? null;
+  });
+}
+function cancel() {
+  if (review.value) review.value = false;
+  else {
+    draft.discard();
+    emit("close");
+  }
+}
 onBeforeUnmount(() => (state.planSeed = {}));
 const valid = computed(
   () =>
@@ -121,8 +152,12 @@ function changeContact(r: Row) {
   if (contact.value?.id && contact.value.id === r.id) return;
   const switched = contact.value?.id && contact.value.id !== r.id;
   contact.value = r;
-  form.kind = group.value ? "group_open" : "promise";
-  form.repeat = "once";
+  if (switched || group.value) {
+    form.kind = group.value ? "group_open" : "promise";
+    form.repeat = "once";
+    form.until = null;
+    form.shared = "";
+  }
   if (
     switched ||
     (group.value && event.value?.id && event.value.visibility !== "public")
@@ -130,9 +165,9 @@ function changeContact(r: Row) {
     form.event = "";
     form.topic = "";
     form.needs_image = false;
+    form.asset = form.mention = form.approved_text = "";
     event.value = undefined;
   }
-  form.asset = form.mention = form.shared = form.approved_text = "";
 }
 function chooseEvent(r: Row) {
   event.value = r;
@@ -158,6 +193,8 @@ async function save() {
       until:
         form.kind === "ritual" && form.repeat !== "once" ? form.until : null,
     });
+    if (typeof result.pending === "number") state.pending = result.pending;
+    draft.discard();
     emit("close");
     state.version++;
     if (state.page !== "people") go("outreach", { id: result.id });
@@ -189,6 +226,9 @@ function openSettings() {
   >
     <template v-if="!review">
       <div class="plan-form stack">
+        <p v-if="draft.restored" class="callout" role="status">
+          已恢复未保存的安排。请核对联系对象和时间，点「取消」可放弃草稿。
+        </p>
         <div class="who">
           <div class="field">
             <span>联系对象</span
@@ -441,10 +481,7 @@ function openSettings() {
       </p>
     </template>
     <template #footer>
-      <UiButton
-        class="secondary"
-        @click="review ? (review = false) : emit('close')"
-      >
+      <UiButton class="secondary" @click="cancel">
         {{ review ? "返回修改" : "取消" }}
       </UiButton>
       <UiButton

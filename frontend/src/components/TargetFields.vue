@@ -34,6 +34,7 @@ watch(one, (choice) => {
     /></span>
     <SearchSelect
       :model-value="target"
+      :disabled="!!state.busy"
       :label="profiles ? '目标人设或会话' : '实际会话身份'"
       :placeholder="
         options.length
@@ -70,6 +71,7 @@ watch(one, (choice) => {
     /></span>
     <SearchSelect
       v-model="group"
+      :disabled="!!state.busy"
       label="会话范围"
       :options="[
         { value: '', title: '按人设管理' },

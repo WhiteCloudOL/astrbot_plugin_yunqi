@@ -1,7 +1,9 @@
 """Guard dashboard edits against stale writes, changed permissions and duplicate sends."""
 
+import asyncio
 from contextlib import closing
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from active_roles import create_active
@@ -21,7 +23,8 @@ from yunqi.domain.decisions import job_row
 from yunqi.domain.settings import WorldConfig
 from yunqi.jobs import background, leases
 from yunqi.jobs.dispatch import Dispatch
-from yunqi.services import conversation, outreach, people, preferences
+from yunqi.services import conversation, life, outreach, people, planner, preferences
+from yunqi.services.delivery import Delivery
 from yunqi.services.prompts import Prompts
 from yunqi.storage.database import Database, migrate, value
 from yunqi.web import forms, operations, views
@@ -90,6 +93,189 @@ async def test_paused_queue_sleeps_resumes_and_expires(queue, tmp_path, monkeypa
         await db.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cause", ["host", "provider", "timeout"])
+async def test_interrupted_preflight_defers_without_losing_a_worker(
+    queue, tmp_path, monkeypatch, cause
+):
+    """A cancelled host operation must not cancel the worker or create a hot retry loop."""
+    c, world, plan, jid = queue
+    db = Database(tmp_path)
+    probes = []
+
+    async def can_send(*_, **__):
+        if cause == "provider":
+            return True
+        probes.append("host")
+        if cause == "timeout":
+            await asyncio.Future()
+        raise asyncio.CancelledError
+
+    async def select(*_):
+        probes.append("provider")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("yunqi.jobs.dispatch._HOST_CHECK_TIMEOUT", 0.2)
+    dispatch = Dispatch(
+        db,
+        SimpleNamespace(can_send=can_send),
+        SimpleNamespace(select=select, guard=lambda: False),
+        None,
+        None,
+        lambda: False,
+        lambda *_: 0,
+        None,
+        now=lambda: plan.start,
+    )
+    await db.open()
+    worker = asyncio.create_task(dispatch.worker())
+    try:
+        await dispatch.schedule()
+        await asyncio.wait_for(dispatch.queue.join(), 2)
+        assert probes == ["provider" if cause == "provider" else "host"]
+        assert not worker.done()
+        assert not leases.due(c, plan.start + 1)
+        item = job_row(c, world, jid)
+        assert item["attempts"] == 0 and plan.start < item["next_at"] < plan.end
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interrupt", "phase"),
+    [
+        ("reserve", "blocked"),
+        ("send", "unknown"),
+        ("worker", "unknown"),
+        ("record", "submitted"),
+        ("history", "submitted"),
+    ],
+)
+async def test_cancelled_worker_settles_submission_once(
+    queue, tmp_path, monkeypatch, interrupt, phase
+):
+    """Cancellation must not strand an intent or replay a possibly submitted message."""
+    c, world, plan, _ = queue
+    now = plan.start - 60
+    jid = outreach.arrange(
+        c,
+        world,
+        plan.model_copy(
+            update={
+                "topic": "烧成",
+                "approved_text": "小杯子出窑啦",
+                "start": now,
+            }
+        ),
+        NOW,
+    )
+    db = Database(tmp_path)
+    attempts = []
+
+    async def allowed(*_, **__):
+        return True
+
+    async def send(umo, _):
+        attempts.append(umo)
+        if interrupt in ("send", "worker"):
+            raise asyncio.CancelledError
+        if interrupt == "record":
+            asyncio.get_running_loop().call_soon(worker.cancel)
+        return True
+
+    async def current(_):
+        return None
+
+    async def history(*_):
+        if interrupt == "history":
+            raise asyncio.CancelledError
+        return True
+
+    context = SimpleNamespace(
+        get_config=lambda _: {},
+        send_message=send,
+        conversation_manager=SimpleNamespace(get_curr_conversation_id=current),
+    )
+    host = SimpleNamespace(context=context, can_send=allowed)
+    rt = SimpleNamespace(
+        context=context,
+        owner=host,
+        identity=host,
+        db=db,
+        root=tmp_path,
+        enabled=True,
+        providers=None,
+        guard=lambda: False,
+        model_guard=lambda: False,
+    )
+    delivery = Delivery(rt)
+    delivery.history.append_proactive = history
+    dispatch = Dispatch(
+        db, host, None, None, None, rt.guard, lambda *_: 0, delivery, now=lambda: now
+    )
+    if interrupt == "reserve":
+        loop = asyncio.get_running_loop()
+        reserve = leases.reserve
+
+        def interrupt_commit(*args, **kwargs):
+            result = reserve(*args, **kwargs)
+            loop.call_soon_threadsafe(worker.cancel)
+            return result
+
+        monkeypatch.setattr(leases, "reserve", interrupt_commit)
+    await db.open()
+    try:
+        if interrupt == "worker":
+            worker = asyncio.create_task(dispatch.worker())
+            await dispatch.schedule()
+            await asyncio.wait_for(dispatch.queue.join(), 2)
+            assert not worker.done()
+            worker.cancel()
+        else:
+            worker = asyncio.create_task(dispatch.process(world, jid))
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        job = job_row(c, world, jid)
+        assert job["phase"] == phase
+        assert bool(unpack(job["details"]).get("sent_text")) == (phase == "submitted")
+        assert bool(value(c, "SELECT 1 FROM submission WHERE job_id=?", (jid,))) == (
+            phase != "blocked"
+        )
+        assert not value(c, "SELECT 1 FROM job WHERE state IN ('running','prepared')")
+        assert not value(
+            c, "SELECT 1 FROM delivery_plan WHERE state IN ('chosen','ready','sending')"
+        )
+        await dispatch.process(world, jid)
+        assert len(attempts) == (0 if interrupt == "reserve" else 1)
+    finally:
+        await delivery.close()
+        await db.close()
+
+
+def test_role_wakes_in_time_for_a_short_delivery_window(queue):
+    """A candidate accepted just before waking must not sleep past expiry."""
+    c, world, plan, _ = queue
+    c.execute(
+        "UPDATE world_settings SET settings=json_set(settings,'$.sleep','23:00','$.wake','12:20') WHERE world_id=?",
+        (world,),
+    )
+    start, wake = NOW + 1190, NOW + 1200
+    jid = outreach.arrange(
+        c,
+        world,
+        outreach.Plan(
+            contact=plan.contact, kind="daily", topic="新茶", start=start, end=wake + 180
+        ),
+        NOW,
+    )
+    assert not leases.claim(c, world, jid, start)
+    assert job_row(c, world, jid)["next_at"] == wake
+    assert leases.claim(c, world, jid, wake)
+
+
 def test_leap_day_ritual_survives_a_non_leap_century():
     tz = "Asia/Shanghai"
     first = int(datetime(2096, 2, 29, 8, tzinfo=zone(tz)).timestamp())
@@ -125,7 +311,8 @@ def test_one_job_after_edit_and_duplicate_form_submission(queue):
         start=NOW + 3600,
         end=plan.end,
     )
-    operations.execute(c, "job_change", w, 1, p, NOW, prompts=None)
+    edited = operations.execute(c, "job_change", w, 1, p, NOW, prompts=None)
+    assert edited["pending"] == views.today(c, w, NOW)["pending"] == 1
     with pytest.raises(Conflict):
         operations.execute(c, "job_change", w, 1, p, NOW, prompts=None)
     updated = plan.model_copy(
@@ -290,6 +477,70 @@ def test_chat_takeover_requires_complete_evidence(queue):
     turn.text = "下次记得提醒我。" * 40 + "算了，不用提醒我。"
     assert not conversation.sent(c, turn, "陶杯已经出窑了！", plan.start)
     assert job_row(c, w, jid)["reason"] == "already_mentioned"
+
+
+def test_regeneration_keeps_live_promises_and_their_prerequisites(queue):
+    """Regenerating the day must not break a promise tied to an automatic event."""
+    c, w, plan, _ = queue
+    first = life.event(
+        c,
+        w,
+        life.Event(title="画图样", start=NOW + 600, end=NOW + 1200),
+        NOW,
+        automatic=True,
+    )
+    second = life.event(
+        c,
+        w,
+        life.Event(title="制作茶杯", start=NOW + 1200, end=NOW + 1800, depends_on=first),
+        NOW,
+        automatic=True,
+    )
+    jid = outreach.arrange(c, w, plan.model_copy(update={"event": second}), NOW)
+    timezone = "Asia/Shanghai"
+    day = datetime.fromtimestamp(NOW, zone(timezone)).date()
+    assert not planner.replaceable(c, w, day, timezone, NOW)
+    outreach.change(c, w, jid, job_row(c, w, jid)["revision"], "cancel", NOW + 1)
+    assert {e["id"] for e in planner.replaceable(c, w, day, timezone, NOW + 1)} == {
+        first,
+        second,
+    }
+
+
+def test_arrangement_must_leave_time_after_a_linked_activity(queue):
+    """Never accept a promise that must expire before its activity has finished."""
+    c, w, plan, _ = queue
+    event = life.event(c, w, life.Event(title="晾干", start=NOW + 600, end=NOW + 2700), NOW)
+    future = plan.model_copy(update={"event": event})
+    with pytest.raises(Problem, match="活动"):
+        outreach.arrange(c, w, future.model_copy(update={"end": NOW + 2700}), NOW)
+    jid = outreach.arrange(c, w, future, NOW)
+    with pytest.raises(Problem, match="活动"):
+        outreach.change(
+            c,
+            w,
+            jid,
+            job_row(c, w, jid)["revision"],
+            "reschedule",
+            NOW,
+            start=plan.start,
+            end=NOW + 2400,
+        )
+    assert job_row(c, w, jid)["expires_at"] == future.end
+
+
+def test_refreshing_unchanged_ritual_does_not_advance_its_calendar(queue):
+    """Changing a sibling's permissions must not queue another day for this contact."""
+    c, w, plan, _ = queue
+    daily = plan.model_copy(update={"kind": "ritual", "repeat": "daily"})
+    outreach.arrange(c, w, daily, NOW)
+    outreach.rituals(c, NOW + 1, resume_world=w)
+    outreach.rituals(c, NOW + 2, resume_world=w)
+    assert value(c, "SELECT count(*) FROM candidate WHERE kind='ritual'") == 1
+    assert (
+        value(c, "SELECT schedule_at FROM commitment WHERE kind='ritual'")
+        == daily.start + 86400
+    )
 
 
 def test_next_ritual_does_not_duplicate_an_edited_slot(queue):

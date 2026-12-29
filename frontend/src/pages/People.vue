@@ -9,7 +9,7 @@ import DrawingQuotaField from "../components/DrawingQuotaField.vue";
 import ResetButton from "../components/ResetButton.vue";
 import {
   capabilities,
-  contactRuleChanges,
+  contactChanges,
   contactDraft,
   same,
 } from "../contactPolicy";
@@ -181,6 +181,8 @@ const id = ref<string>(props.contact ?? state.args.id ?? ""),
   pos = ref(0);
 const check = ref(false),
   checked = ref<Row[]>([]);
+const checkedIds = computed(() => new Set(checked.value.map((v) => v.id)));
+const maxBatch = 50;
 const end = ref<number | null>(null);
 const current = useLoad(
   async () => (id.value ? api("person", { id: id.value }, true) : {}),
@@ -246,14 +248,7 @@ const permissionKeys = computed(() =>
     : controls.value,
 );
 const member = computed(() => person.value?.kind === "member");
-const fields = [
-  "profile",
-  "permissions",
-  "rules",
-  "address",
-  "relation",
-  "account_denied",
-];
+const fields = ["profile", "address", "relation", "account_denied"];
 const tabs = computed(() => ({
   ...(embedded.value
     ? {}
@@ -401,7 +396,7 @@ const events: Record<string, string> = {
 const sources: Record<string, string> = { self: "本人设置", admin: "本地设置" };
 const values = (p: Row): Row => ({
   ...pick(p, ["revision", "id", "profile", "permissions"]),
-  ...contactDraft(p),
+  ...contactDraft(p, state.clock),
   ...(p.person
     ? {
         address: p.address,
@@ -414,15 +409,6 @@ const values = (p: Row): Row => ({
       }
     : {}),
 });
-const diff = computed(() =>
-  person.value
-    ? fields.filter((k) =>
-        k === "rules"
-          ? !!contactRuleChanges(f.value, person.value!)
-          : !same(values(person.value!)[k], f.value[k]),
-      )
-    : [],
-);
 const needTemplates = ref(false);
 watch([person, panel], ([p, active]) => {
   if (p?.person && active === "profile") needTemplates.value = true;
@@ -461,11 +447,16 @@ const relationRefresh = window.setInterval(async () => {
   )
     return;
   const selected = id.value;
+  const previous = person.value;
+  const version = state.version;
   refreshingRelation = true;
   try {
     const latest = await api("person", { id: selected }, true);
     if (
       id.value === selected &&
+      version === state.version &&
+      previous === person.value &&
+      !current.loading.value &&
       !draft.dirty &&
       !state.busy &&
       latest.revision !== person.value?.revision
@@ -494,9 +485,9 @@ watch(
 function choose(p: Row) {
   if (state.busy) return;
   if (check.value) {
-    if (checked.value.some((r) => r.id === p.id))
+    if (checkedIds.value.has(p.id))
       checked.value = checked.value.filter((r) => r.id !== p.id);
-    else if (checked.value.length < 50) checked.value.push(p);
+    else if (checked.value.length < maxBatch) checked.value.push(p);
     return;
   }
   pos.value = window.scrollY;
@@ -552,19 +543,15 @@ async function save() {
     const body: Row = {
       contact: id.value,
       revision: f.value.revision,
-      ...pick(f.value, diff.value),
+      ...pick(
+        f.value,
+        fields.filter((k) => !same(draft.original[k], f.value[k])),
+      ),
+      ...contactChanges(f.value, person.value!, state.clock),
     };
-    if (body.rules)
-      Object.assign(body, contactRuleChanges(f.value, person.value!));
-    if (body.permissions)
-      body.permissions = Object.fromEntries(
-        Object.entries(f.value.permissions).filter(
-          ([k, v]) => !same(v, person.value!.permissions[k]),
-        ),
-      );
-    await api("person_save", body);
+    const updated = await api("person_save", body);
     draft.discard();
-    state.version++;
+    current.accept(updated);
   }, "已保存当前对象的设置");
 }
 async function change() {
@@ -577,7 +564,8 @@ async function change() {
         draft.discard();
         clearDrafts();
         id.value = "";
-      } else if (op === "undo") await api("person_undo", q);
+        state.version++;
+      } else if (op === "undo") current.accept(await api("person_undo", q));
       else {
         const changed = await api("person_change", {
           ...q,
@@ -591,9 +579,9 @@ async function change() {
           f.value.revision === q.revision
         )
           f.value.revision = changed.revision;
+        current.accept(changed);
       }
       mode.value = "";
-      state.version++;
     },
     op === "forget" ? "已清除本会话的云栖个人资料" : "操作已生效",
   );
@@ -755,20 +743,19 @@ const title: Record<string, string> = {
             class="list-row contact"
             v-for="r in section.rows"
             :key="r.id"
-            :aria-pressed="
-              check ? checked.some((v) => v.id === r.id) : r.id === id
+            :disabled="
+              check && checked.length >= maxBatch && !checkedIds.has(r.id)
             "
+            :aria-pressed="check ? checkedIds.has(r.id) : r.id === id"
             :aria-controls="check ? undefined : 'contact-editor'"
             :class="{
-              selected: check
-                ? checked.some((v) => v.id === r.id)
-                : r.id === id,
+              selected: check ? checkedIds.has(r.id) : r.id === id,
             }"
             @click="choose(r)"
           >
             <component
               v-if="check"
-              :is="checked.some((v) => v.id === r.id) ? SquareCheck : Square"
+              :is="checkedIds.has(r.id) ? SquareCheck : Square"
               aria-hidden="true"
             />
             <AudienceLabel :person="r" grouped v-slot="{ info: contact }">
@@ -836,7 +823,7 @@ const title: Record<string, string> = {
           :disabled="!checked.length"
           @click="mode = 'bulk'"
         >
-          批量修改 · {{ checked.length }}/50
+          批量修改 · {{ checked.length }}/{{ maxBatch }}
         </UiButton>
       </div>
       <UiButton v-else class="history-button" @click="check = true">
@@ -858,7 +845,11 @@ const title: Record<string, string> = {
       <Feedback
         v-if="check"
         empty="批量编辑"
-        :description="'已选择 ' + checked.length + ' / 50'"
+        :description="
+          checked.length >= maxBatch
+            ? '已达单批上限，取消一项后可继续选择。'
+            : '已选择 ' + checked.length + ' / ' + maxBatch
+        "
       />
       <Feedback
         v-else-if="!person || f.id !== id"
@@ -1100,7 +1091,7 @@ const title: Record<string, string> = {
               :person="person"
               :config="templates.data.value?.config"
               :invalid="invalidBounds"
-              :changed="diff.includes('relation')"
+              :changed="!same(draft.original.relation, f.relation)"
             />
 
             <details class="options-row names" :open="tab === 'address'">

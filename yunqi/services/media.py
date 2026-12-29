@@ -546,7 +546,7 @@ def scene(
         and event["visibility"] == "public"
         and (
             autonomous_art_allowed(c, w, event)
-            or (adapter and space_cover_allowed(c, w, event))
+            or (adapter and space_cover_allowed(c, w, event, cfg=cfg))
         )
     )
     max_refs = 4 if drawing_config(c, w)[1].multi else 1

@@ -5,24 +5,15 @@ import DialogRow from "./DialogRow.vue";
 import SearchSelect from "./SearchSelect.vue";
 import { computed } from "vue";
 import { permissions } from "../labels";
-import type { Row } from "../state";
+import { when, type Row } from "../state";
 import DateField from "./DateField.vue";
 import InheritedField from "./InheritedField.vue";
 const props = defineProps<{ purpose: string; detail: Row; quick?: boolean }>();
 const model = defineModel<Row>({ required: true });
 const current = computed(() => props.detail.effects[props.purpose]);
 const local = computed(() => model.value[props.purpose]?.effect || "inherit");
-const locks = computed(
-  () =>
-    current.value?.hard &&
-    current.value.source !==
-      (
-        { group: "本群", private: "本次私聊", member: "当前成员" } as Record<
-          string,
-          string
-        >
-      )[props.detail.kind],
-);
+const locks = computed(() => current.value?.hard && !current.value.local);
+const expiry = computed(() => model.value[props.purpose]?.expires_at);
 const info = computed(() => {
   const group = props.detail.kind === "group";
   switch (props.purpose) {
@@ -141,7 +132,7 @@ function set(effect: string) {
         v-if="own"
         compact
         title="有效期"
-        :summary="model[purpose].expires_at ? '已设置' : '长期'"
+        :summary="expiry ? when(expiry) : '长期'"
         :record="model[purpose]"
       >
         <DateField v-model="model[purpose].expires_at" label="权限截止时间" />
@@ -172,7 +163,7 @@ function set(effect: string) {
       v-if="local !== 'inherit'"
       compact
       title="权限有效期"
-      :summary="model[purpose].expires_at ? '已设置' : '长期'"
+      :summary="expiry ? when(expiry) : '长期'"
       :record="model[purpose]"
     >
       <DateField v-model="model[purpose].expires_at" label="权限截止时间" />

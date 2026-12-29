@@ -196,9 +196,13 @@ def test_diary_expiry_wakes_sync_and_invalidates_late_ack(tmp_path):
         role_life_sync.settle(c, item, ack, now)
         role_life_sync.settle(c, item, {}, now + 1)
         assert not role_life_sync.prepare(c, identity, now + 119)
+        # The provider allows revocation using the recorded owner after a
+        # persona was removed. Never wait for that identity to reappear.
+        identity.personas.clear()
         revoke = role_life_sync.prepare(c, identity, now + 120)
         assert revoke and revoke["action"] == "revoke" and revoke["revision"] == 2
         assert revoke["source_id"] == item["source_id"]
+        assert revoke["role"] == item["role"]
 
 
 def test_role_life_sync_retries_and_revokes_without_user_attribution(tmp_path):
@@ -413,6 +417,54 @@ def test_role_life_sync_retries_and_revokes_without_user_attribution(tmp_path):
             assert not partner.facts
             states = await db.read(lambda c: rows(c, "SELECT state FROM role_life_sync"))
             assert len(states) == 3 and all(r["state"] == "revoked" for r in states)
+
+            # A revoked source is a permanent tombstone on the partner side.
+            count = len(partner.calls)
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE life_event SET visibility='public', revision=revision+1 WHERE world_id=? AND id=?",
+                    (w, event),
+                )
+            )
+            await adapter.sync_role_life(identity)
+            assert len(partner.calls) == count
+
+            # A malformed source cannot become valid by repeating the same request.
+            async def reject(*, caller, role, fact):
+                partner.calls.append(("invalid", fact))
+                raise ValueError("Invalid role fact")
+
+            partner.write_role_life_fact = reject
+            invalid = await db.write(
+                lambda c: life.event(
+                    c,
+                    w,
+                    life.Event(
+                        title="独立活动",
+                        start=now - 5500,
+                        end=now - 4500,
+                        status="finished",
+                        visibility="public",
+                    ),
+                    now,
+                )
+            )
+            await adapter.sync_role_life(identity)
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE role_life_sync SET next_at=0 WHERE local_id=?", (invalid,)
+                )
+            )
+            await adapter.sync_role_life(identity)
+            assert len(partner.calls) == count + 1
+            await db.write(
+                lambda c: c.execute(
+                    "UPDATE life_event SET facts='修正了活动内容', revision=revision+1 WHERE world_id=? AND id=?",
+                    (w, invalid),
+                )
+            )
+            await adapter.sync_role_life(identity)
+            assert len(partner.calls) == count + 2
         finally:
             await db.close()
 

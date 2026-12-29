@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from ..domain.addressing import statements
 from ..domain.core import Problem, Row, Scope, digest, normalize, pack, unpack
 from ..domain.decisions import forbidden
 from ..domain.policy import Access, access
@@ -31,8 +32,8 @@ _UNSUITABLE = re.compile(
 )
 _REVOKE = re.compile(
     r"(?:提议|建议).{0,5}(?:收回|撤销|撤回|取消)|不用了|"
-    r"撤回.{0,5}(?:建议|提议)|当我没说|收回.{0,6}(?:建议|提议)|别(?:再)?提|不想再听|"
-    r"(?:别|不要|不用|先不|不想|不再|取消)(?:再|去|考虑)?(?:试|用|选|换|加|做|采纳|提|改)|"
+    r"撤回.{0,5}(?:建议|提议)|当我没说|收回.{0,6}(?:建议|提议)|不想再听|"
+    r"(?:(?<![特分区])别|不要|不用|先不|不想|不再|取消)(?:再|去|考虑)?(?:试|用|选|换|加|做|采纳|提|改)|"
     r"算了.{0,6}(?:吧|了)|放弃.{0,6}(?:建议|提议)"
 )
 _NOT_DONE = re.compile(
@@ -234,6 +235,9 @@ def withdraw(c: DB, s: Scope, text: str, now: int) -> None:
     """
     if not _REVOKE.search(text):
         return
+    clauses = [part for _, part in statements(text) if _REVOKE.search(part)]
+    if not clauses:
+        return
     active = rows(
         c,
         """SELECT id,body FROM proposal WHERE world_id=? AND contact_id=? AND kind='relation'
@@ -242,15 +246,13 @@ def withdraw(c: DB, s: Scope, text: str, now: int) -> None:
     )
     for row in active:
         idea = unpack(row["body"])["project_idea"]
-        if (
-            idea["term"] in normalize(text)
-            or idea["title"] in text
-            or (
-                len(active) == 1
-                and re.fullmatch(
-                    r"(?:那|我|还是|这次|先前|上次|算了[,，]?){0,3}(?:当我没说|(?:撤回|收回)(?:刚才的|上次的|我的)?(?:建议|提议)|(?:别|不用|不要|先不)(?:再)?(?:试|用|提|做|选|换|采纳)(?:了|啦|吧)?)[。!！]*",
-                    text.strip(),
-                )
+        if any(
+            idea["term"] in normalize(part) or idea["title"] in part for part in clauses
+        ) or (
+            len(active) == 1
+            and re.fullmatch(
+                r"(?:那|我|还是|这次|先前|上次|算了[,，]?){0,3}(?:当我没说|(?:撤回|收回)(?:刚才的|上次的|我的)?(?:建议|提议)|(?:别|不用|不要|先不)(?:再)?(?:试|用|提|做|选|换|采纳)(?:了|啦|吧)?)[。!！]*",
+                text.strip(),
             )
         ):
             c.execute(

@@ -148,11 +148,34 @@ def withdraw(c: DB, blocked: set[str], endpoint: Row) -> None:
             )
 
 
-def refresh(c: DB, now: int, adapter: str = "", *, delivery_changed: bool = False) -> None:
-    """Invalidate queued decisions while keeping other adapters and completed jobs intact."""
+def refresh(
+    c: DB,
+    now: int,
+    adapter: str = "",
+    *,
+    delivery_changed: bool = False,
+    memory_changed: bool = False,
+) -> None:
+    """Invalidate queued decisions without changing completed jobs.
+
+    Args:
+        c: Current configuration transaction.
+        now: UTC epoch seconds.
+        adapter: Affected instance, or empty for installation-wide edits.
+        delivery_changed: Reconcile outgoing jobs and recurring arrangements.
+        memory_changed: Refresh role facts after global or platform policy edits.
+    """
     from ..jobs import background
     from ..services import outreach
 
+    if memory_changed:
+        # The legacy world_settings triggers do not see layered edits.
+        c.execute(
+            """UPDATE role_life_sync SET generation=generation+1,next_at=0
+            WHERE suppressed=0 AND (?='' OR world_id IN (
+                SELECT world_id FROM platform_enabled WHERE adapter=?))""",
+            (adapter, adapter),
+        )
     affected = rows(
         c,
         """SELECT DISTINCT h.world_id FROM binding_head h
@@ -191,6 +214,7 @@ def save(c: DB, w: str, epoch: int, change: Change, now: int) -> Row:
     patch = dict(before["overrides"])
     adm = None
     delivery_changed = False
+    memory_changed = False
     if change.config is not None or change.reset:
         current = WorldConfig.model_validate(before["config"])
         parent = WorldConfig.model_validate(before["parent"])
@@ -303,6 +327,10 @@ def save(c: DB, w: str, epoch: int, change: Change, now: int) -> Row:
     layers.store(c, keys[-1], patch, adapter, t)
     if change.config is not None or change.reset:
         withdraw(c, newly_denied, t)
+        memory_changed = len(keys) <= 2 and (
+            ("memory" in current.features) != ("memory" in updated.features)
+            or ("memory" in current.denied) != ("memory" in updated.denied)
+        )
     if change.session:
         people.edit(c, w, change.session, now)
     if change.auto_plan is not None:
@@ -324,7 +352,9 @@ def save(c: DB, w: str, epoch: int, change: Change, now: int) -> Row:
             (adapter, adapter, change.contact, t.get("umo", ""), t.get("bot_account", "")),
         ):
             people.initialize_primary_relation(c, r["world_id"], r["contact_id"], now)
-    refresh(c, now, adapter, delivery_changed=delivery_changed)
+    refresh(
+        c, now, adapter, delivery_changed=delivery_changed, memory_changed=memory_changed
+    )
     audit(
         c,
         w or None,

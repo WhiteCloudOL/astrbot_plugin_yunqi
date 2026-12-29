@@ -39,6 +39,7 @@ _HTTP_ERROR = re.compile(
 _MESSAGES = {
     "http_400": "模型服务拒绝了请求（HTTP 400），请检查模型和请求参数。",
     "unavailable": "模型未启用或不支持此用途。",
+    "context_limit": "完整请求超出模型的上下文长度。请缩短输入或改用支持更长上下文的模型。",
     "timeout": "模型请求超时，请稍后再试。",
     "empty": "模型未返回正文。",
     "reasoning_blocked": "模型服务未返回正文，请检查模型的思考强度设置。",
@@ -63,7 +64,11 @@ class ModelFailure(Problem):
             super().__init__(message, 503 if self.retryable else 422)
             return
         self.reason = reason if reason in _MESSAGES else "provider"
-        self.retryable = self.reason not in ("reasoning_blocked", "unavailable")
+        self.retryable = self.reason not in (
+            "reasoning_blocked",
+            "unavailable",
+            "context_limit",
+        )
         super().__init__(
             _MESSAGES[self.reason], 503 if self.reason in ("timeout", "provider") else 422
         )
@@ -83,6 +88,12 @@ def diagnose(exc: Exception | str) -> str:
     if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
         return "timeout"
     text = str(exc)[:4096]
+    if re.search(
+        r"context_length_exceeded|maximum context length|context length (?:limit )?exceeded",
+        text,
+        re.I,
+    ):
+        return "context_limit"
     if "正文输出为空" in text and re.search(_BLOCKED, text, re.I):
         return "reasoning_blocked"
     cause = exc

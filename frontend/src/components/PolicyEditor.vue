@@ -94,6 +94,30 @@ function reset(key: string) {
     props.form.pinned = props.form.pinned.filter((k: string) => k !== key);
   rules.value[key] = clone(props.base[key]);
 }
+const expiredKeys = computed(() =>
+  props.detail && props.form.expiredRules
+    ? Object.keys(props.detail.rules).filter(
+        (k) => !["expires_at", "contacts"].includes(k) && !changed(k),
+      )
+    : [],
+);
+function importExpired() {
+  if (!props.detail) return;
+  for (const key of expiredKeys.value) {
+    const value = props.detail.rules[key];
+    if (key === "per_kind" && props.form.kindPins) {
+      props.form.kindPins = [...props.detail.kind_pins];
+      // Missing pinned entries explicitly remove a category override.
+      for (const kind of props.form.kindPins) {
+        if (value[kind] == null) delete rules.value.per_kind[kind];
+        else rules.value.per_kind[kind] = value[kind];
+      }
+    } else {
+      rules.value[key] = clone(value);
+      props.form.pinned.push(key);
+    }
+  }
+}
 function restore() {
   const drawings = Object.fromEntries(
     drawingKeys.filter((k) => k in rules.value).map((k) => [k, rules.value[k]]),
@@ -148,7 +172,7 @@ const modes: Record<string, string> = {
 const participationKeys = ["observe", "group_reply", "air_model"];
 function participationAllowed(key: string) {
   const effect = props.detail?.effects?.[key];
-  if (effect?.hard && effect.source !== "本群") return false;
+  if (effect?.hard && !effect.local) return false;
   const local = props.detail ? props.form.permissions[key]?.effect : undefined;
   if (local && local !== "inherit") return local === "allow";
   return (
@@ -286,7 +310,17 @@ function setLimit(key: string, ev: Event) {
       <span
         class="badge warm"
         v-if="rules.expires_at && rules.expires_at <= state.clock"
-        >单独设置已到期</span
+        >截止时间已过，请清除或延长有效期</span
+      >
+    </div>
+    <div v-if="detail && form.expiredRules" class="callout warn">
+      原策略已到期。当前从上级设置开始调整，保存时仅应用草稿里的变更。
+      <UiButton
+        v-if="expiredKeys.length"
+        class="link"
+        title="把原规则加入草稿，保留已修改的项目，不沿用过期时间"
+        @click="importExpired"
+        >带入原规则</UiButton
       >
     </div>
 

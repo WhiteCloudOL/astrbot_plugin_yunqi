@@ -153,21 +153,37 @@ def _bulk(c: DB, w: str, p: f.Bulk, now: int) -> Row:
         if info["revision"] != row.revision:
             raise Conflict()
         overrides = unpack(info["overrides"])
+        if overrides.get("expires_at") and overrides["expires_at"] <= now:
+            # Only the edited values should become active again.
+            overrides = {}
+        before_expiry = overrides.get("expires_at")
         diffs = [
-            {"key": key, "before": overrides.get(key), "after": val}
+            {
+                "key": key,
+                "before": overrides.get(key),
+                "after": val,
+                "before_expires_at": before_expiry if key in overrides else None,
+                "after_expires_at": patch.get("expires_at", before_expiry),
+            }
             for key, val in patch.items()
             if overrides.get(key) != val
         ]
+        rules_changed = bool(diffs)
         for key, perm in p.permissions.items():
-            current_mode = current.local.get(key, {}).get("effect", "inherit")
-            if current_mode != perm.effect or perm.expires_at:
+            local = current.local.get(key, {})
+            current_mode = local.get("effect", "inherit")
+            expiry = perm.expires_at if perm.effect != "inherit" else None
+            if current_mode != perm.effect or local.get("expires_at") != expiry:
+                effect = current.effects[key]
                 diffs.append(
                     {
                         "key": key,
                         "before": current_mode,
                         "after": perm.effect,
-                        "restriction": current.effects[key]["source"]
-                        if current.effects[key]["hard"]
+                        "before_expires_at": local.get("expires_at"),
+                        "after_expires_at": expiry,
+                        "restriction": effect["source"]
+                        if effect["hard"] and not effect.get("local")
                         else "",
                     }
                 )
@@ -184,7 +200,17 @@ def _bulk(c: DB, w: str, p: f.Bulk, now: int) -> Row:
                 people.Edit(
                     contact=row.id,
                     revision=row.revision,
-                    rules=Rules.model_validate({**overrides, **patch}),
+                    rules=Rules.model_validate({**overrides, **patch})
+                    if rules_changed
+                    else None,
+                    # The displayed per-kind limits include inherited values.
+                    # Preserve the sparse map when adjusting an unrelated rule.
+                    kind_pins=list(current.settings["session_rules"]["per_kind"])
+                    if rules_changed
+                    and "per_kind" not in patch
+                    and "per_kind" in overrides
+                    and "per_kind" in current.settings.get("session_rules", {})
+                    else None,
                     permissions=p.permissions,
                 )
             )
@@ -449,7 +475,10 @@ def execute(
         )
         if p.role_defaults is not None:
             policy_editor.refresh(
-                c, now, delivery_changed=old.proactive_delivery != new.proactive_delivery
+                c,
+                now,
+                delivery_changed=old.proactive_delivery != new.proactive_delivery,
+                memory_changed=("memory" in old.features) != ("memory" in new.features),
             )
         if f.revokes_followups(p, now):
             outreach.retire_followups(c, now)
@@ -468,7 +497,8 @@ def execute(
     if op == "job":
         return views.job(c, w, p.id, now, available=available)
     if op == "arrange":
-        return {"id": outreach.arrange(c, w, p, now)}
+        jid = outreach.arrange(c, w, p, now)
+        return {"id": jid, "pending": views.pending_count(c, w)}
     if op == "job_change":
         outreach.change(
             c,
@@ -485,7 +515,7 @@ def execute(
             approved_text=p.approved_text,
             confirm=p.confirm,
         )
-        return {"id": p.id}
+        return {"id": p.id, "pending": views.pending_count(c, w)}
     if op == "decisions":
         return views.decisions(c, w, p)
     if op == "observation_feedback":

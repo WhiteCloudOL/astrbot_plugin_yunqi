@@ -665,7 +665,8 @@ def report(
              sum(output_cached) AS output_cached,count(output_cached) AS output_cache_reported,
              sum(cached=0) AS zero_hits,sum(cached=0 AND input_tokens>=1024) AS long_zero,
              count(cached) AS verified_requests,
-             sum(cached IS NULL AND category!='injection') AS missing_cache,sum(cache_state='unsupported') AS unsupported,
+             sum(cached IS NULL AND category!='injection' AND state IN ('settled','unknown')) AS missing_cache,
+             sum(cache_state='unsupported' AND category!='injection' AND state IN ('settled','unknown')) AS unsupported,
              sum(estimate) AS estimated,sum(state='unknown') AS missing,
              count(CASE WHEN error IS NOT NULL AND error<>'cancelled' THEN 1 END) AS failures,
              count(CASE WHEN error='cancelled' THEN 1 END) AS cancelled,
@@ -685,7 +686,8 @@ def report(
         )
         samples = rows(
             c,
-            f"SELECT latency FROM usage_request WHERE {sql} AND latency IS NOT NULL AND category!='injection' ORDER BY started_at DESC LIMIT 1000",
+            f"""SELECT latency FROM usage_request WHERE {sql} AND latency IS NOT NULL AND category!='injection'
+                AND state IN ('settled','unknown') ORDER BY started_at DESC,rowid DESC LIMIT 1000""",
             args,
         )
         times = sorted(r["latency"] for r in samples)

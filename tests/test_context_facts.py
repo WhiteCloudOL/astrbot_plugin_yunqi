@@ -1,5 +1,6 @@
 """Regressions for role-local dialogue, disclosure and activity changes during a request."""
 
+import asyncio
 import json
 from contextlib import closing
 from datetime import datetime
@@ -562,3 +563,45 @@ async def test_onebot_quote_and_group_owner_are_independent_of_nicknames_and_oth
     event.message_obj.raw_message["sender"] = {"user_id": 101, "role": "owner"}
     assert runtime.directory.observe_group_owner(event) == "owner"
     assert runtime.directory.group_owner("local", "300", "200")["user_id"] == "101"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["member", "invalidate", "new_owner"])
+async def test_stale_group_owner_response_does_not_replace_newer_evidence(change):
+    """A delayed member-list lookup must yield to a current, verified owner or demotion."""
+    pending, release = asyncio.Event(), asyncio.Event()
+    directory = Directory(SimpleNamespace(enabled=True))
+
+    async def group():
+        pending.set()
+        await release.wait()
+        return SimpleNamespace(group_id="200", group_owner="101", members=[])
+
+    sender = {"user_id": 102, "role": "member"}
+    event = SimpleNamespace(
+        get_platform_name=lambda: "aiocqhttp",
+        get_platform_id=lambda: "local",
+        get_self_id=lambda: "300",
+        get_group_id=lambda: "200",
+        get_group=group,
+        get_sender_id=lambda: str(sender["user_id"]),
+        get_sender_name=lambda: "读者",
+        message_obj=SimpleNamespace(
+            raw_message={"self_id": 300, "group_id": 200, "sender": sender}
+        ),
+    )
+    lookup = asyncio.create_task(directory.lookup_group_owner(event))
+    await asyncio.wait_for(pending.wait(), 3)
+    expected = {}
+    if change == "invalidate":
+        directory.invalidate()
+    else:
+        if change == "member":
+            sender.update(user_id=101, role="member")
+        else:
+            sender.update(user_id=103, role="owner")
+            expected = {"user_id": "103", "nickname": "读者"}
+        directory.observe_group_owner(event)
+    release.set()
+    assert await lookup == expected
+    assert directory.group_owner("local", "300", "200") == expected

@@ -43,6 +43,7 @@ import {
 import {
   state,
   snapshot,
+  warnDrafts,
   type Row,
   ready,
   api,
@@ -251,7 +252,7 @@ const tick = () => {
   }
 };
 function keydown(e: KeyboardEvent) {
-  if (e.isComposing || firstRun.value) return;
+  if (e.isComposing || firstRun.value || state.saving) return;
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     if (!document.querySelector("dialog[open]")) state.finder = true;
@@ -287,6 +288,7 @@ onMounted(() => {
   size();
   window.addEventListener("resize", size);
   window.addEventListener("keydown", keydown);
+  window.addEventListener("beforeunload", warnDrafts);
   document.addEventListener("visibilitychange", tick);
   interval = window.setInterval(tick, 15000);
   init();
@@ -295,6 +297,7 @@ onUnmounted(() => {
   off?.();
   window.removeEventListener("resize", size);
   window.removeEventListener("keydown", keydown);
+  window.removeEventListener("beforeunload", warnDrafts);
   document.removeEventListener("visibilitychange", tick);
   clearInterval(interval);
 });
@@ -321,7 +324,13 @@ async function refresh() {
     ><SetupGuide /><template #fallback
       ><div class="initial"><div class="skeleton" /></div></template
   ></Suspense>
-  <div v-else class="workspace" :class="{ compact: state.compact }">
+  <div
+    v-else
+    class="workspace"
+    :class="{ compact: state.compact }"
+    :inert="state.saving"
+    :aria-busy="state.saving"
+  >
     <WorkbenchBar
       title="云栖"
       name="Yunqi"

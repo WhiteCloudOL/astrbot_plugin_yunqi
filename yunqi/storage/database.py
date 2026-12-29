@@ -23,6 +23,7 @@ from ..domain.core import (
     uid,
     unpack,
 )
+from . import settle_io
 
 MIGRATIONS = Path(__file__).with_name("migrations")
 type DB = sqlite3.Connection
@@ -236,11 +237,7 @@ class _Lane:
     async def run[T](self, fn: Callable[..., T], *args: Any) -> T:
         """Finish a pending transaction even if the initiating request disconnects."""
         wait = asyncio.get_running_loop().run_in_executor(self.pool, fn, *args)
-        try:
-            return await asyncio.shield(wait)
-        except asyncio.CancelledError:
-            await asyncio.gather(wait, return_exceptions=True)
-            raise
+        return await settle_io(wait)
 
 
 class Database:
@@ -293,10 +290,14 @@ class Database:
     async def close(self) -> None:
         """Drain scheduled work and release readers before the writer."""
         self.live = False
-        for lane in [*self.readers, self.writer]:
-            if lane.conn is not None:
-                await lane.run(lane._close)
-            lane.pool.shutdown(wait=False)
+
+        async def drain() -> None:
+            for lane in [*self.readers, self.writer]:
+                if lane.conn is not None:
+                    await lane.run(lane._close)
+                lane.pool.shutdown(wait=False)
+
+        await settle_io(drain())
 
 
 def restore_file(root: Path, name: str) -> None:

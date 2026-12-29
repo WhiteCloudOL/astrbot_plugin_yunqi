@@ -130,11 +130,10 @@ function toggle() {
 }
 function preview() {
   action(async () => {
-    impact.value = await api(
-      "impact",
-      { target: target.value, group: group.value },
-      true,
-    );
+    const scope = { target: target.value, group: group.value };
+    const result = await api("impact", scope, true);
+    if (scope.target === target.value && scope.group === group.value)
+      impact.value = result;
   });
 }
 async function apply() {
@@ -542,7 +541,8 @@ function remove(p: Row) {
       <template v-if="migration?.source">启用后不能直接回退本次迁移。</template>
     </p>
     <template #footer
-      ><UiButton class="secondary" @click="dialog = ''">返回</UiButton
+      ><UiButton class="secondary" :disabled="!!state.busy" @click="dialog = ''"
+        >返回</UiButton
       ><UiButton class="primary" @click="apply" :disabled="!!state.busy">
         <Check />{{ stageNames[dialog] }}
       </UiButton></template

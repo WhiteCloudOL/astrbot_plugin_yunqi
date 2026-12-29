@@ -11,9 +11,11 @@ import json
 import os
 import re
 import socket
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 
@@ -39,6 +41,7 @@ from ..services import clean_output, media, usage
 from ..services.bindings import binding
 from ..services.prompts import estimate
 from ..services.retries import execute
+from ..storage import settle_io
 from ..storage.database import DB, Database, audit, need, one, rows
 
 
@@ -49,6 +52,33 @@ class Files:
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="yunqi-media")
         self._gate = asyncio.Semaphore(2)
         self.assets = asyncio.Lock()
+
+    @asynccontextmanager
+    async def staging(self, db: Database) -> AsyncIterator[set[str]]:
+        """Track newly written files until their references commit.
+
+        Args:
+            db: Database owning this asset directory.
+
+        Yields:
+            Content hashes updated by the media worker while holding the asset lock.
+        """
+        staged: set[str] = set()
+        try:
+            yield staged
+        except BaseException:
+            if staged:
+                # A worker may have created a file before its caller received
+                # the result. Retirement checks references across all worlds.
+                await settle_io(
+                    db.write(
+                        lambda c: c.executemany(
+                            "INSERT OR IGNORE INTO pending_file VALUES(?)",
+                            [(key,) for key in staged],
+                        )
+                    )
+                )
+            raise
 
     async def retire(self, db: Database) -> None:
         """Release private files after commit, retaining bytes still used in another scope."""
@@ -64,7 +94,7 @@ class Files:
             if not batch:
                 return
 
-            def remove() -> list[tuple[str]]:
+            def remove() -> list[tuple[str, int]]:
                 done = []
                 for entry in batch:
                     try:
@@ -73,55 +103,27 @@ class Files:
                                 media.image_path(db.root, entry["hash"], small).unlink(
                                     missing_ok=True
                                 )
-                        done.append((entry["hash"],))
+                        done.append((entry["hash"], entry["unused"]))
                     except OSError:
                         continue
                 return done
 
             done = await self.run(remove)
+            # A shared file can lose its last reference during the scan.
+            # Leave that address queued unless we actually removed its bytes.
             await db.write(
                 lambda c: c.executemany(
-                    "DELETE FROM pending_file WHERE hash=? AND NOT EXISTS(SELECT 1 FROM asset a WHERE a.hash=pending_file.hash AND a.visibility!='removed')",
+                    """DELETE FROM pending_file WHERE hash=? AND (? OR EXISTS(
+                       SELECT 1 FROM asset a WHERE a.hash=pending_file.hash AND a.visibility!='removed'))""",
                     done,
                 )
             )
-            await db.write(
-                lambda c: c.execute(
-                    "DELETE FROM pending_file WHERE EXISTS(SELECT 1 FROM asset a WHERE a.hash=pending_file.hash AND a.visibility!='removed')"
-                )
-            )
-
-    @staticmethod
-    async def settle[T](operation: Awaitable[T]) -> T:
-        """Keep the caller's locks until a started file operation or commit settles.
-
-        Args:
-            operation: Work whose effects must be known before releasing a lock.
-
-        Returns:
-            The completed operation's result.
-
-        Raises:
-            asyncio.CancelledError: After the underlying work has stopped.
-        """
-        pending = asyncio.ensure_future(operation)
-        try:
-            return await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            # A second cancellation must not detach a still-running executor thread.
-            drain = asyncio.gather(pending, return_exceptions=True)
-            while not drain.done():
-                try:
-                    await asyncio.shield(drain)
-                except asyncio.CancelledError:
-                    continue
-            raise
 
     async def run[T](self, func, *args) -> T:
         """Apply backpressure until the worker has released all file handles."""
         async with self._gate:
             pending = asyncio.get_running_loop().run_in_executor(self._pool, func, *args)
-            return await self.settle(pending)
+            return await settle_io(pending)
 
     async def close(self) -> None:
         """Join existing file operations before completing plugin unload."""
@@ -672,103 +674,90 @@ class Images:
             refs.clear()
             await self.db.read(current)
             raw = await self._download(items)
-            async with self.files.assets:
+            async with self.files.assets, self.files.staging(self.db) as staged:
                 files = []
-                try:
-                    for image in raw:
-                        files.append(
-                            await self.files.run(media.store_image, self.db.root, image)
-                        )
+                install = partial(media.store_image, self.db.root, staged=staged)
+                for image in raw:
+                    files.append(await self.files.run(install, image))
 
-                    def archive(c: DB):
-                        current(c)
-                        automatic = bool(request.get("auto"))
-                        event = (
-                            one(
+                def archive(c: DB):
+                    current(c)
+                    automatic = bool(request.get("auto"))
+                    event = (
+                        one(
+                            c,
+                            "SELECT * FROM life_event WHERE world_id=? AND id=?",
+                            (w, d.event),
+                        )
+                        if d.event
+                        else None
+                    )
+                    proactive_art = bool(
+                        automatic
+                        and not d.contact
+                        and d.event
+                        and not info["restricted"]
+                        and autonomous_art_allowed(c, w, event)
+                    )
+                    publishable = (
+                        automatic
+                        and not info["restricted"]
+                        and (
+                            request.get("slot")
+                            or (
+                                d.event
+                                and (
+                                    proactive_art
+                                    or (cover and media.space_cover_allowed(c, w, event))
+                                )
+                            )
+                        )
+                    )
+                    if publishable:
+                        try:
+                            media.allowed(c, w, "publish", adapter=endpoint)
+                        except Problem:
+                            publishable = False
+                    role_work = bool(automatic and d.event and not d.contact)
+                    item = media.Asset(
+                        title=d.title,
+                        description=proposal["prompt"][:500]
+                        if d.brief
+                        and request.get("cover")
+                        and publishable
+                        and not media.SENSITIVE.search(proposal["prompt"])
+                        else "",
+                        event=d.event,
+                        contact=d.contact,
+                        visibility="public"
+                        if publishable
+                        else "contact"
+                        if d.contact
+                        else "character"
+                        if role_work
+                        else "private",
+                    )
+                    return {
+                        "ids": [
+                            media.save_asset(
                                 c,
-                                "SELECT * FROM life_event WHERE world_id=? AND id=?",
-                                (w, d.event),
+                                w,
+                                item,
+                                clock(),
+                                adapter=endpoint,
+                                file=f,
+                                source="edit" if ref_count else "generate",
+                                scene={
+                                    **brief,
+                                    "restricted": info["restricted"],
+                                    "role_work": role_work,
+                                    "proactive_art": proactive_art,
+                                    "model": report["provider"],
+                                    "reference_count": ref_count,
+                                },
                             )
-                            if d.event
-                            else None
-                        )
-                        proactive_art = bool(
-                            automatic
-                            and not d.contact
-                            and d.event
-                            and not info["restricted"]
-                            and autonomous_art_allowed(c, w, event)
-                        )
-                        publishable = (
-                            automatic
-                            and not info["restricted"]
-                            and (
-                                request.get("slot")
-                                or (
-                                    d.event
-                                    and (
-                                        proactive_art
-                                        or (
-                                            cover and media.space_cover_allowed(c, w, event)
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                        if publishable:
-                            try:
-                                media.allowed(c, w, "publish", adapter=endpoint)
-                            except Problem:
-                                publishable = False
-                        role_work = bool(automatic and d.event and not d.contact)
-                        item = media.Asset(
-                            title=d.title,
-                            description=proposal["prompt"][:500]
-                            if d.brief
-                            and request.get("cover")
-                            and publishable
-                            and not media.SENSITIVE.search(proposal["prompt"])
-                            else "",
-                            event=d.event,
-                            contact=d.contact,
-                            visibility="public"
-                            if publishable
-                            else "contact"
-                            if d.contact
-                            else "character"
-                            if role_work
-                            else "private",
-                        )
-                        return {
-                            "ids": [
-                                media.save_asset(
-                                    c,
-                                    w,
-                                    item,
-                                    clock(),
-                                    adapter=endpoint,
-                                    file=f,
-                                    source="edit" if ref_count else "generate",
-                                    scene={
-                                        **brief,
-                                        "restricted": info["restricted"],
-                                        "role_work": role_work,
-                                        "proactive_art": proactive_art,
-                                        "model": report["provider"],
-                                        "reference_count": ref_count,
-                                    },
-                                )
-                                for f in files
-                            ]
-                        }
+                            for f in files
+                        ]
+                    }
 
-                    return await self.db.write(archive)
-                except BaseException:
-                    if files:
-                        await self.db.write(
-                            lambda c: c.executemany(
-                                "INSERT OR IGNORE INTO pending_file VALUES(?)",
-                                [(f["hash"],) for f in files],
-                            )
-                        )
-                    raise
+                return await self.db.write(archive)

@@ -8,8 +8,18 @@ from types import SimpleNamespace
 import pytest
 from active_roles import create_active
 
-from yunqi.domain.core import Conflict, Problem, Target, day_bounds, pack, unpack, zone
-from yunqi.domain.outputs import parse
+from yunqi.domain.core import (
+    Conflict,
+    Incoming,
+    Problem,
+    Target,
+    day_bounds,
+    pack,
+    uid,
+    unpack,
+    zone,
+)
+from yunqi.domain.outputs import Outcome, parse
 from yunqi.domain.settings import (
     _PREVIOUS_PLAN_PREFERENCE,
     DEFAULT_PLAN_PREFERENCE,
@@ -17,7 +27,7 @@ from yunqi.domain.settings import (
     WorldConfig,
 )
 from yunqi.jobs import background
-from yunqi.services import life, planner
+from yunqi.services import life, outreach, people, planner
 from yunqi.storage.database import Database, migrate, need, rows, value
 
 ROLE = Target("test", "local", "instance", "bot", "stable", "云")
@@ -230,6 +240,86 @@ async def test_empty_daily_review_is_not_a_failed_or_retried_task(
             await worker.planner.run(job["world_id"], job["epoch"], "diary", {}, "")
     finally:
         await db.close()
+
+
+@pytest.mark.parametrize(
+    ("timezone", "sleep", "due_local", "delay"),
+    [
+        (TZ, "23:00", (2026, 1, 2, 23, 0), 6300),
+        ("America/New_York", "02:30", (2026, 3, 8, 3, 0), 60),
+    ],
+)
+@pytest.mark.asyncio
+async def test_pending_diary_survives_calendar_refresh_and_clock_jump(
+    tmp_path, timezone, sleep, due_local, delay
+):
+    """A refresh must preserve the due review through midnight and a skipped hour."""
+    due = int(datetime(*due_local, tzinfo=zone(timezone)).timestamp())
+    now = due + delay
+    db = Database(tmp_path)
+
+    def queue(c):
+        w = create_active(c, ROLE, "", timezone, due - 7200)
+        c.execute(
+            "UPDATE world_settings SET settings=? WHERE world_id=?",
+            (pack({"features": ["diary"], "sleep": sleep}), w),
+        )
+        life.event(
+            c,
+            w,
+            life.Event(title="收拾画笔", start=due - 600, end=due, status="finished"),
+            due,
+        )
+        background.cycles(c, w, due - 60)
+        background.cycles(c, w, now)
+        background.tick(c, now)
+        assert value(c, "SELECT count(*) FROM background_task WHERE kind='diary'") == 1
+        return w, unpack(value(c, "SELECT payload FROM background_task WHERE kind='diary'"))
+
+    async def generate(_, slot, fields, **kwargs):
+        assert slot == "diary" and [item[1] for item in fields["events"]] == ["收拾画笔"]
+        return {"text": "画笔收拾好了。", "refs": ["e0"]}
+
+    await db.open()
+    try:
+        w, payload = await db.write(queue)
+        # A delayed worker must keep the original bedtime, even if a second
+        # diary cycle has since opened.
+        worker = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: now + 90000)
+        result = await worker.run(w, 1, "diary", payload, "")
+        assert result.get("id")
+        await db.write(lambda c: background.cycles(c, w, now + 60))
+        assert (
+            await db.read(
+                lambda c: value(
+                    c, "SELECT next_at FROM cycle WHERE world_id=? AND kind='diary'", (w,)
+                )
+            )
+            > now + 3600
+        )
+    finally:
+        await db.close()
+
+
+def test_diary_queue_pressure_retries_only_inside_original_window(tmp_path):
+    """A full queue must not erase a diary or extend catch-up indefinitely."""
+    due = life._stamp(date(2026, 1, 3), "23:00", TZ)
+    with closing(migrate(tmp_path / "queue.sqlite")) as c:
+        w = create_active(c, ROLE, "", TZ, NOW)
+        c.execute("UPDATE world_settings SET settings=?", (pack({"features": ["diary"]}),))
+        background.cycles(c, w, due - 60)
+        for i in range(60):
+            background.enqueue(
+                c, w, 1, background.Task(kind="reschedule", ref=str(i)), due - 60
+            )
+        background.tick(c, due)
+        background.cycles(c, w, due + 30)
+        retry = value(c, "SELECT next_at FROM cycle WHERE kind='diary'")
+        assert due + 30 < retry < due + 7200
+        c.execute("UPDATE background_task SET state='cancelled'")
+        background.tick(c, retry)
+        assert value(c, "SELECT count(*) FROM background_task WHERE kind='diary'") == 1
+        assert value(c, "SELECT next_at FROM cycle WHERE kind='diary'") == due + 86400
 
 
 def test_daily_plan_queues_at_midnight_and_catches_up_without_contacts(tmp_path):
@@ -597,6 +687,207 @@ async def test_generation_cannot_commit_with_stale_activity_evidence(tmp_path, k
             )
         assert not await db.read(lambda c: value(c, "SELECT 1 FROM life_note"))
         assert await db.read(lambda c: value(c, "SELECT revision FROM project")) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_auto_project_refresh_keeps_the_latest_progress_during_generation(tmp_path):
+    """A running suggestion cannot swallow or overwrite a newer milestone."""
+    db = Database(tmp_path)
+    stamp = NOW
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW - 7200)
+        c.execute(
+            "UPDATE world_settings SET settings=?", (pack({"features": ["project"]}),)
+        )
+        project = life.project(c, w, life.Project(title="茶具"), NOW - 7200)
+        for title, offset in (("制坯", -1800), ("上釉", 900), ("烧成", 2700)):
+            life.event(
+                c,
+                w,
+                life.Event(
+                    title=title, start=NOW + offset - 600, end=NOW + offset, project=project
+                ),
+                NOW - 7200,
+                outcome=Outcome(result="完成茶杯", change="complete")
+                if title == "烧成"
+                else None,
+            )
+        background.tick(c, NOW)
+        c.execute("UPDATE background_task SET state='running' WHERE kind='project'")
+        return w, unpack(
+            value(c, "SELECT payload FROM background_task WHERE kind='project'")
+        )
+
+    async def generate(_, slot, fields, **kwargs):
+        nonlocal stamp
+        if fields["facts"][0]["milestone"] == "制坯":
+            stamp = NOW + 900
+            await db.write(lambda c: background.tick(c, stamp))
+            return {"next": "准备上釉"}
+        assert fields["facts"][0]["milestone"] == "上釉"
+        return {"next": "等待烧成"}
+
+    await db.open()
+    try:
+        w, first = await db.write(seed)
+        worker = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: stamp)
+        result = await worker.run(w, 1, "project", first, "")
+        assert result.get("skipped")
+        assert not await db.read(lambda c: value(c, "SELECT count(*) FROM life_note"))
+        pending = await db.read(
+            lambda c: rows(
+                c,
+                "SELECT payload FROM background_task WHERE kind='project' AND state='ready'",
+            )
+        )
+        assert len(pending) == 1
+        await worker.run(w, 1, "project", unpack(pending[0]["payload"]), "")
+        assert await db.read(lambda c: value(c, "SELECT body FROM life_note")) == "等待烧成"
+        await db.write(
+            lambda c: c.execute("UPDATE background_task SET state='done'").rowcount
+        )
+        await db.write(lambda c: background.tick(c, NOW + 2700))
+        assert await db.read(lambda c: value(c, "SELECT state FROM project")) == "completed"
+        assert not await db.read(
+            lambda c: value(c, "SELECT 1 FROM background_task WHERE state='ready'")
+        )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_automatic_feelings_expire_relative_to_the_activity(tmp_path):
+    """Recovery and backlog must not renew yesterday's mood or spend a call on it."""
+    db = Database(tmp_path)
+    stamp = NOW
+    calls = []
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW - 18000)
+        c.execute(
+            "UPDATE world_settings SET settings=? WHERE world_id=?",
+            (pack({"features": ["feeling"]}), w),
+        )
+        for title, elapsed in (("收拾画笔", 14400), ("绘画", 9000), ("喝茶", 3600)):
+            life.event(
+                c,
+                w,
+                life.Event(title=title, start=NOW - elapsed - 900, end=NOW - elapsed),
+                NOW - 18000,
+            )
+        background.tick(c, NOW)
+        queued = {
+            row["milestone"]: unpack(row["payload"])
+            for row in rows(
+                c,
+                """SELECT e.milestone,t.payload FROM background_task t
+                JOIN life_event e ON e.world_id=t.world_id AND e.id=json_extract(t.payload,'$.ref')
+                WHERE t.kind='feeling'""",
+            )
+        }
+        return w, queued
+
+    async def generate(_, slot, fields, **kwargs):
+        calls.append(fields["event"]["milestone"])
+        return {"ref": "e1", "impression": "茶香很好闻。", "mood": "happy"}
+
+    await db.open()
+    try:
+        w, queued = await db.write(seed)
+        assert set(queued) == {"绘画", "喝茶"}
+        worker = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: stamp)
+        stamp += 1800
+        assert (await worker.run(w, 1, "feeling", queued["绘画"], ""))["skipped"]
+        assert (await worker.run(w, 1, "feeling", queued["喝茶"], ""))["id"]
+        assert calls == ["喝茶"]
+        assert await db.read(lambda c: life.state(c, w, stamp)["mood"]) == "茶香很好闻。"
+        assert (
+            await db.read(lambda c: life.state(c, w, NOW + 7200)["mood"]) != "茶香很好闻。"
+        )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("constraint", ["locked", "concurrent", "promise"])
+async def test_reschedule_preserves_existing_and_new_dependants(tmp_path, constraint):
+    """Moving a parent too late would silently block its follow-up or promise."""
+    db = Database(tmp_path)
+    eight = life._stamp(date(2026, 1, 3), "08:00", TZ)
+    concurrent = constraint == "concurrent"
+
+    def child(c, w, event):
+        life.event(
+            c,
+            w,
+            life.Event(
+                title="装裱",
+                start=eight + 7200,
+                end=eight + 9000,
+                locked=True,
+                depends_on=event if constraint != "promise" else "",
+            ),
+            NOW,
+        )
+
+    def seed(c):
+        w = create_active(c, ROLE, "", TZ, NOW)
+        event = life.event(
+            c, w, life.Event(title="绘画", start=eight + 3600, end=eight + 5400), NOW
+        )
+        if not concurrent:
+            child(c, w, event)
+        else:
+            life.event(
+                c, w, life.Event(title="看书", start=eight + 9000, end=eight + 10800), NOW
+            )
+        if constraint == "promise":
+            c.execute("UPDATE world_settings SET delivery=1")
+            scope = people.ingest(
+                c, Incoming(ROLE, "instance:FriendMessage:A", "A", "", "", "", uid(), NOW)
+            )
+            outreach.arrange(
+                c,
+                w,
+                outreach.Plan(
+                    contact=scope.contact,
+                    topic="分享草图",
+                    event=event,
+                    start=eight + 5400,
+                    end=eight + 7200,
+                ),
+                NOW,
+            )
+        return w, event
+
+    async def generate(_, slot, fields, **kwargs):
+        if concurrent:
+            await db.write(lambda c: child(c, w, event))
+        else:
+            assert len(fields["future_slots"]) == 1
+            assert fields["future_slots"][0].endswith("–10:00")
+        return {"changes": [{"ref": "e1", "slot": fields["future_slots"][-1]}]}
+
+    await db.open()
+    try:
+        w, event = await db.write(seed)
+        agent = planner.Planner(db, SimpleNamespace(run=generate), now=lambda: NOW)
+        if concurrent:
+            with pytest.raises(Conflict):
+                await agent.run(w, 1, "reschedule", {"ref": event}, "")
+        else:
+            assert (await agent.run(w, 1, "reschedule", {"ref": event}, ""))["ids"] == [
+                event
+            ]
+        assert (
+            await db.read(
+                lambda c: value(c, "SELECT ends_at FROM life_event WHERE id=?", (event,))
+            )
+            <= eight + 7200
+        )
     finally:
         await db.close()
 

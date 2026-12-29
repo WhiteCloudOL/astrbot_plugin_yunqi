@@ -1,13 +1,44 @@
 """Apply drawing limits to logical jobs, independently of model retries."""
 
-from ..domain.core import Problem, Row, day_bounds
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from ..domain.core import Problem, Row, day_bounds, pack
 from ..domain.policy import access
 from ..storage.database import DB, rows, value
-from . import preferences
+
+
+@contextmanager
+def release_cancelled(c: DB, w: str = "") -> Iterator[None]:
+    """Release only drawings cancelled before claim in the caller's transaction.
+
+    Args:
+        c: The same writer used to invalidate the affected tasks.
+        w: Affected role, or all roles during startup recovery.
+    """
+    pending = [
+        row["id"]
+        for row in rows(
+            c,
+            """SELECT id FROM background_task WHERE state='ready' AND kind='images'
+               AND (?='' OR world_id=?)""",
+            (w, w),
+        )
+    ]
+    yield
+    if pending:
+        c.execute(
+            """DELETE FROM drawing_charge WHERE task_id IN (SELECT value FROM json_each(?))
+               AND EXISTS (SELECT 1 FROM background_task t WHERE t.id=drawing_charge.task_id
+                   AND t.state='cancelled')""",
+            (pack(pending),),
+        )
 
 
 def snapshot(c: DB, now: int) -> Row:
     """Read the current budgets and charges for the installation's local day."""
+    from . import preferences
+
     stored = preferences._read(c)
     cfg = stored[1] if stored else preferences.Preferences()
     begin, end = day_bounds(now, cfg.timezone)

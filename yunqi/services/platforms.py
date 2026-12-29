@@ -119,7 +119,7 @@ def snapshot(c: DB, inventory: list[Row]) -> Row:
 
 def retire(c: DB, w: str, now: int, *, reason: str = "platform_off") -> None:
     """Close work for disabled or detached routes without deleting contact history."""
-    from . import outreach
+    from . import drawing_quota, outreach
 
     for job in rows(
         c,
@@ -197,18 +197,19 @@ def retire(c: DB, w: str, now: int, *, reason: str = "platform_off") -> None:
             (w,),
         )
         c.execute("DELETE FROM space_scan WHERE world_id=?", (w,))
-    c.execute(
-        """UPDATE background_task SET state='cancelled',reason=?,
-                payload='{}',updated_at=?,revision=revision+1
-          WHERE world_id=? AND state IN ('ready','running') AND (
-              (json_extract(payload,'$.auto')=1 AND
-                (NOT ? OR (NOT ? AND (json_extract(payload,'$.slot') IS NOT NULL
-                 OR json_extract(payload,'$.cover')=1 OR kind='moment'))))
-              OR (json_extract(payload,'$.request.audience') IS NOT NULL AND NOT EXISTS (
-                 SELECT 1 FROM enabled_audience d WHERE d.world_id=background_task.world_id
-                 AND d.audience_id=json_extract(background_task.payload,'$.request.audience'))))""",
-        (reason, now, w, active, account in publishers),
-    )
+    with drawing_quota.release_cancelled(c, w):
+        c.execute(
+            """UPDATE background_task SET state='cancelled',reason=?,
+                    payload='{}',updated_at=?,revision=revision+1
+              WHERE world_id=? AND state IN ('ready','running') AND (
+                  (json_extract(payload,'$.auto')=1 AND
+                    (NOT ? OR (NOT ? AND (json_extract(payload,'$.slot') IS NOT NULL
+                     OR json_extract(payload,'$.cover')=1 OR kind='moment'))))
+                  OR (json_extract(payload,'$.request.audience') IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM enabled_audience d WHERE d.world_id=background_task.world_id
+                     AND d.audience_id=json_extract(background_task.payload,'$.request.audience'))))""",
+            (reason, now, w, active, account in publishers),
+        )
 
 
 def save(c: DB, roles: list[RoleSelection], inventory: list[Row], now: int) -> set[str]:

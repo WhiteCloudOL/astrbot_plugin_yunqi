@@ -18,7 +18,16 @@ import {
   Images,
   CalendarHeart,
 } from "@lucide/vue";
-import { state, useLoad, useDraft, api, action, go, type Row } from "../state";
+import {
+  state,
+  useLoad,
+  useDraft,
+  api,
+  action,
+  go,
+  notice,
+  type Row,
+} from "../state";
 import Sheet from "./Sheet.vue";
 import Picker from "./Picker.vue";
 import Feedback from "./Feedback.vue";
@@ -68,7 +77,13 @@ function next() {
   action(
     async () => {
       if (!preview.value) {
-        preview.value = await api("scene", f.value, true);
+        const request = JSON.stringify(f.value);
+        const result = await api("scene", f.value, true);
+        if (request !== JSON.stringify(f.value)) {
+          notice("绘图内容已更改，请重新预览。");
+          return;
+        }
+        preview.value = result;
         return;
       }
       await api("enqueue", {
@@ -337,6 +352,7 @@ const uses = [
     <template v-if="data?.complete && f.references" #footer>
       <UiButton
         class="secondary"
+        :disabled="!!state.busy"
         @click="preview ? (preview = undefined) : emit('close')"
       >
         返回

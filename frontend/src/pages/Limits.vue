@@ -24,6 +24,7 @@ import {
   ready,
   zone,
   day,
+  useDraft,
   useLoad,
   action,
   api,
@@ -45,6 +46,7 @@ const {
   contact,
   selected,
   params,
+  scopeId,
   prompt,
   scopeName,
 } = useModelScope();
@@ -83,7 +85,17 @@ const { data, error, loading, reload } = useLoad(
   () => params.value,
 );
 const models = useLoad(() => api("model_scope", { level: "global" }, true));
-const daily = ref<Row>();
+const quota = useDraft();
+const daily = computed<Row>({
+  get: () => quota.form.daily,
+  set: (value) => {
+    // A hidden mode is not a change if the saved limit is still unlimited.
+    quota.form.daily =
+      value.cap === null && stored.value?.cap === null
+        ? { ...stored.value }
+        : value;
+  },
+});
 const stored = computed(() =>
   data.value?.key ? dailyQuota(data.value) : null,
 );
@@ -94,27 +106,25 @@ const dirty = computed(
     (daily.value.cap !== stored.value.cap ||
       (daily.value.cap !== null && daily.value.mode !== stored.value.mode)),
 );
-watch(
-  stored,
-  (next, previous) => {
-    if (!next) daily.value = undefined;
-    else if (
-      !daily.value ||
-      !previous ||
-      (daily.value.cap === previous.cap && daily.value.mode === previous.mode)
-    )
-      daily.value = { ...next };
-  },
-  { immediate: true },
+const stale = computed(
+  () =>
+    daily.value?.revision !== stored.value?.revision ||
+    daily.value?.id !== stored.value?.id,
 );
+watch(stored, (next) => {
+  if (!next) return;
+  quota.open("daily/" + scopeId.value, { daily: next });
+  if (!dirty.value && quota.restored) daily.value = { ...next };
+});
 function saveDaily() {
-  if (!daily.value || !validBudget(daily.value) || !dirty.value) return;
+  if (!daily.value || !validBudget(daily.value) || !dirty.value || stale.value)
+    return;
   action(
     async () => {
       await api("quota_save", { ...params.value, ...daily.value });
-      daily.value = undefined;
-      await sync();
+      quota.discard();
       state.version++;
+      await sync();
     },
     "已保存" + scopeName.value + "每日上限",
   );
@@ -302,7 +312,7 @@ const invalid = computed(
         v-model="daily"
       >
         <div v-if="dirty" class="row between wrap">
-          <small v-if="stored.revision !== daily.revision" class="danger-text"
+          <small v-if="stale" class="danger-text"
             >这项限额已在其他地方更新，请重新载入。</small
           >
           <small v-else>{{
@@ -317,11 +327,7 @@ const invalid = computed(
             >
             <UiButton
               class="primary"
-              :disabled="
-                !!state.busy ||
-                !validBudget(daily) ||
-                daily.revision !== stored.revision
-              "
+              :disabled="!!state.busy || !validBudget(daily) || stale"
               @click="saveDaily"
               >保存每日总额</UiButton
             >

@@ -3,12 +3,14 @@
 import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from active_roles import create_active, enable
 from astrbot.api.message_components import Image, Plain, Reply
+from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.message.message_event_result import ResultContentType
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
@@ -20,10 +22,12 @@ from yunqi.domain.policy import access
 from yunqi.host import chat, commands, presentation
 from yunqi.host.identity import Persona
 from yunqi.runtime import Runtime
-from yunqi.services import bindings, conversation, mapping, people, platforms
+from yunqi.services import bindings, conversation, mapping, people, platforms, receipts
 from yunqi.services.air import Air
 from yunqi.services.conversation import Turn
 from yunqi.services.delivery import PLAN, STOP, Delivery
+from yunqi.services.learning import Learning
+from yunqi.services.prompts import Prompts
 from yunqi.services.turns import Turns
 from yunqi.storage.database import Database, value
 
@@ -70,6 +74,66 @@ async def inbox(tmp_path):
         yield db, await db.write(seed)
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_oversized_history_breaks_adjacent_prefix_comparison(inbox):
+    """A skipped multimodal request must not appear as an unchanged cache prefix."""
+    _, messages = inbox
+    scope = messages[0][0]
+    turns = Turns()
+    req = SimpleNamespace(
+        func_tool=None,
+        system_prompt="说明",
+        prompt="看图",
+        extra_user_content_parts=[],
+        contexts=[],
+    )
+    turns.observe(scope, "test", req)
+    req.contexts = [{"content": [{"image_url": {"url": "a" * 70000}}]}]
+    turns.observe(scope, "test", req)
+    req.contexts = []
+    turns.observe(scope, "test", req)
+    assert turns.counters(scope.world) == {}
+    req.prompt = "再看看"
+    turns.observe(scope, "test", req)
+    assert turns.counters(scope.world) == {"turn": 1}
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_never_fills_a_different_provider_response(inbox):
+    """Retry after a partial stream must not inherit a previous cache breakdown."""
+    db, messages = inbox
+    s, inc, _ = messages[0]
+    rt = SimpleNamespace(enabled=True, activation="test", db=db)
+    turn = Turn(s, inc.fingerprint, "opening", inc.text, activation=rt.activation)
+    event = SimpleNamespace(get_extra=lambda key: turn)
+
+    async def emit(ident, chunk, **usage):
+        await chat.response(
+            rt,
+            event,
+            SimpleNamespace(
+                raw_completion={"id": ident, "usage": usage},
+                is_chunk=chunk,
+                role="assistant",
+            ),
+        )
+
+    await emit("aborted", True, prompt_tokens=100, prompt_cache_hit_tokens=70)
+    await emit("retry", False, prompt_tokens=100, completion_tokens=12)
+    await emit("followup", True, prompt_tokens=100, prompt_cache_hit_tokens=35)
+    await emit("followup", False, prompt_tokens=100, completion_tokens=16)
+    await emit("followup", False, prompt_tokens=100, completion_tokens=16)
+    records = await db.read(
+        lambda c: [
+            tuple(r)
+            for r in c.execute(
+                "SELECT input_tokens,output_tokens,cached FROM usage_request WHERE module='host' ORDER BY rowid"
+            )
+        ]
+    )
+    assert records == [(100, 12, None), (100, 16, 35)]
 
 
 @pytest.mark.asyncio
@@ -291,11 +355,17 @@ async def test_native_answer_waits_for_final_assistant_instead_of_tool_narration
 
 
 @pytest.mark.asyncio
-async def test_quoted_context_requires_current_intake_and_surviving_message(inbox):
+@pytest.mark.parametrize("isolated", [False, True])
+async def test_quoted_context_requires_current_intake_and_surviving_message(
+    inbox, isolated
+):
     db, messages = inbox
     _, original, _ = messages[-1]
     group = replace(
-        original, group="room", umo="instance:GroupMessage:room", fingerprint=uid()
+        original,
+        group="room",
+        umo="instance:GroupMessage:a_room" if isolated else "instance:GroupMessage:room",
+        fingerprint=uid(),
     )
     scope = await db.write(lambda c: people.ingest(c, group))
     turn = Turn(scope, group.fingerprint, "group", group.text, injected=50, activation="ok")
@@ -312,7 +382,7 @@ async def test_quoted_context_requires_current_intake_and_surviving_message(inbo
         recalled=set(),
     )
     quote = Reply(id="42", sender_id="bot", chain=[Plain("今天捏了一个茶杯")])
-    extras = {chat.TURN: turn}
+    extras = {chat.TURN: turn, "_session_isolated": isolated}
     event = SimpleNamespace(
         unified_msg_origin=group.umo,
         get_group_id=lambda: "room",
@@ -339,7 +409,8 @@ async def test_quoted_context_requires_current_intake_and_surviving_message(inbo
         return json.loads(req.extra_user_content_parts[-1].text.splitlines()[-1])
 
     assert (await attach())["quoted_message"]["role"] == "assistant"
-    rt.recalled.add(digest("instance", "bot", group.umo, "bot", "42"))
+    source = "instance:GroupMessage:bot_room" if isolated else group.umo
+    rt.recalled.add(digest("instance", "bot", source, "bot", "42"))
     assert "quoted_message" not in await attach()
     quote.sender_id = "unregistered"
     assert "quoted_message" not in await attach()
@@ -398,6 +469,254 @@ def native(tmp_path, inbox):
         return e
 
     return rt, cfg, event
+
+
+@pytest.mark.asyncio
+async def test_chat_advertises_only_available_creative_tools_without_mutating_host(
+    native, inbox
+):
+    """A disabled tool wastes prompt space and can induce impossible tool calls."""
+    rt, _, event = native
+    db, messages = inbox
+    rt.prompts = Prompts()
+    rt.learning = Learning(db, None, rt.recalled)
+    scope, msg, ctx = messages[-1]
+    names = ["other", "yunqi_draw", "yunqi_publish_space"]
+    shared = ToolSet(
+        tools=[
+            FunctionTool(name=name, description=name, parameters={"type": "object"})
+            for name in names
+        ]
+    )
+    for enabled in (False, True):
+        if enabled:
+            await db.write(
+                lambda c, scope=scope: c.execute(
+                    """UPDATE world_settings SET settings=json_set(settings,'$.creative',
+                json('{"requested_draw":true,"requested_space":true}')) WHERE world_id=?""",
+                    (scope.world,),
+                )
+            )
+            ctx = await db.read(
+                lambda c, scope=scope: access(c, scope.world, scope.contact, clock())
+            )
+            scope = replace(scope, policy=ctx.version)
+        e = event(msg.text)
+        admitted = asyncio.get_running_loop().create_future()
+        admitted.set_result((scope, msg, ctx))
+        e.set_extra(chat.INTAKE, admitted)
+        e.set_extra("enable_streaming", True)
+        req = SimpleNamespace(
+            func_tool=shared,
+            prompt=msg.text,
+            model="local",
+            system_prompt="",
+            extra_user_content_parts=[],
+        )
+        await chat.request(rt, e, req)
+        assert [t.name for t in req.func_tool.tools] == names[: 2 if enabled else 1]
+        assert [t.name for t in shared.tools] == names
+        assert req.prompt == msg.text
+    req.func_tool = shared
+    publisher = replace(
+        ctx,
+        contact={**ctx.contact, "platform": "aiocqhttp"},
+        effects={**ctx.effects, "publish": {"allowed": True}},
+    )
+    chat.scope_tools(req, publisher)
+    assert [t.name for t in req.func_tool.tools] == names
+    chat.scope_tools(req)
+    assert [t.name for t in req.func_tool.tools] == ["other"]
+    assert [t.name for t in shared.tools] == names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", ["selection", "lookup"])
+async def test_cancelled_voice_selection_releases_a_native_plan(
+    native, inbox, monkeypatch, interrupt
+):
+    """The caller has no plan to release until voice admission returns."""
+    rt, _, _ = native
+    db, messages = inbox
+    scope, item, _ = messages[-1]
+    rt.providers = None
+    delivery = Delivery(rt)
+
+    def configure(c):
+        c.execute(
+            "UPDATE delivery_settings SET profile=?",
+            (pack({"voice": True, "quiet": False, "chance": 100}),),
+        )
+        people.consent(c, scope.world, scope.subject, "voice", True, clock())
+        return access(c, scope.world, scope.subject, clock())
+
+    async def lookup(*_):
+        raise asyncio.CancelledError
+
+    delivery.speech.lookup = lookup
+    if interrupt == "selection":
+        loop = asyncio.get_running_loop()
+        choose = receipts.decide
+
+        def interrupt_commit(*args):
+            result = choose(*args)
+            loop.call_soon_threadsafe(worker.cancel)
+            return result
+
+        monkeypatch.setattr(receipts, "decide", interrupt_commit)
+    ctx = await db.write(configure)
+    ident = uid()
+    try:
+        worker = asyncio.create_task(
+            delivery.prepare(
+                ident=ident,
+                target=item.target,
+                epoch=scope.epoch,
+                umo=item.umo,
+                ctx=ctx,
+                channel="private",
+                scene="chat",
+                now=clock(),
+            )
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert ident not in delivery._plans
+        state = await db.read(
+            lambda c: value(c, "SELECT state FROM delivery_plan WHERE id=?", (ident,))
+        )
+        assert state == "cancelled"
+    finally:
+        await delivery.close()
+
+
+@pytest.mark.asyncio
+async def test_burst_of_recalls_retains_latest_sources_and_every_group_cutoff(
+    native, inbox, monkeypatch
+):
+    """A full withdrawal buffer must not discard new notices before the writer runs."""
+    rt, cfg, event = native
+    db, messages = inbox
+    target = replace(messages[-1][1].target, platform="aiocqhttp")
+    await rt.refresh_routes()
+    rt.providers = None
+    rt.delivery = Delivery(rt)
+    rt.air = Air(db, None, rt.delivery.history)
+    rt.learning = Learning(db, None, rt.recalled)
+    monkeypatch.setattr("yunqi.runtime.RECENT_WITHDRAWALS", 2)
+    for group in ("first", "other", "latest"):
+        notice = event("", group, login=target)
+        notice.message_obj.message = []
+        notice.message_obj.raw_message = {
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "group_id": group,
+            "user_id": notice.get_sender_id(),
+            "self_id": target.bot_account,
+            "message_id": "-10",
+        }
+        rt.observe(notice, cfg)
+    assert len(rt.recalled) == 2
+    await rt._flush_recalls()
+    restored = Delivery(rt)
+    try:
+        assert await restored.history.load_recalls(db) == tuple(rt.recalled)
+        assert all(
+            restored.history.group_cutoff(target.adapter, target.bot_account, g)
+            for g in ("first", "other", "latest")
+        )
+    finally:
+        await restored.close()
+        await rt.delivery.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("group", ["", "room"])
+async def test_recall_fences_native_outreach_history_without_losing_new_turns(
+    native, inbox, group, monkeypatch
+):
+    """Native context entries have no platform IDs and may include a withdrawn turn."""
+    rt, cfg, event = native
+    _, messages = inbox
+    target = replace(messages[-1][1].target, platform="aiocqhttp")
+    await rt.refresh_routes()
+    rt.providers = None
+    rt.delivery = Delivery(rt)
+    rt.air = Air(rt.db, None, rt.delivery.history)
+    rt.learning = Learning(rt.db, None, rt.recalled)
+    notice = event("", group, login=target)
+    notice.message_obj.message = []
+    notice.message_obj.raw_message = {
+        "post_type": "notice",
+        "notice_type": "group_recall" if group else "friend_recall",
+        "group_id": group,
+        "user_id": notice.get_sender_id(),
+        "self_id": target.bot_account,
+        "message_id": "-52",
+    }
+    umo = str(notice.unified_msg_origin)
+    tail = [
+        {"id": "old", "message": {"role": "user", "content": "收回刚才的话"}},
+        {"id": "unknown", "message": {"role": "user", "content": "没有可核对的时间"}},
+    ]
+
+    async def current(_):
+        return "session"
+
+    async def read(_):
+        return SimpleNamespace(
+            conversation=SimpleNamespace(
+                umo=umo, conversation_id="session", persona_id="小云"
+            ),
+            entries=tail,
+        )
+
+    async def events(_, **kwargs):
+        return [
+            SimpleNamespace(event_id=key, created_at=datetime.fromtimestamp(at, UTC))
+            for key, at in (("old", 100), ("new", 102))
+        ]
+
+    rt.context.get_db = lambda: SimpleNamespace(
+        conversation_store=SimpleNamespace(read=read, events=events)
+    )
+    rt.context.conversation_manager = SimpleNamespace(get_curr_conversation_id=current)
+    history = rt.delivery.history
+    assert len(await history.recent(umo, "小云")) == 2
+    monkeypatch.setattr("yunqi.runtime.clock", lambda: 101)
+    rt.observe(notice, cfg)
+    assert rt.recalled
+    assert not await history.recent(umo, "小云")
+    tail.append({"id": "new", "message": {"role": "user", "content": "聊聊刚做好的茶杯"}})
+    assert await history.recent(umo, "小云") == [("对方", "聊聊刚做好的茶杯")]
+    listener = asyncio.create_task(rt._listen())
+    try:
+        await asyncio.wait_for(rt._intake.join(), 3)
+    finally:
+        listener.cancel()
+        await asyncio.gather(listener, return_exceptions=True)
+    restarted = Delivery(rt)
+    try:
+        # Busy isolated groups must not displace another conversation's cutoff.
+        if group:
+            await rt.db.write(
+                lambda c: (
+                    c.executemany(
+                        "INSERT INTO revocation VALUES(?,110,'history')",
+                        ((digest("history", "other", i),) for i in range(4096)),
+                    ).rowcount
+                )
+            )
+        sources = await restarted.history.load_recalls(rt.db)
+        if group:
+            air = Air(rt.db, None, restarted.history)
+            assert air.last_recall(target, group) == (101, -1)
+            assert air.last_recall(target, "elsewhere") == (0, -1)
+        assert sources == tuple(rt.recalled)
+        assert await restarted.history.recent(umo, "小云") == [("对方", "聊聊刚做好的茶杯")]
+    finally:
+        await restarted.close()
+        await rt.delivery.close()
 
 
 @pytest.mark.asyncio
@@ -507,6 +826,51 @@ async def test_staged_transfer_allows_only_registration_and_single_confirmation(
     await rt.refresh_routes()
     assert await rt.accepts(event("你好", login=target))
     assert not await rt.accepts(event("你好"))
+
+
+@pytest.mark.asyncio
+async def test_cancelled_host_lookup_leaves_the_next_chat_runnable(native):
+    """A cancelled host future must not terminate the only intake listener."""
+    rt, cfg, event = native
+    rt.air = Air(rt.db, None)
+    manager = rt.context.persona_manager
+    normal = manager.resolve_selected_persona
+    started = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+
+    async def resolver(**kwargs):
+        started.set()
+        return await pending
+
+    manager.resolve_selected_persona = resolver
+
+    def feed(text):
+        future = asyncio.get_running_loop().create_future()
+        rt._intake.put_nowait((rt.identity.capture(event(text), cfg), future, 0))
+        return future
+
+    worker = asyncio.create_task(rt._listen())
+    try:
+        first = feed("刚才接到电话")
+        await asyncio.wait_for(started.wait(), 1)
+        pending.cancel()
+        assert await asyncio.wait_for(first, 1) is None
+        assert not worker.done()
+        manager.resolve_selected_persona = normal
+        result = await asyncio.wait_for(feed("我回来了"), 2)
+        assert result and result[1].text == "我回来了"
+        started.clear()
+        pending = asyncio.get_running_loop().create_future()
+        manager.resolve_selected_persona = resolver
+        last = feed("这条在重载时中断")
+        await asyncio.wait_for(started.wait(), 1)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(worker, 1)
+        assert last.done() and last.result() is None
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.asyncio

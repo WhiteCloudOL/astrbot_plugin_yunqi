@@ -1,4 +1,4 @@
-import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import {
   action,
   api,
@@ -11,6 +11,7 @@ import {
   select,
   state,
   sync,
+  useDraftWarning,
   type Row,
 } from "./state";
 import { usePlatformDraft } from "./platforms";
@@ -301,17 +302,8 @@ export function useSetupGuide() {
       }
     });
   }
-  function guard(event: BeforeUnloadEvent) {
-    if (dirty.value) {
-      event.preventDefault();
-      event.returnValue = true;
-    }
-  }
-  onMounted(() => {
-    void initialize();
-    window.addEventListener("beforeunload", guard);
-  });
-  onBeforeUnmount(() => window.removeEventListener("beforeunload", guard));
+  useDraftWarning(() => dirty.value);
+  onMounted(() => void initialize());
   return {
     first,
     edited,

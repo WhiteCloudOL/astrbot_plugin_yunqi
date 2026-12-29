@@ -94,7 +94,9 @@ const limited = computed(
   () => !!(kind.value || filter.value || audience.value || list.search),
 );
 const editor = shallowRef<Row>();
+let target = String(state.args.id || "");
 function edit(item?: Row) {
+  target = "";
   editor.value = {
     item,
     seed: {
@@ -115,6 +117,7 @@ function refresh() {
   list.load();
 }
 watch([kind, audience, filter, () => list.search, () => state.version], () => {
+  target = "";
   selection.value.clear();
 });
 function selectAll() {
@@ -157,17 +160,14 @@ function showPermissions() {
     focus: "permission-learn",
   });
 }
-let target = String(state.args.id || "");
-let mounted = true;
 onBeforeUnmount(() => {
-  mounted = false;
+  target = "";
 });
 watch(
   () => list.loading,
   async (loading) => {
     if (loading || !target || list.error) return;
     const id = target;
-    target = "";
     const row = list.rows.find((item: Row) => item.id === id);
     if (row) {
       edit(row);
@@ -175,7 +175,8 @@ watch(
     }
     await action(async () => {
       const { items } = await api("phrases", { id, limit: 1 }, true);
-      if (!mounted || editor.value) return;
+      if (target !== id || editor.value) return;
+      target = "";
       if (!items.length) throw new Error("这条记录已删除，或当前会话不可用。");
       edit(items[0]);
     });

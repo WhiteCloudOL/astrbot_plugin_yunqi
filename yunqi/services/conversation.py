@@ -183,13 +183,19 @@ PROMISE = re.compile(
 CUSTOM = re.compile(r"喜欢|不爱|讨厌|偏好|一起|习惯|我们|更正|不是我")
 REUNION = re.compile(r"好久不见|好久没聊|我回来了|最近还好[吗么]|又见面了")
 BUSY = re.compile(
-    r"(?:^|我|这会儿|现在|今天|先|正)(?:正在|在|要|得)?(?:开会|上课|睡觉|忙|没时间|不方便)(?!什么|啥|吗|么|不忙|了|完|[?？])|等我下课|别打扰"
+    r"(?:不过|但是|可是|那)?(?:这会儿?|现在|今天)?我?(?:这会儿?|现在|今天|还)?"
+    r"(?:正[在]?|在|要|得|先|先去|要去|得去|有点)?(?:开会|上课|睡觉|忙|没时间|不方便)"
+    r"(?!什么|啥|吗|么|不忙|完|得过来|[?？])|等我下课|(?:请|先)?别打扰"
+)
+AVAILABLE = re.compile(
+    r"(?:好啦|好[了吧]|不过|现在|终于|刚刚?)?我?(?:已经|终于|现在|刚刚?|这会儿?)?"
+    r"(?:忙完|下课|有空|散会)(?:了|啦|喽|咯)[啊呀哦哈~～…\s]*"
 )
 POSITIVE = re.compile(
     r"谢谢你记得|谢谢你提醒|这样的提醒很好|提醒得正好|你记得真清楚|这对我很有帮助"
 )
 BLOCKED = re.compile(
-    r"不用再问|别再提|不想再听|不喜欢这种分享|不要再说|没兴趣|这个话题到此为止|这个话题不用再问"
+    r"(?:不用|不要|(?<![特分区])别)再(?:提醒|提|说|问)|不想再听|不喜欢这种分享|没兴趣|不感兴趣|这个话题到此为止"
 )
 PARTICIPATE = re.compile(r"我建议|要不试试|不如用|我来选|我选|一起做|可以试试|我投")
 
@@ -300,11 +306,40 @@ _GENERIC_TOPICS = {
 }
 
 
-def related(text: str, topic: str) -> bool:
-    """Match a short concrete topic without treating generic time phrases as proof."""
+def related(text: str, topic: str, *, explicit: bool = False) -> bool:
+    """Check subject overlap, requiring a complete phrase for withdrawals.
+
+    Args:
+        text: Conversational evidence or the subject of a refusal.
+        topic: Local activity or arrangement title.
+        explicit: Prevent an overlapping time or verb from cancelling a task.
+
+    Returns:
+        Whether the evidence addresses this particular topic.
+    """
     lhs, rhs = normalize(text), normalize(topic)
     if not rhs or not lhs:
         return False
+    if explicit:
+        lhs, rhs = (
+            re.sub(
+                r"^(?:请你?|麻烦你?|以后|今后|你说的|关于|我对|对|到时|记得|(?:提醒|通知|告诉)(?:一下)?我?){1,4}",
+                "",
+                phrase.rstrip(" 了啦哦呀吧").removesuffix("的事"),
+            ).strip()
+            for phrase in (lhs, rhs)
+        )
+        if any(
+            len(part) < 2
+            or part in _GENERIC_TOPICS
+            or re.fullmatch(
+                r"(?:这|下|上|每|本)?(?:周[一二三四五六日天末]?|星期[一二三四五六日天])|上午|下午|晚上|早上",
+                part,
+            )
+            for part in (lhs, rhs)
+        ):
+            return False
+        return mentions_topic(lhs, rhs) or mentions_topic(rhs, lhs)
     if rhs in _GENERIC_TOPICS:
         return False
     if rhs in lhs or rhs.isascii():
@@ -344,6 +379,39 @@ def answered(turn: Turn, topic: str, reply: str, activity: str = "") -> bool:
     )
 
 
+def _withdrawals(text: str) -> tuple[list[str], list[str]]:
+    """Limit persistent changes to the speaker's own, unambiguous clauses.
+
+    Args:
+        text: Direct message with a possible refusal or correction.
+
+    Returns:
+        Separate topic evidence for refusals and explicit corrections. Unlike
+        conversational cues, neither can be inferred from a separate question.
+    """
+    refused, corrected = [], []
+    for previous, clause in addressing.statements(text):
+        if refusal := BLOCKED.search(clause):
+            prefix = clause[: refusal.start()]
+            if re.search(r"不是|说|问|(?:你|您)(?!$)", prefix) or (
+                prefix.endswith(("你", "您")) and refusal[0] in ("没兴趣", "不感兴趣")
+            ):
+                continue
+            # A verb such as "提醒我" can be common to every pending task.
+            suffix = clause[refusal.end() :].removeprefix("我")
+            if re.fullmatch(r"(?:我|我也|我真的|我已经|我就|先)?", prefix) and re.fullmatch(
+                r"[了啦哦吧]*", suffix
+            ):
+                prefix = previous
+            refused.append(f"{prefix} {suffix}".strip())
+        elif match := re.search(
+            r"你(?:又|真|好像|确实)?(?:记错|弄反|搞错|认错|说反|说错)|不是我(?:的|说的|要的|让你|约的)",
+            clause,
+        ):
+            corrected.append(clause[: match.start()] + " " + clause[match.end() :])
+    return refused, corrected
+
+
 def arrived(c: DB, s: Scope, inc: Incoming) -> None:
     """Retire obsolete lines promptly, even when normal AI response is disabled."""
     if inc.command or not inc.text:
@@ -356,30 +424,47 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
         return
     if addressing.direct(inc):
         project_ideas.withdraw(c, s, inc.text, now)
-    if not s.group and (
-        SERIOUS.search(inc.text)
-        or BUSY.search(inc.text)
-        or re.search(r"晚安|先睡|睡觉去|我睡了|先忙|回头聊|下次再聊|不聊了", inc.text)
-        and stage_for(inc.text) == "closing"
-    ):
-        c.execute(
-            "UPDATE contact SET busy_until=max(busy_until,?) WHERE world_id=? AND id=?",
-            (now + 3600, s.world, s.contact),
-        )
-    if not s.group and re.search("忙完了|下课了|有空了|散会了", inc.text):
-        c.execute(
-            "UPDATE contact SET busy_until=0 WHERE world_id=? AND id=?",
-            (s.world, s.contact),
-        )
+    refused, corrected = [], []
+    if not s.group:
+        busy = None
+        for _, clause in addressing.statements(inc.text):
+            if AVAILABLE.fullmatch(clause):
+                busy = False
+            elif BUSY.match(clause) and not re.search(r"不忙|忙完", clause):
+                busy = True
+        if (
+            busy
+            or SERIOUS.search(inc.text)
+            or (
+                re.search(r"晚安|先睡|睡觉去|我睡了|先忙|回头聊|下次再聊|不聊了", inc.text)
+                and stage_for(inc.text) == "closing"
+            )
+        ):
+            c.execute(
+                "UPDATE contact SET busy_until=max(busy_until,?) WHERE world_id=? AND id=?",
+                (now + 3600, s.world, s.contact),
+            )
+        elif busy is False:
+            c.execute(
+                "UPDATE contact SET busy_until=0 WHERE world_id=? AND id=?",
+                (s.world, s.contact),
+            )
+        if BLOCKED.search(inc.text) or REPAIR.search(inc.text):
+            refused, corrected = _withdrawals(inc.text)
     if (
         not s.group
-        and (ctx.allows("relation") or BLOCKED.search(inc.text))
+        and (ctx.allows("relation") or refused)
         and not SENSITIVE.search(inc.text)
         and (
-            FOLLOW.search(inc.text)
-            or CUSTOM.search(inc.text)
-            or PARTICIPATE.search(inc.text)
-            or BLOCKED.search(inc.text)
+            refused
+            or (
+                not BLOCKED.search(inc.text)
+                and (
+                    FOLLOW.search(inc.text)
+                    or CUSTOM.search(inc.text)
+                    or PARTICIPATE.search(inc.text)
+                )
+            )
         )
     ):
         projects = rows(
@@ -394,7 +479,8 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
             p["id"]
             for p in projects
             if any(
-                related(inc.text, k)
+                related(clause, k, explicit=bool(refused))
+                for clause in refused or [inc.text]
                 for k in (
                     p["title"],
                     p["topic"] or "",
@@ -404,17 +490,17 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
             )
         }
         if (
-            BLOCKED.search(inc.text)
+            refused
             and not relevant
             and re.fullmatch(
-                r"(?:这个话题|这件事|这个)?(?:不用再问|别再提|不想再听|没兴趣|到此为止)[。！!]*",
-                inc.text,
+                r"(?:这个话题|这件事|这个)?(?:不用再问|别再提|不想再听|没兴趣|不感兴趣|到此为止)了?[。！!]*",
+                inc.text.strip(),
             )
         ):
             previous = value(
                 c,
                 """SELECT e.project_id FROM submission u JOIN candidate k USING(world_id,job_id)
-            JOIN life_event e ON k.world_id=e.world_id AND k.event_id=e.id
+            LEFT JOIN life_event e ON k.world_id=e.world_id AND k.event_id=e.id
             WHERE u.world_id=? AND u.contact_id=? AND u.at>? ORDER BY u.at DESC LIMIT 1""",
                 (s.world, s.subject, now - 7200),
             )
@@ -423,7 +509,7 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
         if len(relevant) == 1:
             role = (
                 "declined"
-                if BLOCKED.search(inc.text)
+                if refused
                 else "participant"
                 if re.search(r"我来选|我选|一起做|我投", inc.text)
                 else "interested"
@@ -498,7 +584,7 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
                 people.evidence(
                     c, s.world, s.subject, "project:" + sent["event_id"], "project", now
                 )
-    if not s.group and (BLOCKED.search(inc.text) or REPAIR.search(inc.text)):
+    if refused or corrected:
         pending = rows(
             c,
             """SELECT k.job_id,k.topic FROM candidate k JOIN job j ON j.world_id=k.world_id AND j.id=k.job_id
@@ -506,8 +592,9 @@ def arrived(c: DB, s: Scope, inc: Incoming) -> None:
             (s.world, s.contact),
         )
         for item in pending:
-            if related(inc.text, item["topic"]) or (
-                len(pending) == 1 and BLOCKED.search(inc.text)
+            if any(
+                related(clause, item["topic"], explicit=True)
+                for clause in (*refused, *corrected)
             ):
                 transition(
                     c,

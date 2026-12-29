@@ -19,9 +19,11 @@ from ..domain.core import (
     zone,
 )
 from ..domain.outputs import Outcome
-from ..domain.policy import access, settings
+from ..domain.policy import access, rest_until, settings
 from ..domain.settings import Count, Form, Line, Short, Stamp, Title, Words, WorldConfig
 from ..storage.database import DB, audit, changed, need, one, rows, value
+
+MOOD_SECONDS = 3 * 3600
 
 
 class Entry(Form):
@@ -103,6 +105,27 @@ def project(c: DB, w: str, p: Project, now: int) -> str:
     return ident
 
 
+def project_head(c: DB, w: str, project_id: str, now: int) -> str | None:
+    """Find the latest usable milestone of an active project.
+
+    Args:
+        c: Current read or write transaction.
+        w: Owning role.
+        project_id: Project to continue.
+        now: UTC epoch seconds.
+
+    Returns:
+        A stable event ID for coalescing automatic suggestions, or None.
+    """
+    return value(
+        c,
+        """SELECT e.id FROM life_event e JOIN project p ON p.world_id=e.world_id AND p.id=e.project_id
+        WHERE e.world_id=? AND e.project_id=? AND p.state='active' AND e.status='finished'
+        AND e.visibility!='private' AND e.ends_at<=? ORDER BY e.ends_at DESC,e.id LIMIT 1""",
+        (w, project_id, now),
+    )
+
+
 def note(c: DB, w: str, n: Note) -> str:
     """Edit a private life note without projecting its content onto the public wall."""
     if n.expires_at and n.expires_at <= n.at:
@@ -155,6 +178,25 @@ def _stamp(day: date, hm: str, tz: str, *, recurring: bool = False) -> int:
         ) >= local.replace(tzinfo=None):
             stamp -= 60
     return stamp
+
+
+def bedtimes(cfg: WorldConfig, now: int) -> tuple[int, int]:
+    """Find the last and next sleep boundaries, including skipped local minutes.
+
+    Args:
+        cfg: Role-local schedule and timezone.
+        now: UTC epoch seconds.
+
+    Returns:
+        The latest bedtime at or before now and the first strictly after it.
+    """
+    day = datetime.fromtimestamp(now, zone(cfg.timezone)).date()
+    today = _stamp(day, cfg.sleep, cfg.timezone, recurring=True)
+    if today <= now:
+        return today, _stamp(
+            day + timedelta(days=1), cfg.sleep, cfg.timezone, recurring=True
+        )
+    return _stamp(day - timedelta(days=1), cfg.sleep, cfg.timezone, recurring=True), today
 
 
 def anchors(cfg: WorldConfig, day: date) -> list[Row]:
@@ -399,8 +441,8 @@ def completed(c: DB, w: str, ident: str, now: int) -> None:
         lifetime = (12 if d.get("importance", 0) < 55 else 24) * 3600
         c.execute(
             """INSERT OR IGNORE INTO share_intent(world_id,event_id,event_version,created_at,expires_at,next_at,decision,reason)
-            SELECT ?,?,?,?,?,?,'consider','new_progress' FROM world_settings
-            WHERE world_id=? AND delivery=1""",
+            SELECT ?,?,?,?,?,?,'consider','new_progress' FROM dispatch_enabled
+            WHERE world_id=?""",
             (w, ident, r["revision"], at, at + lifetime, now, w),
         )
 
@@ -638,7 +680,11 @@ def state(c: DB, w: str, now: int, *, public: bool = False) -> Row:
         fields = unpack(r["detail"])
         elapsed = now - r["ends_at"]
         energy += round(fields.get("energy", 0) * max(0, 1 - elapsed / 21600))
-        if mood is None and elapsed < 10800 and fields.get("mood", "neutral") != "neutral":
+        if (
+            mood is None
+            and elapsed < MOOD_SECONDS
+            and fields.get("mood", "neutral") != "neutral"
+        ):
             mood = {
                 "happy": "开心",
                 "tired": "有点累",
@@ -659,12 +705,7 @@ def state(c: DB, w: str, now: int, *, public: bool = False) -> Row:
             (w, now, now, now),
         )
     )
-    local = datetime.fromtimestamp(now, zone(cfg.timezone)).strftime("%H:%M")
-    resting = (
-        cfg.sleep <= local < cfg.wake
-        if cfg.sleep <= cfg.wake
-        else local >= cfg.sleep or local < cfg.wake
-    )
+    resting = bool(rest_until(cfg, now))
     effort = value(
         c,
         "SELECT count(*) FROM submission WHERE world_id=? AND at>? AND at<=?",

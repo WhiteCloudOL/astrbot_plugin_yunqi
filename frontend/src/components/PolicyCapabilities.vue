@@ -19,7 +19,7 @@ import DialogRow from "./DialogRow.vue";
 import { computed } from "vue";
 import { contactDefault, direct, membership } from "../contactPolicy";
 import { permissions, kinds } from "../labels";
-import type { Row } from "../state";
+import { when, type Row } from "../state";
 import DateField from "./DateField.vue";
 const props = defineProps<{
   form: Row;
@@ -130,11 +130,6 @@ const notes: Record<string, string> = {
   air_model:
     "模型读空气模式默认跟随开启，相关成员的明确关闭和上级限制始终生效。规则模式可以单独设置模型是否参考当前窗口。",
 };
-const ownLabel: Record<string, string> = {
-  member: "当前成员",
-  private: "本次私聊",
-  group: "本群",
-};
 function local(k: string) {
   if (props.detail) return props.form.permissions[k]?.effect || "inherit";
   const v = rules.value.contacts[k];
@@ -159,7 +154,7 @@ function inherited(k: string): boolean {
 }
 function locked(k: string) {
   const e = props.detail?.effects[k];
-  return e?.hard && e.source !== ownLabel[props.detail!.kind] ? e.source : "";
+  return e?.hard && !e.local ? e.source : "";
 }
 function enabled(k: string): boolean {
   if (locked(k)) return false;
@@ -256,7 +251,11 @@ function help(k: string) {
             compact
             class="expires"
             title="有效期"
-            :summary="form.permissions[k].expires_at ? '已设置' : '长期'"
+            :summary="
+              form.permissions[k].expires_at
+                ? when(form.permissions[k].expires_at)
+                : '长期'
+            "
             :record="form.permissions[k]"
           >
             <DateField

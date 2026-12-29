@@ -3,17 +3,26 @@
 from contextlib import closing
 from dataclasses import replace
 from shutil import copyfile
+from types import SimpleNamespace
 
 import pytest
 from active_roles import enable
 
 from yunqi.domain.core import Conflict, Incoming, Target, clock, pack, uid, unpack
 from yunqi.domain.policy import access, settings
-from yunqi.domain.settings import WorldConfig
-from yunqi.services import bindings, learning, people, platforms
+from yunqi.domain.settings import RoleDefaults, WorldConfig
+from yunqi.services import (
+    bindings,
+    learning,
+    life,
+    people,
+    platforms,
+    preferences,
+    role_life_sync,
+)
 from yunqi.storage.database import MIGRATIONS, migrate, value
+from yunqi.web import forms, operations, views
 from yunqi.web import policy_editor as editor
-from yunqi.web import views
 
 A = Target("host", "aiocqhttp", "one", "111", "one", "小栖")
 B = replace(A, persona_key="two", persona_name="小森")
@@ -121,6 +130,100 @@ def test_parent_changes_do_not_leak_between_logins_or_erase_an_explicit_switch(t
         assert not access(c, w, elsewhere.contact, now).rules.use_timing
         assert "rules" not in unpack(
             value(c, "SELECT settings FROM world_settings WHERE world_id=?", (w,))
+        )
+
+
+@pytest.mark.parametrize("endpoint", ["", "one", None])
+def test_memory_scope_change_invalidates_in_flight_writes_but_allows_revocation(
+    tmp_path, endpoint
+):
+    """A scope edit must supersede a prepared write before the external call."""
+    with closing(migrate(tmp_path / "test.sqlite")) as c:
+        now = clock()
+        preferences.initialize(c, {}, "", now)
+        w = _role(c, A, now, "one")
+        identity = SimpleNamespace(
+            inventoried=True,
+            source=A.host_key,
+            personas={A.persona_name: SimpleNamespace(key=A.persona_key, reliable=True)},
+        )
+        life.event(
+            c, w, life.Event(title="写生", start=now - 900, end=now, status="finished"), now
+        )
+        item = role_life_sync.prepare(c, identity, now)
+        assert item["action"] == "write" and role_life_sync.current(c, item)
+        if endpoint is None:
+            defaults = RoleDefaults()
+            defaults.features.remove("memory")
+            operations.execute(
+                c,
+                "global_save",
+                "",
+                0,
+                forms.Global(
+                    revision=value(c, "SELECT revision FROM control"),
+                    role_defaults=defaults,
+                ),
+                now,
+                prompts=None,
+            )
+        else:
+            _save(
+                c,
+                w,
+                now,
+                endpoint=endpoint,
+                change=lambda cfg: cfg.features.remove("memory"),
+            )
+        assert not role_life_sync.current(c, item)
+        revoke = role_life_sync.prepare(c, identity, now + 1)
+        assert revoke is not None
+        assert revoke["action"] == "revoke" and role_life_sync.current(c, revoke)
+        assert (
+            revoke["revision"] > item["revision"]
+            and revoke["source_id"] == item["source_id"]
+        )
+
+
+@pytest.mark.parametrize("single_session", [False, True])
+def test_scoped_delivery_schedules_the_role_without_global_opt_in(tmp_path, single_session):
+    """An enabled conversation needs both the periodic scan and completion notices."""
+    with closing(migrate(tmp_path / "test.sqlite")) as c:
+        now = clock()
+        w = _role(c, A, now, "one", "two")
+        first = _inbox(c, A, now)
+        scope = {"contact": first.contact} if single_session else {"endpoint": "one"}
+        _save(
+            c,
+            w,
+            now,
+            **scope,
+            change=lambda cfg: setattr(cfg, "proactive_delivery", True),
+            confirm=True,
+        )
+        assert not settings(c, w)[0]["delivery"]
+        assert access(c, w, first.contact, now).settings["delivery"]
+        assert (
+            value(
+                c, "SELECT count(*) FROM cycle WHERE world_id=? AND kind='initiative'", (w,)
+            )
+            == 1
+        )
+        event = life.event(
+            c,
+            w,
+            life.Event(
+                title="画完速写", start=now - 900, end=now, status="finished", share=True
+            ),
+            now,
+        )
+        assert (
+            value(
+                c,
+                "SELECT next_at FROM share_intent WHERE world_id=? AND event_id=?",
+                (w, event),
+            )
+            == now
         )
 
 

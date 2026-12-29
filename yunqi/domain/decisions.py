@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from datetime import datetime
 
 from ..storage.database import DB, need, one, rows, value
-from .core import Problem, Row, day_bounds, digest, mentions_topic, normalize, unpack, zone
+from .core import Problem, Row, day_bounds, digest, mentions_topic, normalize, unpack
 from .limits import blocked
-from .policy import Access, access, allowed_time, relation, settings
+from .policy import Access, access, allowed_time, relation, rest_until, settings
 
 REASONS = {
     "no_audience": "没有同意且适合听这次进展的对象，留在角色生活中",
@@ -476,13 +475,15 @@ def autonomous_art_allowed(c: DB, w: str, event: Row | None) -> bool:
         or not unpack(event["detail"]).get("share")
     ):
         return False
-    stored, cfg = settings(c, w)
+    # Generation follows the role's independent drawing policy. Sharing an
+    # existing work can be enabled on a single platform or conversation.
+    _, cfg = settings(c, w)
     denied = unpack(value(c, "SELECT permits FROM control WHERE id=1")).get("deny", [])
     return bool(
-        stored["delivery"]
-        and cfg.creative.auto_draw
+        cfg.creative.auto_draw
         and "publish" not in cfg.denied
         and "publish" not in denied
+        and value(c, "SELECT 1 FROM dispatch_enabled WHERE world_id=?", (w,))
     )
 
 
@@ -741,14 +742,8 @@ def timing(j: Row, ctx: Access, now: int) -> Decision | None:
     code, due = allowed_time(ctx, now)
     if code != "eligible":
         return Decision(code, due)
-    if kind in ORDINARY:
-        local = datetime.fromtimestamp(now, zone(ctx.config.timezone))
-        at = local.strftime("%H:%M")
-        sleep, wake = ctx.config.sleep, ctx.config.wake
-        if (sleep < wake and sleep <= at < wake) or (
-            sleep > wake and (at >= sleep or at < wake)
-        ):
-            return Decision("rest", now + 1800, source="角色作息")
+    if kind in ORDINARY and (wake := rest_until(ctx.config, now)):
+        return Decision("rest", wake, source="角色作息")
     return None
 
 
@@ -864,6 +859,8 @@ def assess(
     if wait:
         return wait
     topic = normalize(j["topic"])
+    if kind == "group_reply" and details.get("opening_topics"):
+        topic = normalize(" ".join(details["opening_topics"]))
     pacing = (
         intensity(c, ctx)
         if not group

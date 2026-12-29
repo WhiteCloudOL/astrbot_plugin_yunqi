@@ -11,7 +11,7 @@ import {
   Tags,
 } from "@lucide/vue";
 import { api, state, action, sync, useDraft, focus, type Row } from "../state";
-import { contactDraft, contactRuleChanges, same } from "../contactPolicy";
+import { contactDraft, contactChanges } from "../contactPolicy";
 import { hasPin, resetPins, usePolicyScope } from "../usePolicyScope";
 import SettingScope from "./SettingScope.vue";
 import Feedback from "./Feedback.vue";
@@ -63,7 +63,7 @@ function fresh(discard = false) {
       inherit: [],
       delivery: source.value.proactive_delivery,
       ...(p
-        ? { ...contactDraft(p), permissions: p.permissions }
+        ? { ...contactDraft(p, state.clock), permissions: p.permissions }
         : { rules: source.value.rules }),
     },
     discard,
@@ -97,26 +97,16 @@ async function save(confirmed = false) {
     account_cap: draft.form.cap,
   };
   const p = detail.value;
-  let session: Row | undefined;
-  if (p) {
-    const changes = contactRuleChanges(draft.form, p);
-    const permissions = draft.form.permissions;
-    if (changes || !same(permissions, p.permissions))
-      session = {
-        contact: p.id,
-        revision: p.revision,
-        ...changes,
-        permissions,
-      };
-  } else config.rules = draft.form.rules;
+  if (!p) config.rules = draft.form.rules;
   await action(
     async () => {
+      const changes = p && contactChanges(draft.form, p, state.clock);
       await api("platform_policy_save", {
         ...target.value,
         revision: draft.form.revision,
         config,
         inherit: draft.form.inherit,
-        session,
+        session: changes && { contact: p.id, revision: p.revision, ...changes },
         confirm: confirmed,
       });
       enable.value = false;
@@ -154,11 +144,11 @@ async function save(confirmed = false) {
             :is="global ? Globe : level === 'adapter' ? Monitor : MessageCircle"
           />
           <div class="copy">
-            <h3>
+            <h2>
               {{ label }}主动消息<HelpTip
                 text="控制主动私聊、群聊分享和群内接话。发送前还会检查联系频率、勿扰时段和会话权限。"
               />
-            </h3>
+            </h2>
             <p v-if="state.host.guard" class="warm-text">全局外发已暂停。</p>
             <p v-else-if="global">
               作为所有平台的默认值。已单独调整的选项保持不变。
@@ -289,7 +279,7 @@ async function save(confirmed = false) {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.identity h3 {
+.identity h2 {
   font-size: 15px;
 }
 .identity p {

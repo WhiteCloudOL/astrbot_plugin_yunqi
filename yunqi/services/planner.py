@@ -164,17 +164,25 @@ def calendar_input(c: DB, w: str, day: date, now: int, exclude: str | set[str] =
     }
 
 
+_ACTIVE_PROMISES = """SELECT k.world_id,k.event_id,j.expires_at
+    FROM candidate k JOIN job j ON j.world_id=k.world_id AND j.id=k.job_id
+    JOIN commitment m ON m.world_id=k.world_id AND m.id=k.commitment_id
+    WHERE m.state='active' AND j.state IN ('ready','waiting','running','prepared')"""
+
+
 def replaceable(c: DB, w: str, day: date, timezone: str, now: int) -> list[Row]:
     """Find future generated activities with no dependency on a protected successor."""
     start = life._stamp(day, "00:00", timezone, recurring=True)
     end = life._stamp(day + timedelta(days=1), "00:00", timezone, recurring=True)
     return rows(
         c,
-        """WITH RECURSIVE possible(id) AS (
+        f"""WITH RECURSIVE possible(id) AS (
             SELECT id FROM life_event WHERE world_id=? AND generated=1 AND locked=0
               AND status='planned' AND starts_at>? AND starts_at>=? AND starts_at<?
               AND NOT EXISTS (SELECT 1 FROM draft d WHERE d.world_id=life_event.world_id
                 AND d.event_id=life_event.id AND d.state IN ('approved','scheduled'))
+              AND NOT EXISTS (SELECT 1 FROM ({_ACTIVE_PROMISES}) k
+                WHERE k.world_id=life_event.world_id AND k.event_id=life_event.id AND k.expires_at>?)
            ), protected(id) AS (
             SELECT d.depends_on FROM event_dependency d WHERE d.world_id=?
               AND d.event_id NOT IN (SELECT id FROM possible)
@@ -185,7 +193,7 @@ def replaceable(c: DB, w: str, day: date, timezone: str, now: int) -> list[Row]:
            SELECT e.* FROM life_event e JOIN possible p ON p.id=e.id
            WHERE e.world_id=? AND e.id NOT IN (SELECT id FROM protected)
            ORDER BY e.starts_at DESC,e.id""",
-        (w, now, start, end, w, w, w),
+        (w, now, start, end, now, w, w, w),
     )
 
 
@@ -576,10 +584,25 @@ class Planner:
                             (w, original["depends_on"]),
                         )["ends_at"]
                     )
+                # The last claimable second is two seconds before expiry.
+                next_dependency = f"""SELECT min(deadline) FROM (
+                    SELECT e.starts_at AS deadline FROM event_dependency d
+                    JOIN life_event e ON e.world_id=d.world_id AND e.id=d.event_id
+                    WHERE d.world_id=:w AND d.depends_on=:event AND e.status IN ('planned','ongoing')
+                    UNION ALL
+                    SELECT expires_at-2 FROM ({_ACTIVE_PROMISES})
+                    WHERE world_id=:w AND event_id=:event AND expires_at>:now)"""
+                latest = await self.db.read(
+                    lambda c: value(
+                        c, next_dependency, {"w": w, "event": event_id, "now": now}
+                    )
+                )
                 slots = {
                     k: span
                     for k, span in source["spans"].items()
-                    if span[0] >= earliest and span[1] - span[0] >= duration
+                    if span[0] >= earliest
+                    and span[1] - span[0] >= duration
+                    and (latest is None or span[0] + duration <= latest)
                 }
                 if not slots:
                     raise Problem("没有能容纳当前活动的时段。")
@@ -624,6 +647,14 @@ class Planner:
                     at = self.now()
                     if proposals and min(original["start"], proposals[0].start) <= at:
                         raise Conflict("重排期间活动已开始或空档已过，请重新选择。")
+                    if proposals:
+                        deadline = value(
+                            c, next_dependency, {"w": w, "event": event_id, "now": at}
+                        )
+                        if deadline is not None and proposals[0].end > deadline:
+                            raise Conflict(
+                                "重排期间新增了依赖本活动的日程或联系安排，请重新选择。"
+                            )
                     ids = [life.event(c, w, p, at) for p in proposals]
                 else:
                     at = self.now()
@@ -702,12 +733,10 @@ class Planner:
             if data.get("auto") and not data.get("week"):
                 # Close one role-local sleep cycle even when bedtime is past midnight
                 # or a queued task started slightly late. Boundaries are (start, end].
-                hour, minute = map(int, cfg.sleep.split(":"))
-                bedtime = label.replace(hour=hour, minute=minute, second=0, microsecond=0)
-                if bedtime.timestamp() > now:
-                    bedtime -= timedelta(days=1)
-                end = int(bedtime.timestamp())
-                start = int((bedtime - timedelta(days=1)).timestamp()) + 1
+                end = data.get("date") or life.bedtimes(cfg, now)[0]
+                bedtime = datetime.fromtimestamp(end, tz)
+                previous, _ = life.bedtimes(cfg, end - 1)
+                start = previous + 1
                 label = bedtime - timedelta(days=int(cfg.sleep < cfg.wake))
             if data.get("week"):
                 start = int(
@@ -824,22 +853,33 @@ class Planner:
 
             return {"id": await self.db.write(diary)}
         if kind == "project":
-            p = await self.db.read(
-                lambda c: need(
+            stale = {"count": 0, "skipped": True, "reason": "项目已结束或已有更新的进展。"}
+
+            def project_source(c: DB):
+                if (
+                    data.get("auto")
+                    and data.get("latest")
+                    and data["latest"] != life.project_head(c, w, data["ref"], now)
+                ):
+                    return None
+                project = need(
                     c,
                     "SELECT * FROM project WHERE world_id=? AND id=? AND state='active'",
                     (w, data["ref"]),
                 )
-            )
-            facts = await self.db.read(
-                lambda c: rows(
+                facts = rows(
                     c,
                     """SELECT id,revision,milestone,facts FROM life_event WHERE world_id=?
                 AND project_id=? AND status='finished' AND visibility!='private' AND ends_at<=?
                 ORDER BY ends_at DESC,id LIMIT 10""",
-                    (w, p["id"], now),
+                    (w, project["id"], now),
                 )
-            )
+                return project, facts
+
+            progress = await self.db.read(project_source)
+            if progress is None:
+                return stale
+            p, facts = progress
             if not facts:
                 raise Problem("项目还没有已确认进展。")
             project_ids = {"current": p["id"]}
@@ -863,6 +903,10 @@ class Planner:
 
             def idea(c: DB):
                 active(c)
+                if life.project_head(c, w, p["id"], self.now()) != facts[0]["id"]:
+                    if data.get("auto"):
+                        return None
+                    raise Conflict("生成期间项目进展已变化，请重新生成。")
                 _require_finished(c, w, facts)
                 need(
                     c,
@@ -894,7 +938,8 @@ class Planner:
                     else ""
                 )
 
-            return {"id": await self.db.write(idea)}
+            idea_id = await self.db.write(idea)
+            return stale if idea_id is None else {"id": idea_id}
         if kind == "feeling":
             e = await self.db.read(
                 lambda c: need(
@@ -904,6 +949,16 @@ class Planner:
                     (w, data["ref"], now),
                 )
             )
+            # Recovery must not turn a long-finished event into a fresh mood.
+            # Manual reflections intentionally start when the user requests them.
+            felt_at = e["ends_at"] if data.get("auto") else now
+            expires = felt_at + life.MOOD_SECONDS
+            if expires <= self.now():
+                return {
+                    "count": 0,
+                    "skipped": True,
+                    "reason": "活动已过去三小时，跳过短期感受。",
+                }
             result = await generate(
                 "feeling",
                 {
@@ -928,12 +983,14 @@ class Planner:
                             kind="mood",
                             title=e["milestone"],
                             body=result["impression"],
-                            at=now,
-                            expires_at=now + 10800,
+                            at=felt_at,
+                            expires_at=expires,
                             ref=e["id"],
                         ),
                     )
-                    if result["mood"] != "neutral" and result["impression"]
+                    if result["mood"] != "neutral"
+                    and result["impression"]
+                    and self.now() < expires
                     else ""
                 )
 

@@ -464,6 +464,17 @@ def advance_check(c: DB, j: Row, now: int, *, available: bool = True) -> Row:
     return gate.view()
 
 
+def _check_activity_deadline(c: DB, w: str, event: str | None, end: int) -> None:
+    # A claim expires one second before the end of the conversation window.
+    if event and value(
+        c,
+        """SELECT 1 FROM life_event WHERE world_id=? AND id=?
+        AND status IN ('planned','ongoing') AND ends_at>=?""",
+        (w, event, end - 1),
+    ):
+        raise Problem("请把联系时段延长到关联活动完成之后。")
+
+
 def arrange(
     c: DB, w: str, plan: Plan, now: int, *, source: str = "admin", message_id: str = ""
 ) -> str:
@@ -477,6 +488,7 @@ def arrange(
         raise Problem("主动消息已关闭，请先在联系策略中开启。", 409)
     if plan.end <= now:
         raise Problem("联系时段已经结束。")
+    _check_activity_deadline(c, w, plan.event, plan.end)
     ctx.require(plan.kind)
     if ctx.contact["kind"] == "private":
         ctx.require("private")
@@ -643,7 +655,16 @@ def rituals(c: DB, now: int, *, resume_world: str = "") -> None:
         now: Current UTC seconds.
         resume_world: Role just enabled. Never catch up a window that already began.
     """
-    due = "m.world_id=?" if resume_world else "m.schedule_at<=?"
+    # A scope change refreshes the whole role. Only subscriptions without a
+    # live occurrence need to resume, never an unrelated active conversation.
+    due = (
+        """m.world_id=? AND NOT EXISTS(
+            SELECT 1 FROM candidate k JOIN job j ON j.world_id=k.world_id AND j.id=k.job_id
+            WHERE k.world_id=m.world_id AND k.commitment_id=m.id
+                AND j.state IN ('ready','waiting','running','prepared'))"""
+        if resume_world
+        else "m.schedule_at<=?"
+    )
     for r in rows(
         c,
         f"""SELECT m.* FROM commitment m JOIN binding_head h ON h.world_id=m.world_id
@@ -774,6 +795,8 @@ def change(
                 or (moved and end - start > 366 * 86400)
             ):
                 raise Problem("请检查联系时段。")
+            if moved:
+                _check_activity_deadline(c, w, j["event_id"], end)
             if action == "edit" and (not j["commitment_id"] or actor != "admin"):
                 raise Problem("只能编辑管理员新建的安排。", 403)
             if j["commitment_id"]:

@@ -661,6 +661,25 @@ def decisions(c: DB, w: str, p: ListQuery) -> Row:
     }
 
 
+def pending_count(c: DB, w: str) -> int:
+    """Count visible arrangements using the same scope as the unfiltered queue.
+
+    Args:
+        c: Queue snapshot, including any just-applied edit.
+        w: Active character world.
+
+    Returns:
+        Number of pending arrangements for the navigation badge.
+    """
+    return value(
+        c,
+        f"""SELECT count(*) FROM job j JOIN candidate k ON k.world_id=j.world_id AND k.job_id=j.id
+            JOIN {SUPPORTED_CONTACTS} t ON t.world_id=k.world_id AND t.id=k.contact_id
+            WHERE j.world_id=? AND t.hidden=0 AND j.state IN ('waiting','ready','running','prepared')""",
+        (w,),
+    )
+
+
 def today(c: DB, w: str, now: int) -> Row:
     """Fetch only the small projections used on first paint."""
     s, cfg = settings(c, w)
@@ -754,12 +773,7 @@ def today(c: DB, w: str, now: int) -> Row:
         "next": candidate,
         "activities": activities,
         "decisions": recent[:4],
-        "pending": value(
-            c,
-            """SELECT count(*) FROM job j LEFT JOIN audience_endpoint d USING(world_id,audience_id)
-            WHERE j.world_id=? AND d.platform IS NOT 'webchat' AND j.state IN ('waiting','ready','running','prepared')""",
-            (w,),
-        ),
+        "pending": pending_count(c, w),
         "promises": value(
             c,
             f"""SELECT count(*) FROM commitment k JOIN {SUPPORTED_CONTACTS} t

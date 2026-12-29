@@ -30,6 +30,12 @@ from ..domain.policy import ENABLED_CONTACTS, access, settings
 from ..storage.database import DB, one, rows, value
 from . import life, outreach, platforms
 
+_PENDING_CONTACTS = """SELECT k.contact_id FROM job j
+    JOIN candidate k ON j.world_id=k.world_id AND j.id=k.job_id
+    WHERE j.world_id=? AND j.origin='life'
+    AND j.state IN ('ready','running','waiting','prepared') AND k.kind!='group_reply'
+    AND k.reason NOT IN ('next_chat','manual_review') AND j.expires_at>?"""
+
 
 def willing(c: DB, w: str, now: int) -> list[str]:
     """Bound the shortlist to existing, purpose-specific permissions, never all accounts."""
@@ -120,6 +126,13 @@ def _choose(
     ranked = []
     reason = "no_audience"
     related_pending = False
+    # The periodic scan already removes busy contacts. Completion notices may
+    # arrive together after a restart, so recheck between each selection.
+    pending = (
+        {item["contact_id"] for item in rows(c, _PENDING_CONTACTS, (w, now))}
+        if recipients is None
+        else set()
+    )
     for ident in willing(c, w, now) if recipients is None else recipients:
         try:
             ctx = access(c, w, ident, now)
@@ -171,6 +184,9 @@ def _choose(
             (w, ident, now - 86400, now, event["project_id"], topic),
         ):
             related_pending = True
+            continue
+        if ident in pending:
+            reason = "competing"
             continue
         evidence = []
         prior = prior_progress(c, ctx, event)
@@ -447,7 +463,8 @@ def consider(c: DB, now: int) -> list[tuple[str, str, str]]:
          FROM share_intent i JOIN life_event e ON i.world_id=e.world_id AND i.event_id=e.id
          JOIN binding_head h ON i.world_id=h.world_id AND h.state='active'
          LEFT JOIN dispatch_enabled s ON i.world_id=s.world_id
-         WHERE EXISTS(SELECT 1 FROM platform_enabled x WHERE x.world_id=i.world_id) AND i.next_at IS NOT NULL AND i.next_at<=? ORDER BY i.next_at LIMIT 4""",
+         WHERE EXISTS(SELECT 1 FROM platform_enabled x WHERE x.world_id=i.world_id) AND i.next_at IS NOT NULL AND i.next_at<=?
+         ORDER BY i.next_at,json_extract(e.detail,'$.importance') DESC,i.created_at DESC LIMIT 4""",
         (now,),
     )
     # After a short outage prefer a single significant update over a backlog.
@@ -494,17 +511,7 @@ def nominate(c: DB, w: str, now: int) -> list[tuple[str, str, str]]:
             c, "SELECT id FROM contact WHERE world_id=? AND person_id IS NULL", (w,)
         )
     }
-    pending = {
-        r["contact_id"]
-        for r in rows(
-            c,
-            """SELECT k.contact_id FROM job j JOIN candidate k ON j.world_id=k.world_id AND j.id=k.job_id
-               WHERE j.world_id=? AND j.origin='life'
-               AND j.state IN ('ready','running','waiting','prepared') AND k.kind!='group_reply'
-               AND k.reason NOT IN ('next_chat','manual_review') AND j.expires_at>?""",
-            (w, now),
-        )
-    }
+    pending = {r["contact_id"] for r in rows(c, _PENDING_CONTACTS, (w, now))}
     results = []
     for group in (False, True):
         eligible = [

@@ -36,6 +36,8 @@ from ..services.prompts import public_voice
 from ..storage.database import DB, audit, changed, need, one, rows, value
 
 TaskKind = Literal["plan", "reschedule", "diary", "project", "feeling", "moment", "images"]
+_DIARY_GRACE = 2 * 3600
+_IMAGE_RETURN_TIMEOUT = 25
 
 
 class Task(Form):
@@ -126,6 +128,10 @@ def enqueue(
             return existing
     if auto:
         body["auto"] = True
+        if task.kind == "project":
+            body["latest"] = life.project_head(c, w, task.ref, now)
+            if not body["latest"]:
+                raise Problem("当前项目已结束或没有可继续的进展。", 409)
     if request:
         body["request"] = request
     payload = pack(body)
@@ -136,6 +142,22 @@ def enqueue(
     )
     if job:
         return job
+    if auto and task.kind == "project":
+        # Upgrade unclaimed work in place. A running suggestion must not
+        # consume the next milestone that arrived during model inference.
+        pending = value(
+            c,
+            """SELECT id FROM background_task WHERE world_id=? AND epoch=?
+            AND kind='project' AND state='ready' AND json_extract(payload,'$.auto')=1
+            AND json_extract(payload,'$.ref')=? LIMIT 1""",
+            (w, epoch, task.ref),
+        )
+        if pending:
+            c.execute(
+                "UPDATE background_task SET payload=?,updated_at=?,revision=revision+1 WHERE id=?",
+                (payload, now, pending),
+            )
+            return pending
     if (
         value(
             c,
@@ -170,11 +192,28 @@ def enqueue(
 
 def cancel(c: DB, w: str, ident: str, revision: int, now: int) -> None:
     """Discard a pending result while distinguishing potentially billed work."""
-    queued = value(
+    task = one(
         c,
-        "SELECT state='ready' FROM background_task WHERE world_id=? AND id=? AND revision=?",
+        """SELECT state,kind,epoch,result FROM background_task
+        WHERE world_id=? AND id=? AND revision=? AND state IN ('ready','running')""",
         (w, ident, revision),
     )
+    if not task:
+        raise Conflict()
+    if task["kind"] == "moment" and (draft := unpack(task["result"]).get("id")):
+        # The worker may be verifying the account after approval. Revoke only
+        # its own unedited draft, never a replacement edited by the user.
+        owned = one(
+            c,
+            """SELECT d.revision,d.state FROM draft d JOIN creative_post p
+            ON p.world_id=d.world_id AND p.draft_id=d.id
+            WHERE d.world_id=? AND d.id=? AND p.automatic=1""",
+            (w, draft),
+        )
+        if owned and owned["state"] not in ("draft", "revoked"):
+            media.change_moment(
+                c, w, task["epoch"], draft, owned["revision"], "revoke", now
+            )
     changed(
         c.execute(
             """UPDATE background_task SET state='cancelled',reason=CASE WHEN state='running' THEN 'interrupted'
@@ -183,7 +222,12 @@ def cancel(c: DB, w: str, ident: str, revision: int, now: int) -> None:
             (now, w, ident, revision),
         )
     )
-    if queued:
+    c.execute(
+        """UPDATE space_slot SET state='cancelled' WHERE world_id=? AND task=?
+        AND state IN ('waiting','running')""",
+        (w, ident),
+    )
+    if task["state"] == "ready":
         c.execute("DELETE FROM drawing_charge WHERE task_id=?", (ident,))
     audit(c, w, "admin", "task.cancel", ident)
 
@@ -229,20 +273,19 @@ def cycles(c: DB, w: str, now: int) -> bool:
     Returns:
         Whether daily planning is enabled and eligible.
     """
-    stored, cfg = settings(c, w)
-    local = datetime.fromtimestamp(now, zone(cfg.timezone))
+    _, cfg = settings(c, w)
     planning = initiative.eligible_plan(c, w, now)
-    diary_due = value(
-        c, "SELECT next_at FROM cycle WHERE world_id=? AND kind='diary'", (w,)
+    diary_due = one(
+        c, "SELECT next_at,attempts FROM cycle WHERE world_id=? AND kind='diary'", (w,)
     )
     c.execute("DELETE FROM cycle WHERE world_id=?", (w,))
     if not platforms.enabled(c, w):
         return False
-    if stored["delivery"]:
+    if value(c, "SELECT 1 FROM dispatch_enabled WHERE world_id=?", (w,)):
         c.execute("INSERT INTO cycle VALUES(?,'initiative',?,0)", (w, now))
-    for enabled, kind, hm in (
-        (planning, "plan", "00:00"),
-        ("diary" in cfg.features, "diary", cfg.sleep),
+    for enabled, kind in (
+        (planning, "plan"),
+        ("diary" in cfg.features, "diary"),
     ):
         if not enabled:
             c.execute(
@@ -251,14 +294,24 @@ def cycles(c: DB, w: str, now: int) -> bool:
                 (w, kind),
             )
             continue
-        hour, minute = map(int, hm.split(":"))
-        when = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        due = int(when.timestamp())
+        attempts = 0
         if kind == "plan":
             due = plan_due(c, w, now, cfg.timezone)
-        elif when <= local and not (diary_due == due and now - due < 7200):
-            due = int((when + timedelta(days=1)).timestamp())
-        c.execute("INSERT INTO cycle VALUES(?,?,?,0)", (w, kind, due))
+        else:
+            previous, due = life.bedtimes(cfg, now)
+            if (
+                diary_due
+                and now - previous < _DIARY_GRACE
+                and (
+                    diary_due["next_at"] == previous
+                    or (
+                        diary_due["attempts"]
+                        and previous < diary_due["next_at"] < previous + _DIARY_GRACE
+                    )
+                )
+            ):
+                due, attempts = diary_due["next_at"], diary_due["attempts"]
+        c.execute("INSERT INTO cycle VALUES(?,?,?,?)", (w, kind, due, attempts))
     return planning
 
 
@@ -312,16 +365,14 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
             )
             summary.selections.extend(initiative.nominate(c, w, now))
             continue
-        tz = zone(cfg.timezone)
-        local = datetime.fromtimestamp(now, tz)
-        hm = "00:00" if x["kind"] == "plan" else cfg.sleep
-        hour, minute = map(int, hm.split(":"))
-        next_at = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if next_at <= local:
-            next_at += timedelta(days=1)
+        bedtime = None
+        if x["kind"] == "plan":
+            _, next_at = day_bounds(now, cfg.timezone)
+        else:
+            bedtime, next_at = life.bedtimes(cfg, now)
         c.execute(
-            "UPDATE cycle SET next_at=? WHERE world_id=? AND kind=?",
-            (int(next_at.timestamp()), w, x["kind"]),
+            "UPDATE cycle SET next_at=?,attempts=0 WHERE world_id=? AND kind=?",
+            (next_at, w, x["kind"]),
         )
         if x["kind"] == "plan":
             if not initiative.eligible_plan(c, w, now):
@@ -334,16 +385,25 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
                     "UPDATE cycle SET next_at=? WHERE world_id=? AND kind='plan'", (due, w)
                 )
                 continue
-        if x["kind"] == "plan" or now - x["next_at"] < 7200:
+        if bedtime is None or now - bedtime < _DIARY_GRACE:
             try:
-                enqueue(c, w, x["epoch"], Task(kind=x["kind"]), now, auto=True)
-            except Problem:
+                enqueue(
+                    c, w, x["epoch"], Task(kind=x["kind"], date=bedtime), now, auto=True
+                )
+            except Problem as exc:
                 if x["kind"] == "plan":
                     summary.skipped.append("queue_rejected")
                     _, end = day_bounds(now, cfg.timezone)
                     c.execute(
                         "UPDATE cycle SET next_at=? WHERE world_id=? AND kind='plan'",
                         (min(end, now + 900), w),
+                    )
+                elif exc.code == 429 and now + 900 < bedtime + _DIARY_GRACE:
+                    # Only a full local queue may retry. Never replay an
+                    # attempted model call or extend the original sleep window.
+                    c.execute(
+                        "UPDATE cycle SET next_at=?,attempts=? WHERE world_id=? AND kind='diary'",
+                        (now + 900, x["attempts"] + 1, w),
                     )
                 continue
     for w, ident in finished:
@@ -430,6 +490,8 @@ def tick(c: DB, now: int, *, models: bool = True) -> TickSummary:
                 offer_space(c, w, epoch, ident, now)
         for kind, ref in (("feeling", ident), ("project", event["project_id"])):
             if ref and kind in cfg.features:
+                if kind == "feeling" and event["ends_at"] + life.MOOD_SECONDS <= now:
+                    continue
                 try:
                     enqueue(
                         c,
@@ -503,8 +565,10 @@ def offer_space(
         return
     if value(
         c,
-        "SELECT 1 FROM creative_activity WHERE world_id=? AND event_id=? AND kind='moment'",
-        (w, event),
+        """SELECT 1 FROM creative_activity WHERE world_id=? AND event_id=? AND kind='moment'
+           UNION ALL SELECT 1 FROM space_slot WHERE world_id=? AND event_id=?
+              AND (state!='cancelled' OR task!='' OR draft_id!='') LIMIT 1""",
+        (w, event, w, event),
     ):
         return
     try:
@@ -604,8 +668,10 @@ class Work:
     async def worker(self, images: bool) -> None:
         """Claim, execute, and finalize isolated jobs with a single compare-and-swap each."""
         signal = self.signals[int(images)]
+        unstarted: tuple[str, int] | None = None
 
         def claim(c: DB):
+            nonlocal unstarted
             j = one(
                 c,
                 """SELECT t.* FROM background_task t JOIN binding_head h ON t.world_id=h.world_id AND t.epoch=h.epoch
@@ -620,7 +686,13 @@ class Work:
                     (clock(), j["id"]),
                 )
             )
+            unstarted = (j["id"], j["revision"] + 1)
             return j
+
+        async def perform(task: Row):
+            nonlocal unstarted
+            unstarted = None
+            await self._perform(task)
 
         while self.rt.running:
             await signal.wait()
@@ -637,7 +709,7 @@ class Work:
                     and not self.rt.model_guard()
                     and (j := await self.db.write(claim))
                 ):
-                    child = asyncio.create_task(self._perform(j), name="yunqi:background")
+                    child = asyncio.create_task(perform(j), name="yunqi:background")
                     self.active[j["id"]] = child
                     try:
                         await child
@@ -647,6 +719,20 @@ class Work:
                     finally:
                         self.active.pop(j["id"], None)
                         self.rt.wake.set()
+            except asyncio.CancelledError:
+                # The writer completes its transaction before surfacing a
+                # cancellation. Requeue only if the child never started.
+                if unstarted is not None:
+                    await self.db.write(
+                        lambda c: (
+                            c.execute(
+                                """UPDATE background_task SET state='ready',updated_at=?,revision=revision+1
+                        WHERE id=? AND revision=? AND state='running'""",
+                                (clock(), *unstarted),
+                            ).rowcount
+                        )
+                    )
+                raise
             except Exception:
                 if count := aggregate("work.interrupted"):
                     logger.warning("Yunqi background queue interrupted count=%d", count)
@@ -753,6 +839,7 @@ class Work:
                 ):
 
                     def follow(c: DB):
+                        current(c)
                         cfg = settings(c, w, adapter=endpoint)[1].creative
                         cover = (
                             result["ids"][0]
@@ -843,10 +930,14 @@ class Work:
                 if data.get("auto"):
                     from ..services.creative import schedule
 
-                    await schedule(self.rt, w, epoch, result["id"], automatic=True)
+                    scheduled = await schedule(
+                        self.rt, w, epoch, result["id"], automatic=True, task_id=ident
+                    )
+                    if not scheduled and not data.get("slot"):
+                        reason = "动态已保存，未排期。请检查发布账号和外发设置，再到创作空间排期。"
             else:
                 result = await self.planner.run(w, epoch, kind, data, umo, check=current)
-                if kind == "diary" and result.get("skipped"):
+                if result.get("skipped"):
                     reason = result.pop("reason")
         except asyncio.CancelledError:
             status, reason = "unknown", "interrupted"
@@ -929,10 +1020,30 @@ class Work:
             if committed and kind == "images" and data.get("request") and status == "done":
                 from ..services.creative import deliver_images
 
+                submitted = False
                 try:
-                    await deliver_images(self.rt, w, epoch, data, result)
+                    # A platform can lose its acknowledgement after accepting
+                    # an image. Keep the artwork and never retry that handoff.
+                    async with asyncio.timeout(_IMAGE_RETURN_TIMEOUT):
+                        submitted = await deliver_images(self.rt, w, epoch, data, result)
                 except Exception:
                     logger.warning("Yunqi requested image delivery was interrupted")
+                finally:
+                    if not submitted:
+                        await self.db.write(
+                            lambda c: (
+                                c.execute(
+                                    """UPDATE background_task SET reason=?,updated_at=?,revision=revision+1
+                              WHERE world_id=? AND id=? AND state='done'""",
+                                    (
+                                        "作品已保存，未确认是否已发到原会话。请在创作空间查看。",
+                                        clock(),
+                                        w,
+                                        ident,
+                                    ),
+                                ).rowcount
+                            )
+                        )
             duration = round((time.monotonic() - started) * 1000)
             if not committed:
                 logger.debug("Yunqi background result superseded task=%s", label)

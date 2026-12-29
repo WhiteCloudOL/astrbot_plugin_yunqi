@@ -1,12 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { Check, RefreshCw } from "@lucide/vue";
-import { state, api, action, sync, message, notice } from "../state";
+import {
+  state,
+  api,
+  action,
+  sync,
+  message,
+  notice,
+  useDraftWarning,
+} from "../state";
 import { usePlatformDraft } from "../platforms";
 import Sheet from "./Sheet.vue";
 import PlatformSelector from "./PlatformSelector.vue";
 import Feedback from "./Feedback.vue";
 const { catalog, choices, changes, original, names, load } = usePlatformDraft();
+useDraftWarning(() => changes.value.length > 0);
 const active = ref(state.active);
 const busy = ref(false),
   error = ref(""),

@@ -1,7 +1,6 @@
 """AstrBot entry point for Yunqi. Registration and lifecycle only."""
 
 import asyncio
-from copy import copy
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -19,6 +18,7 @@ from .yunqi.host import chat, commands, presentation, supported_event
 from .yunqi.runtime import ADMISSION, SHORTCUT, TURN, Runtime
 from .yunqi.services import creative
 from .yunqi.services.clean_output import clean_response, clean_result
+from .yunqi.storage import settle_io
 from .yunqi.storage.database import restore_file
 from .yunqi.web.dashboard import Dashboard
 
@@ -72,7 +72,7 @@ class Yunqi(Star):
                 logger.info("Yunqi started")
             except BaseException:
                 self.dashboard.unregister()
-                await self.runtime.stop()
+                await settle_io(self.runtime.stop())
                 raise
 
     async def restore(self, name: str) -> None:
@@ -86,17 +86,23 @@ class Yunqi(Star):
             except BaseException:
                 Observe.active = self.runtime
                 raise
-            await self.runtime.stop()
-            try:
-                await asyncio.to_thread(restore_file, self.root, name)
-            finally:
-                self.runtime = Runtime(self, self.root, self.legacy_path)
+
+            async def exchange() -> None:
+                await self.runtime.stop()
                 try:
-                    await self.runtime.start()
-                    Observe.active = self.runtime
-                except BaseException:
-                    await self.runtime.stop()
-                    raise
+                    await asyncio.to_thread(restore_file, self.root, name)
+                finally:
+                    self.runtime = Runtime(self, self.root, self.legacy_path)
+                    try:
+                        await self.runtime.start()
+                        Observe.active = self.runtime
+                    except BaseException:
+                        await self.runtime.stop()
+                        raise
+
+            # A disconnected dashboard cannot stop the file worker. Hold the
+            # lifecycle lock until replacement and startup have both settled.
+            await settle_io(exchange())
 
     async def terminate(self) -> None:
         """Detach only this activation and join the workers on reload."""
@@ -104,7 +110,7 @@ class Yunqi(Star):
             if Observe.active is self.runtime:
                 Observe.active = None
             self.dashboard.unregister()
-            await self.runtime.stop()
+            await settle_io(self.runtime.stop())
             logger.info("Yunqi stopped")
 
     async def _answer(
@@ -251,14 +257,7 @@ class Yunqi(Star):
     async def before_chat(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """Add minimal turn-specific information to the primary request."""
         if not supported_event(event) or not await self.runtime.accepts(event):
-            tools = getattr(req, "func_tool", None)
-            if tools and any(
-                getattr(tool, "name", "") in ("yunqi_draw", "yunqi_publish_space")
-                for tool in getattr(tools, "tools", ())
-            ):
-                req.func_tool = copy(tools)
-                req.func_tool.remove_tool("yunqi_draw")
-                req.func_tool.remove_tool("yunqi_publish_space")
+            chat.scope_tools(req)
             return
         if getattr(req, "_plugin_id", None):
             return

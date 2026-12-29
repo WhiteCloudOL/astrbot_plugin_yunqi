@@ -1,7 +1,17 @@
 <script setup lang="ts">
 import SearchSelect from "./SearchSelect.vue";
 import { ref, computed } from "vue";
-import { api, action, state, pick, type Row } from "../state";
+import {
+  api,
+  action,
+  state,
+  pick,
+  clone,
+  FOREVER,
+  local,
+  zoneName,
+  type Row,
+} from "../state";
 import { permissions, places } from "../labels";
 import Sheet from "./Sheet.vue";
 const props = defineProps<{ items: Row[] }>();
@@ -25,7 +35,25 @@ const step = ref<Row>(),
 const changed = computed(
   () => step.value?.items.filter((r: Row) => r.changes.length).length || 0,
 );
-const display = (x: any) => (x == null ? "继承" : effects[x] || x);
+const invalidCap = computed(
+  () =>
+    what.value === "cap" &&
+    (!Number.isInteger(cap.value) || cap.value < 0 || cap.value > 100),
+);
+function display(change: Row, side: "before" | "after") {
+  const value = change[side];
+  if (value == null || value === "inherit") return "继承";
+  const label = effects[value] || value;
+  const expiry = change[side + "_expires_at"];
+  if (expiry === undefined) return label;
+  return (
+    label +
+    " · " +
+    (expiry && expiry < FOREVER
+      ? "至 " + local(expiry).replace("T", " ")
+      : "长期")
+  );
+}
 const values = computed(() => ({
   targets: props.items.map((r) => pick(r, ["id", "revision"])),
   ...(what.value === "cap"
@@ -37,12 +65,14 @@ const values = computed(() => ({
 const submit = () =>
   action(
     async () => {
+      const preview = step.value;
+      const request = preview?.request ?? clone(values.value);
       const data = await api("bulk", {
-        ...values.value,
-        stamp: step.value?.stamp || "",
+        ...request,
+        stamp: preview?.stamp || "",
       });
-      if (step.value) emit("saved");
-      else step.value = data;
+      if (preview) emit("saved");
+      else step.value = { ...data, request };
     },
     step.value ? "已按预览应用变更" : "",
   );
@@ -61,8 +91,17 @@ const submit = () =>
           :options="{ cap: '每日联系上限', quiet: '勿扰时段', ...permissions }"
       /></label>
       <label v-if="what === 'cap'" class="field"
-        >每天最多<UiInput v-model.number="cap" type="number" min="0" max="100"
-      /></label>
+        >每天最多<UiInput
+          v-model.number="cap"
+          type="number"
+          min="0"
+          max="100"
+          :aria-invalid="invalidCap"
+        />
+        <small v-if="invalidCap" class="warm-text"
+          >请输入 0 到 100 的整数。</small
+        >
+      </label>
       <div v-else-if="what === 'quiet'" class="fields">
         <label class="field">从<UiDate v-model="quiet[0]" type="time" /></label
         ><label class="field"
@@ -75,7 +114,16 @@ const submit = () =>
           label="统一设置"
           :options="effects"
       /></label>
-      <p class="warm-text">修改将替换已有的单独期限。</p>
+      <p v-if="what === 'cap' || what === 'quiet'" class="warm-text">
+        沿用各自的有效策略期限。原策略已过期时，只有本次修改的项目长期生效。
+      </p>
+      <p v-else class="warm-text">
+        {{
+          mode === "inherit"
+            ? "将移除这项权限的单独设置和期限。"
+            : "这项权限将长期生效，替换原有期限。"
+        }}
+      </p>
       <ul>
         <li class="fact" v-for="i in items" :key="i.id">
           {{ i.label }}
@@ -84,7 +132,7 @@ const submit = () =>
       </ul>
     </template>
     <template v-else>
-      <p class="callout">将修改 {{ changed }} 项</p>
+      <p class="callout">将修改 {{ changed }} 项 · {{ zoneName() }}</p>
       <article v-for="(x, i) in step.items" :key="x.contact">
         <h3>
           {{ x.label }}
@@ -95,7 +143,8 @@ const submit = () =>
         </h3>
         <p v-if="!x.changes.length">没有变化</p>
         <p v-for="c in x.changes" :key="c.key">
-          {{ labels[c.key] }} · {{ display(c.before) }} → {{ display(c.after) }}
+          {{ labels[c.key] }} · {{ display(c, "before") }} →
+          {{ display(c, "after") }}
           <span v-if="c.restriction" class="warm-text"
             >受{{ c.restriction }}约束</span
           >
@@ -105,12 +154,13 @@ const submit = () =>
     <template #footer
       ><UiButton
         class="secondary"
+        :disabled="!!state.busy"
         @click="step ? (step = undefined) : emit('close')"
       >
         {{ step ? "返回修改" : "取消" }}</UiButton
       ><UiButton
         class="primary"
-        :disabled="!!state.busy || (!!step && !changed)"
+        :disabled="!!state.busy || (step ? !changed : invalidCap)"
         v-check-dates
         @click="submit"
       >

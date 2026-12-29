@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import OrderedDict
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,7 @@ from astrbot.api import logger
 
 from . import VERSION
 from .adapters.directory import Directory
+from .adapters.host_history import RECENT_WITHDRAWALS
 from .adapters.images import Files, Images
 from .adapters.providers import Providers
 from .adapters.publishing import Publisher
@@ -69,11 +72,13 @@ class Runtime:
         self.db = Database(root)
         self.preferences = preferences.Store(self.db, legacy_path)
         self.files = Files()
+        self.recalled: OrderedDict[str, None] = OrderedDict()
         self.memory = Yunjian(
             owner,
             self.db,
             lambda: self.preferences.current.yunjian_enabled,
             lambda: self.preferences.current.memory_scope,
+            recalled=self.recalled,
         )
         self.running = False
         self.wake = asyncio.Event()
@@ -90,8 +95,8 @@ class Runtime:
         self._confirmations: dict[str, dict[str, int]] = {}
         self._routing_generation = 0
         self._ticks: OrderedDict[tuple[str, str], int] = OrderedDict()
-        self.recalled: OrderedDict[str, None] = OrderedDict()
-        self._pending_recalls: set[str] = set()
+        self._pending_recalls: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._pending_cutoffs: dict[str, int] = {}
         self._counter = 0
         self.turns = Turns()
         self.profile_samples = profile_learning.ProfileSamples()
@@ -159,6 +164,8 @@ class Runtime:
         )
         self.work = background.Work(self)
         await self.db.open()
+        for source in await self.delivery.history.load_recalls(self.db):
+            self.recalled[source] = None
         if await self.preferences.open():
             logger.info("Yunqi imported native settings with mapping version 1")
         await self.db.write(
@@ -261,36 +268,35 @@ class Runtime:
             while not queue.empty():
                 queue.get_nowait()
                 queue.task_done()
-        if self._pending_recalls:
-            keys = tuple(self._pending_recalls)
+        # Register dependencies first. A failed startup or cleanup of one
+        # component must not strand the SQLite lanes or media workers.
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.files.close)
+            cleanup.push_async_callback(self.db.close)
+            if hasattr(self, "delivery"):
+                cleanup.push_async_callback(self.delivery.close)
+            if hasattr(self, "vision"):
+                cleanup.callback(self.vision.clear)
+            cleanup.callback(self.profile_samples.clear)
+            if hasattr(self, "learning"):
+                cleanup.callback(self.learning.clear)
+            if hasattr(self, "air"):
+                cleanup.callback(self.air.clear)
+            if hasattr(self, "providers"):
+                cleanup.callback(self.providers.clear)
+            if hasattr(self, "images"):
+                cleanup.push_async_callback(self.images.close)
+            cleanup.push_async_callback(self.directory.close)
+            if self._pending_recalls:
+                try:
+                    await self._flush_recalls()
+                except Exception as exc:
+                    self._warn(exc, "withdrawal")
             try:
-                await self.db.write(lambda c: conversation.retract(c, keys))
-                self._pending_recalls.clear()
-            except Exception as exc:
-                self._warn(exc, "withdrawal")
-        try:
-            async with asyncio.timeout(5):
-                await self.memory.revoke()
-        except Exception:
-            logger.warning("Yunqi transient grants have expired locally")
-        await self.directory.close()
-        # Startup may have failed between any two component constructors.
-        # Do not mask that error or skip closing earlier resources.
-        if hasattr(self, "images"):
-            await self.images.close()
-        if hasattr(self, "providers"):
-            self.providers.clear()
-        if hasattr(self, "air"):
-            self.air.clear()
-        if hasattr(self, "learning"):
-            self.learning.clear()
-        self.profile_samples.clear()
-        if hasattr(self, "vision"):
-            self.vision.clear()
-        if hasattr(self, "delivery"):
-            await self.delivery.close()
-        await self.db.close()
-        await self.files.close()
+                async with asyncio.timeout(5):
+                    await self.memory.revoke()
+            except Exception:
+                logger.warning("Yunqi transient grants have expired locally")
 
     async def session(self, w: str, epoch: int, contact: str = "") -> str:
         """Resolve an active session for inheritance. Never substitute an unrelated world."""
@@ -693,6 +699,12 @@ class Runtime:
         if withdrawal:
             sender = str(raw.get("user_id") or "")
             message_id = str(raw.get("message_id") or "")
+            at = clock()
+            keys = self.delivery.history.note_recall(
+                str(event.unified_msg_origin),
+                at,
+                (key[0], str(event.get_self_id()), group) if group else (),
+            )
             if group:
                 self.air.retract(
                     key[0],
@@ -714,16 +726,24 @@ class Runtime:
                 )
                 self.recalled[source] = None
                 self.recalled.move_to_end(source)
-                if len(self.recalled) > 2048:
+                if len(self.recalled) > RECENT_WITHDRAWALS:
                     self.recalled.popitem(last=False)
                 self.learning.retract(source)
                 self.profile_samples.retract(source)
                 for sample, entry in list(self._similar.items()):
                     if entry[2] == source:
                         del self._similar[sample]
-                # Coalesce notices even when normal intake is saturated.
-                if len(self._pending_recalls) < 2048:
-                    self._pending_recalls.add(source)
+                # Keep the latest sources in arrival order, including repeated
+                # notices within one second. A full message window must never
+                # displace the cutoff of a quieter conversation.
+                self._pending_recalls[source] = at, self._counter
+                self._pending_recalls.move_to_end(source)
+                if len(self._pending_recalls) > RECENT_WITHDRAWALS:
+                    self._pending_recalls.popitem(last=False)
+                for cutoff in keys:
+                    self._pending_cutoffs[cutoff] = max(
+                        at, self._pending_cutoffs.get(cutoff, 0)
+                    )
                 if self._intake.empty():
                     self._intake.put_nowait((None, None, self._ticks[key]))
             return False
@@ -872,15 +892,44 @@ class Runtime:
             queue.task_done()
         queue.put_nowait((kind, s, payload, sources))
 
+    async def _flush_recalls(self) -> None:
+        """Persist anonymous history cutoffs together with the source withdrawal."""
+        batch = self._pending_recalls.copy()
+        cutoffs = self._pending_cutoffs.copy()
+
+        def retract(c: DB) -> None:
+            conversation.retract(c, tuple(batch))
+            c.executemany(
+                "INSERT OR REPLACE INTO revocation VALUES(?,?,'message')",
+                ((source, at) for source, (at, _) in batch.items()),
+            )
+            c.execute(
+                """DELETE FROM revocation WHERE rowid IN (
+                   SELECT rowid FROM revocation WHERE action='message'
+                   ORDER BY at DESC,rowid DESC LIMIT -1 OFFSET ?)""",
+                (RECENT_WITHDRAWALS,),
+            )
+            c.executemany(
+                """INSERT INTO revocation VALUES(?,?,'history')
+                ON CONFLICT(subject,action) DO UPDATE SET at=max(at,excluded.at)""",
+                cutoffs.items(),
+            )
+
+        await self.db.write(retract)
+        for source, record in batch.items():
+            if self._pending_recalls.get(source) == record:
+                del self._pending_recalls[source]
+        for key, at in cutoffs.items():
+            if self._pending_cutoffs.get(key) == at:
+                del self._pending_cutoffs[key]
+
     async def _listen(self) -> None:
         while self.running:
             a, future, tick = await self._intake.get()
             result = None
             try:
                 if self._pending_recalls:
-                    batch = tuple(self._pending_recalls)
-                    await self.db.write(lambda c, keys=batch: conversation.retract(c, keys))
-                    self._pending_recalls.difference_update(batch)
+                    await self._flush_recalls()
                 if a is None or a.fingerprint in self.recalled:
                     continue
                 inc = await self.identity.resolve(a)
@@ -991,8 +1040,8 @@ class Runtime:
                     and conversation.stage_for(inc.text) in ("opening", "follow")
                 ):
                     self.effect("semantic", s, (inc.text, ctx), sources=(inc.fingerprint,))
-            except Exception as exc:
-                self._warn(exc, "intake")
+            except (Exception, asyncio.CancelledError) as exc:
+                self._worker_error(exc, "intake")
             finally:
                 if future and not future.done():
                     future.set_result(result)
@@ -1091,7 +1140,7 @@ class Runtime:
                         ctx = profile_learning.permitted(
                             c, s, work["id"], work["members"], clock()
                         )
-                        if not ctx or ctx.contact["revision"] != work["revision"]:
+                        if not ctx or ctx.contact["profile"] != work["profile"]:
                             raise Problem("资料或权限已发生变化。", 409)
 
                     profile_report = {}
@@ -1117,7 +1166,7 @@ class Runtime:
                     if result["changes"]:
                         updated = await self.db.write(apply_profile)
                     else:
-                        # Verify the same scope and edit revision before remembering
+                        # Verify the same scope and profile before remembering
                         # the no-op. Empty results do not need a writer transaction.
                         await self.db.read(check_profile)
                         updated = 0
@@ -1206,20 +1255,29 @@ class Runtime:
                         conversation.review(c, s, kind, r, jid, clock(), sources=sources)
 
                     await self.db.write(apply_review)
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
                 if not (
                     isinstance(exc, Problem)
                     and exc.code == 409
                     and any(key in self.recalled for key in sources)
                 ):
-                    self._warn(exc, "context")
+                    self._worker_error(exc, "context")
             finally:
                 if kind == "air":
                     self.air.release(payload)
                     self.wake.set()
                 queue.task_done()
 
-    def _warn(self, exc: Exception, stage: str = "worker") -> None:
+    def _worker_error(self, exc: Exception | asyncio.CancelledError, stage: str) -> None:
+        # A cancelled host future raises CancelledError in its caller, without
+        # requesting cancellation of the long-lived worker itself.
+        if isinstance(exc, asyncio.CancelledError) and (
+            not self.running or asyncio.current_task().cancelling()
+        ):
+            raise exc
+        self._warn(exc, stage)
+
+    def _warn(self, exc: Exception | asyncio.CancelledError, stage: str = "worker") -> None:
         self.errors += 1
         reason = (
             f"status_{exc.code}" if isinstance(exc, Problem) else type(exc).__name__[:60]
@@ -1266,8 +1324,8 @@ class Runtime:
                         )
                     )
                     delay = max(1, min(deadline, self.air.deadline(now + 60)) - clock())
-            except Exception as exc:
-                self._warn(exc, "schedule")
+            except (Exception, asyncio.CancelledError) as exc:
+                self._worker_error(exc, "schedule")
                 delay = 10
             self._alarm = clock() + delay
             try:
@@ -1283,8 +1341,8 @@ class Runtime:
             if self.enabled:
                 try:
                     await poll(self)
-                except Exception as exc:
-                    self._warn(exc, "space_scan")
+                except (Exception, asyncio.CancelledError) as exc:
+                    self._worker_error(exc, "space_scan")
 
     async def _publish_due(self) -> None:
         while self.running:
@@ -1293,13 +1351,14 @@ class Runtime:
             try:
                 if self.enabled:
                     await self.publisher.due()
-            except Exception as exc:
-                self._warn(exc, "publish")
+            except (Exception, asyncio.CancelledError) as exc:
+                self._worker_error(exc, "publish")
 
     async def _maintenance(self) -> None:
         last = 0
         while self.running:
             await asyncio.sleep(45)
+            self.turns.expire(time.monotonic())
             self.learning.expire(clock())
             self.profile_samples.expire(clock())
             if not self.enabled:
@@ -1309,8 +1368,8 @@ class Runtime:
                     await self.memory.maintain()
                     if self.preferences.current.role_life_memory:
                         await self.memory.sync_role_life(self.identity)
-                except Exception as exc:
-                    self._warn(exc, "memory_maintenance")
+                except (Exception, asyncio.CancelledError) as exc:
+                    self._worker_error(exc, "memory_maintenance")
             try:
                 await self.files.retire(self.db)
                 if await self.identity.refresh():
@@ -1347,5 +1406,5 @@ class Runtime:
 
                     await self.db.write(clean)
                     last = now
-            except Exception as exc:
-                self._warn(exc, "maintenance")
+            except (Exception, asyncio.CancelledError) as exc:
+                self._worker_error(exc, "maintenance")

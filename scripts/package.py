@@ -53,6 +53,7 @@ SUFFIXES = {
 DEVELOPMENT = {
     "frontend/src": {".ts", ".vue", ".svg", ".webp", ".css"},
     "frontend/public": {".svg"},
+    "frontend/tests": {".ts"},
     "tests": {".py"},
 }
 

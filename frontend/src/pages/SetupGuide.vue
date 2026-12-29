@@ -269,7 +269,7 @@ function applyDefaults(next: Row, plan?: boolean) {
 }
 </script>
 <template>
-  <div class="setup-screen">
+  <div class="setup-screen" :inert="state.saving" :aria-busy="state.saving">
     <header class="guide-bar">
       <div class="wordmark">
         <img src="../../../logo.png" alt="" />云栖<span>Yunqi</span>

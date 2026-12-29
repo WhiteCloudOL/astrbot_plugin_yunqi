@@ -87,6 +87,7 @@ async def channel(root, origin="", group=""):
 
     rt = SimpleNamespace(
         db=db,
+        recalled={},
         guard=lambda: False,
         refresh_admins=yes,
         identity=SimpleNamespace(current=bool, can_send=yes, selected=selected),
@@ -104,8 +105,8 @@ async def channel(root, origin="", group=""):
         s, t = await db.write(setup)
         relay = Relay(rt)
 
-        async def run(op, arg, scope=s):
-            return await relay.execute(event, sender, scope, op, arg)
+        async def run(op, arg, scope=s, incoming=sender):
+            return await relay.execute(event, incoming, scope, op, arg)
 
         async def draft():
             arg = '群:"读书 小组" 明天带书' if group else "用户:小满 明天带书"
@@ -114,6 +115,8 @@ async def channel(root, origin="", group=""):
 
         yield SimpleNamespace(
             db=db,
+            rt=rt,
+            sender=sender,
             run=run,
             draft=draft,
             receiver=receiver,
@@ -187,6 +190,57 @@ def test_ambiguous_or_revoked_recipient(tmp_path):
             )
             with pytest.raises(Problem):
                 await o.run("确认转述", token)
+            assert not o.calls
+
+    asyncio.run(scenario())
+
+
+def test_draft_cancellation_while_resolving(tmp_path):
+    """An old reachability check cannot undo a cancellation or overwrite a newer draft."""
+
+    async def scenario():
+        async with channel(tmp_path) as o:
+            pending, ready = asyncio.Event(), asyncio.Event()
+            original = o.rt.identity.can_send
+
+            async def slow(*args, **kwargs):
+                pending.set()
+                await ready.wait()
+                return True
+
+            o.rt.identity.can_send = slow
+            old = asyncio.create_task(o.draft())
+            await asyncio.wait_for(pending.wait(), 3)
+            await o.run("取消转述", "")
+            o.rt.identity.can_send = original
+            token = await o.draft()
+            ready.set()
+            with pytest.raises(Problem):
+                await old
+            await o.run("确认转述", token)
+            assert len(o.calls) == 1
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("withdraw", ["draft", "confirmation"])
+def test_withdrawn_relay_is_not_submitted(tmp_path, withdraw):
+    """A group withdrawal before dispatch cancels either part of the confirmation."""
+
+    async def scenario():
+        async with channel(tmp_path, origin="502") as o:
+            token = await o.draft()
+            confirmation = replace(o.sender, fingerprint=uid())
+            original = o.rt.identity.can_send
+
+            async def recall(*args, **kwargs):
+                source = o.sender if withdraw == "draft" else confirmation
+                o.rt.recalled[source.fingerprint] = None
+                return await original(*args, **kwargs)
+
+            o.rt.identity.can_send = recall
+            with pytest.raises(Problem):
+                await o.run("确认转述", token, incoming=confirmation)
             assert not o.calls
 
     asyncio.run(scenario())

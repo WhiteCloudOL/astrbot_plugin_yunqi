@@ -21,8 +21,8 @@ from ..domain.evidence import named_inputs
 from ..domain.policy import access, contact_row
 from ..domain.settings import Profile
 from ..storage.database import DB, audit
-from . import people
 from .air import SENSITIVE
+from .bindings import binding
 from .learning import Sample, substantive
 
 # Keep whole utterances within the original ten-by-240-character budget.
@@ -31,24 +31,48 @@ _WINDOW = 2400
 _CAPTURE_LIMIT = 1600
 _WINDOW_SECONDS = 1800
 PERSONAL = re.compile(
-    r"我(?:最|平时|最近|现在|一直|以前)?(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得|是|叫|学|工作|读|上班|在|玩|有|不太)|我(?:不|更)希望|平常我|我的(?:兴趣|爱好|工作|职业|生日|专业)|i (?:like|love|prefer|work|study|usually|enjoy|dislike|am)",
+    r"我(?:平时|最近|现在|一直|以前)?(?:也|更|最)?"
+    r"(?:喜欢|爱好|擅长|习惯|不喜欢|讨厌|在学|是做|做的是|正在|希望|想要|比较|一般|觉得|是|叫|学|工作|读|上班|在|玩|有|不太)"
+    r"|我不希望|平常我|我的(?:兴趣|爱好|工作|职业|生日|专业)"
+    r"|\bi (?:like|love|prefer|work|study|usually|enjoy|dislike|am)\b",
     re.I,
 )
 SELF_CORRECTION = re.compile(
     r"^(?:我(?:现在|最近|已经|以后)?|现在|最近|以后)(?:改喝|改用|改成|不再|更喜欢)"
 )
+_NON_REPORT = re.compile(
+    r"[?？吗]|(?:什么|哪[个里种]|怎么[样办]?|谁|多少|啥)[呀呢啊]?$|"
+    r"我(?:是不是|有没有|在想|有一?个问题|有事想问)|猜猜|[他她]说|你说我|你觉得我|听说|据说|"
+    r"如果|假设|假如|要是|例如|比如|[“「『]|"
+    r"\b(?:if|whether|suppose|imagine|do i|said|told me)\b",
+    re.I,
+)
 CORRECTION = re.compile(
-    r"现在|已经|其实|改成|改喝|改用|不再|更喜欢|以前|不是|变成|now|actually", re.I
+    r"更正|说错了|改成|改喝|改用|改为|换成|不再|变成|不是.{1,32}而是|以前.{1,64}现在"
+    r"|\b(?:no longer|instead of|switched (?:from|to)|changed (?:from|to)|correction)\b",
+    re.I,
+)
+RETIRED = re.compile(
+    r"(?:^|[，,。！？!?;；\n])\s*(?:其实|不过|但是|但)?"
+    r"(?:我(?:(?:以前|原来|之前)(?:喜欢|爱|经常|常)[^，,。！？!?;；\n]{1,48}[，,]\s*(?:但我?)?)?"
+    r"(?:现在|最近|已经|以后|从今天起){0,2}|i\s+)"
+    r"(?:(?:不再(?:喜欢|爱|玩|用|喝|吃|练|学)|不喜欢|不爱|放弃|戒掉|no longer (?:like|love|enjoy)\b)"
+    r"((?:(?!但是|不过|依旧|依然|仍然|而是|还是)[^，。！？,;；.!?\n]){1,120})"
+    r"|(?:以前|之前|原来|从|(?:changed|switched) from\b)([^，。！？,;；.!?\n]{1,120}?)"
+    r"(?:[，,]?\s*(?:现在)?(?:改成|改为|换成|改喝|改用)|\bto\b))",
+    re.I,
 )
 
 
 def worthwhile(text: str) -> bool:
-    """Include short self-reports without promoting a fragment padded by punctuation."""
+    """Spend an immediate sample only on a statement, retaining questions as context."""
     text = text.strip()
-    return bool(
-        (len(text) >= 5 or (len(text) == 4 and text.isalnum()))
-        and not SENSITIVE.search(text)
-        and (PERSONAL.search(text) or SELF_CORRECTION.match(text))
+    if len(text) < 4 or (len(text) == 4 and not text.isalnum()) or SENSITIVE.search(text):
+        return False
+    return any(
+        (PERSONAL.search(part) or SELF_CORRECTION.match(part))
+        and not _NON_REPORT.search(part)
+        for part in map(str.strip, re.split(r"[，,。！!；;\n]|(?<=[?？])", text))
     )
 
 
@@ -154,9 +178,11 @@ class ProfileSamples:
 
 def permitted(c: DB, s: Scope, ident: str, members: tuple[str, ...], now: int):
     try:
+        binding(c, s.world, s.epoch)
         ctx = access(c, s.world, ident, now)
         if (
             ctx.version != s.policy
+            or not ctx.contact["platform_enabled"]
             or ctx.effects["analysis"]["hard"]
             or ctx.contact["audience_id"] != s.audience
             or ident not in {s.subject, s.contact}
@@ -181,7 +207,7 @@ def permitted(c: DB, s: Scope, ident: str, members: tuple[str, ...], now: int):
 def prepare(
     c: DB, s: Scope, samples: list[tuple[str, str]], group: bool, now: int
 ) -> Row | None:
-    """Reserve one bounded inference interval and capture the editable revision."""
+    """Reserve a bounded interval and snapshot only the profile being learned."""
     if group and not s.group:
         return None
     clean = []
@@ -241,7 +267,9 @@ def prepare(
     known = {k: getattr(profile, k) for k in fields if getattr(profile, k)}
     return {
         "id": ident,
-        "revision": ctx.contact["revision"],
+        # Relationship evidence from the same turn also bumps contact.revision.
+        # Only edits to the profile itself or policy should cancel extraction.
+        "profile": ctx.contact["profile"],
         "members": members,
         "group": group,
         "data": {
@@ -262,7 +290,7 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
     ):
         return 0
     ctx = permitted(c, s, task["id"], task["members"], now)
-    if not ctx or ctx.contact["revision"] != task["revision"]:
+    if not ctx or ctx.contact["profile"] != task["profile"]:
         return 0
     p = Profile.model_validate(unpack(ctx.contact["profile"]))
     if not p.auto_update:
@@ -314,14 +342,34 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
                 or any(not x or SENSITIVE.search(x) for x in value)
             ):
                 continue
-            if (
-                change["operation"] == "replace"
-                and change["confidence"] >= 0.95
-                and any(CORRECTION.search(text) for _, text in evidence)
-            ):
-                next_value = list(dict.fromkeys(value))[:48]
-            else:
-                next_value = list(dict.fromkeys([*existing, *value]))[:48]
+            retained = existing
+            if key in {"interest", "likes"} and not task["group"]:
+                # Replacing one preference is not evidence against every other
+                # tag. A disliked tutorial does not retire the hobby itself.
+                retired = {
+                    normalize(term).removesuffix("了")
+                    for _, text in evidence
+                    for match in RETIRED.finditer(text)
+                    if not _NON_REPORT.search(text[match.start() : match.end() + 1])
+                    for term in re.split(
+                        r"[、]|以及|\s+and\s+", match[1] or match[2], flags=re.I
+                    )
+                }
+                if retired:
+                    retired.update(
+                        {
+                            re.sub(
+                                r"^(?:喜欢|喜爱|爱好)?(?:喝|吃|玩|用)?(?=.{2})", "", term
+                            )
+                            for term in retired
+                        }
+                    )
+                    value = [item for item in value if normalize(item) not in retired]
+                    if change["operation"] == "replace" and change["confidence"] >= 0.95:
+                        retained = [
+                            item for item in existing if normalize(item) not in retired
+                        ]
+            next_value = list(dict.fromkeys([*retained, *value]))[:48]
         else:
             if not isinstance(value, str) or not value or SENSITIVE.search(value):
                 continue
@@ -334,7 +382,10 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
             if (
                 existing
                 and key not in p.model_updated
-                and not any(CORRECTION.search(text) for _, text in evidence)
+                and (
+                    change["operation"] != "replace"
+                    or not any(CORRECTION.search(text) for _, text in evidence)
+                )
             ):
                 continue
             next_value = value[:120] if key == "language" else value[:600]
@@ -345,10 +396,13 @@ def apply(c: DB, s: Scope, task: Row, result: Row, now: int) -> int:
         updated += 1
     if updated:
         verified = Profile.model_validate(values)
-        c.execute(
-            "UPDATE contact SET profile=? WHERE world_id=? AND id=? AND revision=?",
-            (pack(verified.model_dump()), s.world, task["id"], task["revision"]),
-        )
-        people.invalidate(c, s.world, task["id"], now)
+        # These are descriptive fields only. Revoking the world's policy here
+        # would discard live chats and reschedule unrelated pending messages.
+        if not c.execute(
+            """UPDATE contact SET profile=?,revision=revision+1
+            WHERE world_id=? AND id=? AND profile=?""",
+            (pack(verified.model_dump()), s.world, task["id"], task["profile"]),
+        ).rowcount:
+            return 0
         audit(c, s.world, "system", "profile.learned", task["id"], fields=updated)
     return updated

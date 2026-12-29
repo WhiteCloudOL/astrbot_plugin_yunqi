@@ -222,13 +222,7 @@ class Delivery:
         profile: output_settings.Resolved | None = None,
     ) -> MessagePlan:
         """Admit a plan before adding any local instructions to a generation request."""
-        if (
-            self._closing
-            or not ctx.contact["platform_enabled"]
-            or ident in self._plans
-            or len(self._plans) >= 512
-            or not self.rt.enabled
-        ):
+        if self._closing or not ctx.contact["platform_enabled"] or not self.rt.enabled:
             raise Halt()
         w = ctx.world
         if profile is None:
@@ -309,24 +303,49 @@ class Delivery:
                 energy,
             )
 
-        (plan.selected, plan.reason), plan.relation, plan.energy = await self.rt.db.write(
-            choose
-        )
-        if self._closing:
+        # Resolving a profile can yield. Claim the slot after that read and
+        # before deciding, so cancellation always has a single cleanup owner.
+        if (
+            self._closing
+            or not self.rt.enabled
+            or ident in self._plans
+            or len(self._plans) >= 512
+        ):
             raise Halt()
         self._plans[ident] = plan
-        # Model execution can include several tool rounds. Delivery TTL starts at queue entry.
-        plan.timer = asyncio.get_running_loop().call_later(900, self._expire, plan)
-        if plan.selected:
-            try:
-                plan.voice = await self.speech.lookup(opts, umo, plan.group, ctx.config)
-                if event and not self.speech.claim(
-                    event, breeze=plan.voice.primary.is_breeze
-                ):
-                    plan.selected, plan.reason, plan.voice = False, "host", None
-            except Exception:
-                plan.selected, plan.reason = False, "unavailable"
-        return plan
+        try:
+            (
+                (plan.selected, plan.reason),
+                plan.relation,
+                plan.energy,
+            ) = await self.rt.db.write(choose)
+            if self._closing or plan.stopped:
+                raise Halt()
+            # Model execution can include several tool rounds. Delivery TTL starts at queue entry.
+            plan.timer = asyncio.get_running_loop().call_later(900, self._expire, plan)
+            if plan.selected:
+                try:
+                    plan.voice = await self.speech.lookup(opts, umo, plan.group, ctx.config)
+                    if (
+                        event
+                        and not plan.stopped
+                        and not self.speech.claim(
+                            event, breeze=plan.voice.primary.is_breeze
+                        )
+                    ):
+                        plan.selected, plan.reason, plan.voice = False, "host", None
+                except Exception:
+                    plan.selected, plan.reason = False, "unavailable"
+                if self._closing or plan.stopped:
+                    raise Halt()
+            return plan
+        except (asyncio.CancelledError, Halt):
+            await self.end(plan, "deferred" if job else "cancelled")
+            raise
+        except Exception:
+            # A rejected database decision may belong to a different attempt.
+            await self.end(plan, "deferred")
+            raise
 
     def observe(self, event: Any) -> None:
         """Only targeted dialogue, explicit stop or a relevant platform notice interrupts a lane."""

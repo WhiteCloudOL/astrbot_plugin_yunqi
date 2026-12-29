@@ -19,6 +19,7 @@ from PIL import Image
 
 from ..domain.core import Incoming, Problem, Row, Scope, Target, clock, digest, uid
 from ..domain.policy import Access, access
+from ..host.identity import onebot_logins
 from ..services import bindings
 from ..storage.database import DB, value
 
@@ -135,7 +136,7 @@ class Directory:
         self.rt = runtime
         self._cache: OrderedDict[tuple, tuple[float, Row]] = OrderedDict()
         self._pending: dict[tuple, asyncio.Task[Row]] = {}
-        self._owner_lookups: set[tuple] = set()
+        self._owner_lookups: dict[tuple, set[str]] = {}
         self._gate = asyncio.Semaphore(3)
         self._pace = asyncio.Lock()
         self._last = 0.0
@@ -166,8 +167,10 @@ class Directory:
             return False
         state = getattr(obj, "status", None)
         meta = obj.meta()
+        accounts = onebot_logins(obj)
         return (
             pair[1] == subject.account
+            and (accounts is None or subject.account in accounts)
             and meta.name == "aiocqhttp"
             and meta.id == subject.adapter
             and (state is None or getattr(state, "value", state) == "running")
@@ -252,11 +255,11 @@ class Directory:
                 key,
                 {"user_id": user, "nickname": profile_name(event.get_sender_name(), user)},
             )
-        elif (
-            role in ("admin", "member")
-            and self.group_owner(adapter, bot, group).get("user_id") == user
-        ):
-            self._cache.pop(key, None)
+        elif role in ("admin", "member"):
+            if (excluded := self._owner_lookups.get(key)) is not None:
+                excluded.add(user)
+            if self.group_owner(adapter, bot, group).get("user_id") == user:
+                self._cache.pop(key, None)
         return role if role in ("owner", "admin", "member") else ""
 
     async def lookup_group_owner(self, event: Any) -> Row:
@@ -268,13 +271,15 @@ class Directory:
         )
         if not _NUMBER.fullmatch(bot) or not _NUMBER.fullmatch(group):
             return {}
+        role = self.observe_group_owner(event)
         key = ("", 0, adapter, bot, "owner", group)
         cached = self._cache.get(key)
         if cached and cached[0] > time.monotonic():
             return dict(cached[1])
         if key in self._owner_lookups or len(self._owner_lookups) >= 3:
             return {}
-        self._owner_lookups.add(key)
+        excluded = {str(event.get_sender_id())} if role in ("member", "admin") else set()
+        self._owner_lookups[key] = excluded
         found = {}
         try:
             async with asyncio.timeout(0.65), self._gate:
@@ -293,12 +298,16 @@ class Directory:
         except Exception as exc:
             logger.debug("Yunqi OneBot owner unavailable (%s)", type(exc).__name__)
         finally:
-            self._owner_lookups.discard(key)
-        if self._closed or not self.rt.enabled:
+            current = self._owner_lookups.get(key) is excluded
+            if current:
+                del self._owner_lookups[key]
+        if not current or self._closed or not self.rt.enabled:
             return {}
         # A current sender's owner role may have arrived during the lookup.
         if self._cache.get(key) is not cached:
             return self.group_owner(adapter, bot, group)
+        if found.get("user_id") in excluded:
+            return {}
         self._remember(key, found)
         return dict(found)
 
@@ -329,20 +338,28 @@ class Directory:
             inc.user,
             inc.umo,
         )
-        if name := profile_name(inc.group_name, inc.group):
+        if inc.at >= ctx.audience["last_in"] and (
+            name := profile_name(inc.group_name, inc.group)
+        ):
             self._remember(subject.key("group"), {"group": name})
-        if name := profile_name(inc.name, inc.user):
+        if inc.at >= ctx.contact["last_in"] and (name := profile_name(inc.name, inc.user)):
             key = subject.key("name")
             if not inc.group:
                 self._remember(key, {"nickname": name})
-            elif key in self._cache:
+            else:
                 # AstrBot collapses card and nickname on inbound group events.
-                previous = self._cache[key][1]
-                if previous and name != (previous.get("card") or previous.get("nickname")):
-                    self._cache.pop(key)
+                previous = self._cache.get(key, (0, {}))[1]
+                if name != (previous.get("card") or previous.get("nickname")):
+                    self._cache.pop(key, None)
+                    if pending := self._pending.get(key):
+                        # An old member-list response would otherwise be saved
+                        # to the contact on the next dashboard refresh.
+                        pending.cancel()
 
     def invalidate(self, world: str = "") -> None:
         """Drop data and stop outstanding lookups after binding or permission changes."""
+        if not world:
+            self._owner_lookups.clear()
         for key in list(self._cache):
             if not world or key[0] == world:
                 del self._cache[key]
@@ -475,21 +492,31 @@ class Directory:
                     "Yunqi directory %s unavailable (%s)", kind, type(exc).__name__
                 )
                 data = {}
-            if not self._current(subject):
+            if (
+                not self._current(subject)
+                or self._pending.get(key) is not asyncio.current_task()
+                or asyncio.current_task().cancelling()
+            ):
                 return {}
             if (new := self._cache.get(key)) and new is not cached:
                 return new[1]
             self._remember(key, data)
             return data
 
-        if key not in self._pending:
-            if self._closed or len(self._pending) >= 24:
+        task = self._pending.get(key)
+        if not task or task.done() or task.cancelling():
+            if self._closed or (not task and len(self._pending) >= 24):
                 return {}
             task = asyncio.create_task(load(), context=contextvars.Context())
             self._pending[key] = task
-            task.add_done_callback(lambda _: self._pending.pop(key, None))
+
+            def finished(done: asyncio.Task[Row]) -> None:
+                if self._pending.get(key) is done:
+                    del self._pending[key]
+
+            task.add_done_callback(finished)
         try:
-            return await asyncio.shield(self._pending[key])
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling():
                 raise
@@ -533,14 +560,17 @@ class Directory:
                     changes.append((name, world, row["id"], row["generation"], row["name"]))
             if changes:
 
-                def save(c: DB) -> None:
-                    if _resolve(c, world, epoch, contact)[0] == subject:
-                        # Never touch management remarks, aliases or manual addresses.
-                        c.executemany(
-                            """UPDATE contact SET name=? WHERE world_id=? AND id=?
-                               AND generation=? AND name=? AND hidden=0""",
-                            changes,
-                        )
+                def save(c: DB) -> bool:
+                    if _resolve(c, world, epoch, contact)[0] != subject:
+                        return False
+                    # Never touch management remarks, aliases or manual addresses.
+                    c.executemany(
+                        """UPDATE contact SET name=? WHERE world_id=? AND id=?
+                           AND generation=? AND name=? AND hidden=0""",
+                        changes,
+                    )
+                    return True
 
-                await self.rt.db.write(save)
-            return data if self.rt.identity.current(subject.target) else {}
+                if not await self.rt.db.write(save):
+                    return {}
+            return data if self._current(subject) else {}

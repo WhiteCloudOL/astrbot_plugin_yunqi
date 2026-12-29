@@ -229,6 +229,15 @@ def _advance(c: DB, r: Row, now: int, cfg: WorldConfig, adapter: str) -> None:
     key = (w, day)
     p = cfg.creative
     if r["draft_id"]:
+        # Saving the draft and verifying its publisher are separate awaits.
+        # Let the owner finish the handoff before interpreting its approval.
+        if value(
+            c,
+            """SELECT 1 FROM background_task WHERE world_id=? AND id=?
+            AND state IN ('ready','running')""",
+            (w, r["task"]),
+        ):
+            return
         d = one(
             c,
             """SELECT d.state,d.revision,a.version FROM draft d JOIN creative_post cp
@@ -301,6 +310,10 @@ def _advance(c: DB, r: Row, now: int, cfg: WorldConfig, adapter: str) -> None:
             (SELECT 1 FROM creative_activity a WHERE a.world_id=e.world_id AND a.event_id=e.id AND a.kind='moment')
             AND NOT EXISTS
             (SELECT 1 FROM draft d WHERE d.world_id=e.world_id AND d.event_id=e.id)
+            AND NOT EXISTS
+            (SELECT 1 FROM background_task t WHERE t.world_id=e.world_id AND t.kind='images'
+               AND t.state IN ('ready','running') AND json_extract(t.payload,'$.auto')=1
+               AND json_extract(t.payload,'$.cover')=1 AND json_extract(t.payload,'$.draw.event')=e.id)
             ORDER BY ends_at DESC LIMIT 1""",
                 (w, now - 86400, now),
             )

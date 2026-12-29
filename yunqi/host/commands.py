@@ -295,7 +295,7 @@ async def execute(runtime: Any, event: Any, line: str, *, follow: bool = False) 
         return opened
     s = opened[0] if isinstance(opened, tuple) else opened
     if follow:
-        return await runtime.memory.confirm(event, s)
+        return await runtime.memory.confirm(event, s, fingerprint=inc.fingerprint)
     if op in relay.COMMANDS:
         return await runtime.relay.execute(event, inc, s, op, arg)
     if op in ("绘图", "发空间"):
@@ -315,6 +315,7 @@ async def execute(runtime: Any, event: Any, line: str, *, follow: bool = False) 
             start=start,
             end=start + 7200,
             specified=op == "指定跟进",
+            fingerprint=inc.fingerprint,
         )
     msg, job = opened[1]
     if job:

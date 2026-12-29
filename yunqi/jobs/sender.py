@@ -404,6 +404,8 @@ class Sender:
         statuses = {part.status for part in self.plan.parts}
         if statuses.intersection(("submitting", "unknown")):
             return "unknown"
+        if statuses == {"submitted"}:
+            return "submitted"
         if "submitted" in statuses:
             return "partial"
         return "failed" if "failed" in statuses else "cancelled"

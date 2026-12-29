@@ -15,6 +15,7 @@ import {
   focus,
   state,
   ready,
+  useDraft,
   useList,
   useLoad,
   worldTitle,
@@ -100,14 +101,18 @@ const query =
   typeof state.args.q === "string" ? state.args.q.trim().slice(0, 120) : "";
 if (adding.value) candidates.search = query;
 else list.search = query;
-const original = shallowRef<Preferences>({ ...defaults });
-const draft = ref<Preferences>({ ...defaults });
+const edit = useDraft();
+const original = computed<Preferences>(() => edit.form.original ?? defaults);
+const draft = computed<Preferences>(() => edit.form.values ?? defaults);
 const revision = ref("");
-const inherited = shallowRef<Preferences>({ ...defaults });
+const inherited = computed<Preferences>(() => edit.form.inherited ?? defaults);
 const conflict = shallowRef<Row>();
 type Preference = keyof Preferences;
-const pinned = shallowRef<Preference[]>([]);
-const released = ref<Preference[]>([]);
+const pinned = computed<Preference[]>(() => edit.form.pinned ?? []);
+const released = computed<Preference[]>({
+  get: () => edit.form.released ?? [],
+  set: (fields) => (edit.form.released = fields),
+});
 const samePins = computed(() =>
   pinned.value.filter(
     (key) =>
@@ -126,7 +131,7 @@ function release(key: Preference) {
   if (samePins.value.includes(key)) released.value.push(key);
 }
 function undo() {
-  draft.value = { ...original.value };
+  edit.form.values = { ...original.value };
   released.value = [];
 }
 watch(
@@ -215,6 +220,28 @@ let disposed = false;
 onBeforeUnmount(() => {
   disposed = true;
 });
+function loadPreferences(stored: Row, fresh: boolean) {
+  // Retain the inherited baseline as well as the edit. A change to the parent
+  // while we were away must not silently become an explicit override.
+  edit.open(
+    "primary/" + JSON.stringify(selection.value),
+    {
+      revision: stored.revision,
+      original: stored.primary_settings,
+      values: stored.primary_settings,
+      inherited: stored.primary_parent,
+      pinned: fields.filter(
+        (key) =>
+          level.value !== "global" &&
+          Object.hasOwn(stored.overrides?.primary || {}, key),
+      ),
+      released: [],
+    },
+    fresh,
+  );
+  revision.value = edit.form.revision;
+  conflict.value = undefined;
+}
 function apply(stored: Row, keepDraft: boolean) {
   const resets = keepDraft ? inherit.value : [];
   const changes = keepDraft
@@ -225,24 +252,21 @@ function apply(stored: Row, keepDraft: boolean) {
         ]),
       )
     : {};
-  original.value = { ...stored.primary_settings };
-  draft.value = { ...stored.primary_settings, ...changes };
-  inherited.value = { ...stored.primary_parent };
-  pinned.value = fields.filter(
-    (key) =>
-      level.value !== "global" &&
-      Object.hasOwn(stored.overrides?.primary || {}, key),
-  );
+  loadPreferences(stored, true);
+  Object.assign(draft.value, changes);
   released.value = resets.filter(
     (key) =>
       pinned.value.includes(key) &&
       original.value[key] === inherited.value[key],
   );
-  revision.value = stored.revision;
-  conflict.value = undefined;
 }
 watch(policy, (stored) => {
   if (!stored?.primary_settings || stored.revision === revision.value) return;
+  if (!revision.value) {
+    loadPreferences(stored, false);
+    if (state.args.focus) focus(state.args.focus);
+    if (stored.revision === revision.value) return;
+  }
   if (
     dirty.value.length &&
     fields.some(

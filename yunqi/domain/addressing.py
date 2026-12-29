@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from .core import Incoming, Row, normalize
 from .expression import parse_speech
@@ -24,6 +25,46 @@ _LEADING = re.compile(
     r"</?(?:yunqi_(?:split|break|bubble)|tts|breeze_tts)\s*/?>",
     re.I,
 )
+
+
+def statements(text: str) -> Iterator[tuple[str, str]]:
+    """Yield direct statements before inferring a persistent change of intent.
+
+    Args:
+        text: Original message, including question and quotation punctuation.
+
+    Yields:
+        Previous clause in the same statement and the current clause. Discard
+        attribution across questions, quotations, reports and conditionals.
+    """
+    for sentence in re.split(r"[。！!；;\n]|(?<=[?？])", text):
+        if re.search(
+            r"[“”「」『』‘’\"<>]|如果|假如|要是|是不是|"
+            r"[,，]\s*(?:是吗|对吗|没错吧|对不对|是不是|真的吗)\s*[?？]?\s*$|"
+            r"听说|比如|例如|转述|有人说|[他她]说|说过|(?<!当我)没说|没让|并非|并不|不是说|没有撤|没撤",
+            sentence,
+        ):
+            continue
+        previous = ""
+        for clause in re.split(r"[，,]|(?=不过|但是|可是)", sentence):
+            clause = clause.strip()
+            # A third party can be the object of a clear instruction, e.g.
+            # asking to stop reminders about dinner with a friend.
+            if (
+                not clause
+                or re.search(r"[?？吗嘛]|[么呢]$|不是你|(?:说|问)[：:]", clause)
+                or (
+                    not re.match(r"^(?:请|麻烦)?你?(?:别|不用|不要|撤回|收回|取消)", clause)
+                    and re.search(
+                        r"(?<![跟和与])(?:[他她它]|别人|朋友|同学|同事|大家|有人|老板|老师|孩子)",
+                        clause,
+                    )
+                )
+            ):
+                previous = ""
+                continue
+            yield previous, clause
+            previous = clause
 
 
 def direct(inc: Incoming) -> bool:

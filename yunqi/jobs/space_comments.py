@@ -71,7 +71,12 @@ async def poll(rt) -> None:
         try:
             async with asyncio.timeout(180):
                 await _scan(rt, w, epoch, p, since, stats)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
+            if (
+                isinstance(exc, asyncio.CancelledError)
+                and asyncio.current_task().cancelling()
+            ):
+                raise
             stats["status"] = "error"
             logger.warning(
                 "Yunqi Space scan failed role=%s reason=%s", w[:8], type(exc).__name__

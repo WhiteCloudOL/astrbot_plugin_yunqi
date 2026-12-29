@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import Counter, OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,22 @@ def _running(adapter: Any) -> bool:
     return status is None or getattr(status, "value", status) == "running"
 
 
+def onebot_logins(adapter: Any) -> frozenset[str] | None:
+    """Read the reverse WebSocket routes without making a platform request.
+
+    Args:
+        adapter: An aiocqhttp platform instance.
+
+    Returns:
+        The live account IDs, an empty set on disconnect, or None if the
+        adapter does not expose its connection inventory.
+    """
+    clients = getattr(getattr(adapter, "bot", None), "_wsr_api_clients", None)
+    if isinstance(clients, Mapping):
+        return frozenset(_account(key) for key in clients)
+    return None
+
+
 def login(adapter: Any) -> str:
     """Read an already established adapter identity without triggering a network request."""
     if not _running(adapter):
@@ -49,6 +66,8 @@ def login(adapter: Any) -> str:
     platform = meta.name
     if platform == "webchat":
         return ""
+    if platform == "aiocqhttp" and (accounts := onebot_logins(adapter)) is not None:
+        return next(iter(accounts)) if len(accounts) == 1 else ""
     if platform == "satori":
         active = getattr(adapter, "logins", None) or []
         if len(active) != 1:
@@ -174,6 +193,17 @@ class Arrival:
     host_admin: bool = False
     primary_admin: bool | None = None
     native_reply: bool = False
+    login_epoch: int = 0
+    host_key: str = ""
+
+
+@dataclass(slots=True)
+class _Selection:
+    """Order overlapping host lookups without serializing a busy group."""
+
+    active: int = 0
+    started: int = 0
+    completed: int = 0
 
 
 class HostIdentity:
@@ -186,6 +216,8 @@ class HostIdentity:
         self.personas: dict[str, Persona] = {}
         self.inventoried = False
         self.accounts: dict[str, tuple[Any, str]] = {}
+        self._login_epochs: dict[str, int] = {}
+        self._selecting: dict[str, _Selection] = {}
         self._live_login: set[str] = set()
         self._probes: dict[str, tuple[Any, float]] = {}
         self.pending_renames: frozenset[tuple[Target, str]] = frozenset()
@@ -194,7 +226,7 @@ class HostIdentity:
         self._refresh_id = 0
         self._last = 0.0
         self._recent_page = 1
-        self._recent_scope: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        self._recent_scope: tuple[str, tuple[tuple[str, str, int], ...]] | None = None
         self.changed = False
         self._missing: set[str] = set()
 
@@ -281,11 +313,16 @@ class HostIdentity:
                 self.context.persona_manager, "personas_v3", None
             )
             self._last = time.monotonic()
-            for adapter, (obj, _) in list(self.accounts.items()):
+            for adapter, (obj, account) in list(self.accounts.items()):
                 if (
                     self.context.get_platform_inst(adapter) is not obj
                     or not _running(obj)
                     or obj.meta().name == "webchat"
+                    or (
+                        obj.meta().name == "aiocqhttp"
+                        and (active := onebot_logins(obj)) is not None
+                        and account not in active
+                    )
                 ):
                     self.accounts.pop(adapter, None)
                     self._live_login.discard(adapter)
@@ -308,7 +345,11 @@ class HostIdentity:
                     continue
                 if account := login(obj):
                     self._observe_login(meta.id, obj, account)
-                elif meta.name == "aiocqhttp" and meta.id not in self._probes:
+                elif (
+                    meta.name == "aiocqhttp"
+                    and meta.id not in self._probes
+                    and onebot_logins(obj) is None
+                ):
                     checks.append(self._probe_onebot(meta.id, obj))
             if checks:
                 await asyncio.gather(*checks)
@@ -347,6 +388,7 @@ class HostIdentity:
         previous = self.accounts.get(adapter)
         self.accounts[adapter] = (obj, account)
         if not previous or previous[0] is not obj or previous[1] != account:
+            self._login_epochs[adapter] = self._login_epochs.get(adapter, 0) + 1
             self.selections = OrderedDict(
                 (k, v) for k, v in self.selections.items() if v[0].adapter != adapter
             )
@@ -357,6 +399,8 @@ class HostIdentity:
         # available, losing it is a disconnect, never a reason to use stale data.
         if not _running(obj):
             return False
+        if obj.meta().name == "aiocqhttp" and (accounts := onebot_logins(obj)) is not None:
+            return bool(account and account in accounts)
         active = login(obj)
         if active:
             return active == account
@@ -378,6 +422,7 @@ class HostIdentity:
             and pair
             and self.context.get_platform_inst(t.adapter) is pair[0]
             and pair[0].meta().name == t.platform
+            and getattr(pair[0].meta(), "id", t.adapter) == t.adapter
             and pair[1] == t.bot_account
             and self._matches_login(t.adapter, pair[0], t.bot_account)
             and persona
@@ -542,6 +587,8 @@ class HostIdentity:
                 and user in cfg.get("admins_id")
             ),
             native_reply=native_reply,
+            login_epoch=self._login_epochs.get(adapter, 0),
+            host_key=self.source,
         )
 
     async def selected(
@@ -579,50 +626,91 @@ class HostIdentity:
         ):
             await self.refresh()
         obs = self.accounts.get(adapter)
+        epoch = self._login_epochs.get(adapter, 0)
         if (
             not obs
             or obs[1] != account
+            or (arrival and arrival.login_epoch and arrival.login_epoch != epoch)
+            or (arrival and arrival.host_key and arrival.host_key != self.source)
             or not self._matches_login(adapter, obs[0], account)
             or self.context.get_platform_inst(adapter) is not obs[0]
         ):
             return None
         platform = obs[0].meta().name
+        host_admin = bool(arrival and arrival.host_admin and arrival.umo == umo)
         if not admitted(
             self.context.get_config(umo),
             umo,
             platform,
             group,
-            host_admin=bool(arrival and arrival.host_admin and arrival.umo == umo),
+            host_admin=host_admin,
         ):
             self.selections.pop(umo, None)
             return None
-        selected, record, _ = await self.context.persona_manager.resolve_selected_persona(
-            umo=umo, platform_name=platform
+        source, catalog = self.source, self.personas
+        state = self._selecting.setdefault(umo, _Selection())
+        state.active += 1
+        state.started += 1
+        order = state.started
+        try:
+            async with asyncio.timeout(4):
+                (
+                    selected,
+                    record,
+                    _,
+                ) = await self.context.persona_manager.resolve_selected_persona(
+                    umo=umo, platform_name=platform
+                )
+            if (
+                isinstance(selected, str)
+                and selected
+                and selected not in self.personas
+                and time.monotonic() - self._last > 3
+            ):
+                await self.refresh(True)
+        finally:
+            state.active -= 1
+            if not state.active:
+                self._selecting.pop(umo, None)
+        p = self.personas.get(selected) if isinstance(selected, str) and selected else None
+        target = Target(source, platform, adapter, account, p.key, p.name) if p else None
+        valid = (
+            target
+            and (
+                target.persona_name not in catalog
+                or catalog[target.persona_name].key == target.persona_key
+            )
+            and (
+                (
+                    selected == "default"
+                    and not record
+                    and target.persona_key == "reserved:default"
+                )
+                or (isinstance(record, Mapping) and record.get("name") == selected)
+            )
+            and (
+                not arrival
+                or (
+                    arrival.platform == platform
+                    and (
+                        not arrival.configured_persona
+                        or arrival.configured_persona == selected
+                    )
+                )
+            )
+            and self._login_epochs.get(adapter, 0) == epoch
+            and self.context.get_platform_inst(adapter) is obs[0]
+            and self.current(target)
+            and admitted(
+                self.context.get_config(umo), umo, platform, group, host_admin=host_admin
+            )
         )
-        if (
-            selected == "default"
-            and not record
-            and self.personas.get("default")
-            and self.personas["default"].key == "reserved:default"
-        ):
-            pass
-        elif not record or not selected or record.get("name") != selected:
-            self.selections.pop(umo, None)
-            return None
-        if arrival and (
-            arrival.platform != platform
-            or (arrival.configured_persona and arrival.configured_persona != selected)
-        ):
-            self.selections.pop(umo, None)
-            return None
-        if selected not in self.personas and time.monotonic() - self._last > 3:
-            await self.refresh(True)
-        p = self.personas.get(str(selected))
-        if not self.inventoried or not p:
-            self.selections.pop(umo, None)
-            return None
-        target = Target(self.source, platform, adapter, account, p.key, p.name)
-        if not self.current(target):
+        if order < state.completed:
+            # Do not drop two valid simultaneous messages from the same
+            # route. A newer, different decision must take precedence.
+            return target if valid and self.selections.get(umo) == (target, group) else None
+        state.completed = order
+        if not valid or target is None:
             self.selections.pop(umo, None)
             return None
         if (target, "") in self.pending_renames or (target, group) in self.pending_renames:
@@ -653,8 +741,17 @@ class HostIdentity:
             and (enabled is None or key in enabled)
             and obj.meta().name != "webchat"
             and _running(obj)
+            and (obj.meta().name != "aiocqhttp" or onebot_logins(obj) in (None, {login_id}))
         }
-        scope = self.source, tuple(sorted((key, pair[1]) for key, pair in adapters.items()))
+        scope = (
+            self.source,
+            tuple(
+                sorted(
+                    (key, pair[1], self._login_epochs.get(key, 0))
+                    for key, pair in adapters.items()
+                )
+            ),
+        )
         if self._recent_scope != scope:
             self._recent_scope, self._recent_page = scope, 1
         if not adapters:
@@ -731,7 +828,14 @@ class HostIdentity:
                 )
         if scope[0] != self.source:
             return []
-        return [item for item in results if self.current(item[0])]
+        return [
+            item
+            for item in results
+            if self.current(item[0])
+            and self.context.get_platform_inst(item[0].adapter)
+            is adapters[item[0].adapter][0]
+            and self.selections.get(item[1]) == (item[0], item[2])
+        ]
 
     async def resolve(self, arrival: Arrival) -> Incoming | None:
         """Discard events whose login was replaced during asynchronous processing."""
@@ -872,11 +976,17 @@ class HostIdentity:
     def persona(self, target: Target) -> str:
         """Return the current host personality for independent generation only."""
         p = self.personas.get(target.persona_name)
-        return (
-            p.prompt[:4000]
-            if p and p.key == target.persona_key and self.source == target.host_key
-            else ""
-        )
+        if (
+            not self.inventoried
+            or self._inventory_version
+            is not getattr(self.context.persona_manager, "personas_v3", None)
+            or not p
+            or not p.reliable
+            or p.key != target.persona_key
+            or self.source != target.host_key
+        ):
+            return ""
+        return p.prompt[:4000]
 
     async def can_send(
         self, t: Target, umo: str, group: str, *, verify_login: bool = False
@@ -888,6 +998,13 @@ class HostIdentity:
             if await self.selected(t.adapter, t.bot_account, umo, group) != t:
                 return False
             adapter = self.context.get_platform_inst(t.adapter)
+            if t.platform == "aiocqhttp":
+                # send_by_session has no inbound self_id. A multi-login
+                # connection cannot unambiguously target this account.
+                if onebot_logins(adapter) not in (None, {t.bot_account}):
+                    return False
+                if group and umo.split(":", 2)[-1].rsplit("_", 1)[-1] != group:
+                    return False
             if t.platform in QQ_OFFICIAL:
                 session = umo.split(":", 2)
                 if (
@@ -918,7 +1035,12 @@ class HostIdentity:
             if verify_login and t.platform == "aiocqhttp":
                 async with asyncio.timeout(4):
                     login = await adapter.get_client().get_login_info()
-                return _account(login.get("user_id")) == t.bot_account and self.current(t)
+                return (
+                    _account(login.get("user_id")) == t.bot_account
+                    and onebot_logins(adapter) in (None, {t.bot_account})
+                    and self.context.get_platform_inst(t.adapter) is adapter
+                    and self.current(t)
+                )
             return self.current(t)
         except Exception:
             return False

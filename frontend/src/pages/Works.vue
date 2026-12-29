@@ -87,6 +87,18 @@ const editor = ref<Row>(),
   task = ref<Row>(),
   drawing = ref<Row | undefined>(state.args.draw ? {} : undefined);
 const openId = ref<string>(state.args.id || "");
+let interaction = 0;
+watch([editor, drawing, task, tab, feed, () => batch.selecting], () => {
+  interaction++;
+  if (
+    editor.value ||
+    drawing.value ||
+    task.value ||
+    feed.value !== "local" ||
+    batch.selecting
+  )
+    openId.value = "";
+});
 const pending = useLoad(
   async () => (openId.value ? api(tab.value, { id: openId.value }, true) : {}),
   () => openId.value,
@@ -141,6 +153,8 @@ function upload(e: Event) {
   if (!file) return;
   input.value = "";
   const key = snapshot();
+  const start = interaction;
+  const visit = state.visit;
   action(async () => {
     if (file.size > 12 * 1024 * 1024)
       throw new Error("请选择 12 MB 以内的静态图片。");
@@ -150,7 +164,11 @@ function upload(e: Event) {
     );
     if (key !== snapshot()) throw new Passed();
     if (!y.id) throw new Error(y.message || "图片没有上传成功");
+    if (visit !== state.visit) return;
+    list.load();
+    if (start !== interaction) return;
     const v = await api("works", { id: y.id }, true);
+    if (start !== interaction) return;
     if (!v.items[0]) throw new Error("图片暂不可用，请刷新。");
     editor.value = {
       wall: false,
@@ -159,7 +177,6 @@ function upload(e: Event) {
         title: file.name.replace(/\.\w+$/, "").slice(0, 120) || "新作品",
       },
     };
-    list.load();
   }, "已保存为私有作品");
 }
 const timer = window.setInterval(() => {
@@ -175,7 +192,10 @@ const timer = window.setInterval(() => {
   )
     list.load(false, true);
 }, 12000);
-onBeforeUnmount(() => clearInterval(timer));
+onBeforeUnmount(() => {
+  interaction++;
+  clearInterval(timer);
+});
 </script>
 <template>
   <div class="stack studio-home">
@@ -507,7 +527,10 @@ onBeforeUnmount(() => clearInterval(timer));
   </div>
   <EditWork
     v-if="editor"
-    :key="editor.item?.id || editor.seed?.asset || 'new'"
+    :key="
+      (editor.wall ? 'moment/' : 'asset/') +
+      (editor.item?.id || editor.seed?.asset || editor.seed?.event || 'new')
+    "
     :entry="editor"
     :publisher="data?.publisher"
     @close="editor = undefined"

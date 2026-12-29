@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..domain.core import Problem, Row, digest, normalize, uid, unpack
 from ..domain.decisions import Decision, assess, job_row, prior_progress
 from ..domain.policy import access, address
-from ..services import bindings, platforms
+from ..services import bindings, drawing_quota, platforms
 from ..services.outreach import (
     close_occurrence,
     interrupt_replies,
@@ -14,7 +14,7 @@ from ..services.outreach import (
     transition,
 )
 from ..services.people import relation
-from ..storage.database import DB, changed, need, one, rows, value
+from ..storage.database import DB, changed, one, rows, value
 
 # One worker owns each trace and consumes it only after a successful commit.
 type Trace = list[tuple[str, str, str]]
@@ -55,12 +55,13 @@ def recover(c: DB, now: int) -> None:
     c.execute(
         "UPDATE background_task SET state='unknown',payload='{}',reason='reload',revision=revision+1 WHERE state='running'"
     )
-    c.execute(
-        """UPDATE background_task SET state='cancelled',reason='binding_changed',payload='{}',
-        updated_at=?,revision=revision+1 WHERE state='ready' AND NOT EXISTS
-        (SELECT 1 FROM binding_head h WHERE h.world_id=background_task.world_id AND h.epoch=background_task.epoch)""",
-        (now,),
-    )
+    with drawing_quota.release_cancelled(c):
+        c.execute(
+            """UPDATE background_task SET state='cancelled',reason='binding_changed',payload='{}',
+            updated_at=?,revision=revision+1 WHERE state='ready' AND NOT EXISTS
+            (SELECT 1 FROM binding_head h WHERE h.world_id=background_task.world_id AND h.epoch=background_task.epoch)""",
+            (now,),
+        )
     c.execute(
         "UPDATE draft SET state='unknown',revision=revision+1 WHERE state='publishing'"
     )
@@ -104,6 +105,30 @@ def due(c: DB, now: int) -> list[tuple[str, str]]:
     return [(i["world_id"], i["id"]) for i in items[:32]]
 
 
+def job_route(c: DB, j: Row) -> str | None:
+    """Resolve a live route, keeping replies in the originating group session.
+
+    Args:
+        c: Current database transaction.
+        j: Job with candidate details and its binding epoch.
+
+    Returns:
+        The exact origin for a reply, or the most recent route for other jobs.
+        A removed origin has no fallback.
+    """
+    pin = unpack(j["details"]).get("route_key") if j["kind"] == "group_reply" else None
+    # seen_at has second precision. Multiple isolated members may have spoken
+    # in that second, so the first route need not be the one that called us.
+    for (umo,) in c.execute(
+        """SELECT umo FROM route WHERE world_id=? AND audience_id=? AND epoch=?
+           ORDER BY seen_at DESC,umo""",
+        (j["world_id"], j["audience_id"], j["epoch"]),
+    ):
+        if not pin or digest(umo) == pin:
+            return umo
+    return None
+
+
 def claim(
     c: DB,
     w: str,
@@ -131,6 +156,10 @@ def claim(
         result = preflight
     if not result.allowed:
         _transition(c, j, result, now, trace)
+        return None
+    umo = job_route(c, j)
+    if not umo:
+        _transition(c, j, Decision("binding_changed", action="stop"), now, trace)
         return None
     ctx = access(c, w, j["contact_id"], now)
     if value(
@@ -176,14 +205,9 @@ def claim(
     )
     log(c, w, jid, "eligible", now)
     current = job_row(c, w, jid)
-    route = need(
-        c,
-        "SELECT umo FROM route WHERE world_id=? AND audience_id=? AND epoch=? ORDER BY seen_at DESC,umo LIMIT 1",
-        (w, t["audience_id"], j["epoch"]),
-    )
     current.update(
         target=bindings.audience_target(c, w, j["audience_id"], j["epoch"]),
-        umo=route["umo"],
+        umo=umo,
         group=t["group_id"] or "",
         ctx=ctx,
         event=event,
@@ -304,6 +328,11 @@ def reserve(
             ),
         )
     )
+    if leased["group"] and not unpack(leased["details"]).get("route_key"):
+        c.execute(
+            "UPDATE candidate SET details=json_set(details,'$.route_key',?) WHERE world_id=? AND job_id=?",
+            (digest(leased["umo"]), w, jid),
+        )
     c.execute("INSERT INTO outbox VALUES(?,?,'intent',?,NULL)", (w, jid, now))
     c.execute(
         "INSERT INTO submission VALUES(?,?,?,?,?,?,NULL,NULL)",
@@ -321,9 +350,29 @@ def reserve(
 
 
 def finish(
-    c: DB, w: str, jid: str, phase: str, now: int, *, trace: Trace | None = None
+    c: DB,
+    w: str,
+    jid: str,
+    phase: str,
+    now: int,
+    *,
+    trace: Trace | None = None,
+    submitted_text: str = "",
 ) -> None:
-    """Seal one intent. Unknown results remain charged against frequency, and never retry."""
+    """Seal one intent. Unknown results count toward limits and never retry.
+
+    Args:
+        c: Writer transaction.
+        w: Owning role.
+        jid: Outbound job.
+        phase: Observed transport outcome.
+        now: Local timestamp of completion.
+        trace: Optional transition log.
+        submitted_text: Only acknowledged segments, even in a partial delivery.
+
+    Raises:
+        Problem: The outcome is not a terminal transport state.
+    """
     if phase not in ("submitted", "confirmed", "unknown", "failed", "blocked"):
         raise Problem("无效的投递结果。")
     if not c.execute(
@@ -351,6 +400,16 @@ def finish(
             "UPDATE contact SET last_out=? WHERE world_id=? AND id=?",
             (now, w, j["contact_id"]),
         )
+        if submitted_text:
+            try:
+                ctx = access(c, w, j["contact_id"], now)
+            except Problem:
+                ctx = None
+            if ctx and ctx.allows("record") and ctx.allows("reference"):
+                c.execute(
+                    "UPDATE candidate SET details=json_set(details,'$.sent_text',?) WHERE world_id=? AND job_id=?",
+                    (submitted_text[:5000], w, jid),
+                )
         if j["event_id"] and phase != "unknown":
             c.execute(
                 """INSERT INTO audience_progress VALUES(?,?,?,?,?) ON CONFLICT(world_id,audience_id,event_id)

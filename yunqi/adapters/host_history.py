@@ -16,6 +16,10 @@ from ..domain.core import Row, digest, speaker_identity
 if TYPE_CHECKING:
     from astrbot.core.db.po import ConversationRevision
 
+    from ..storage.database import DB, Database
+
+RECENT_WITHDRAWALS = 2048
+
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
@@ -67,6 +71,62 @@ class HostHistory:
 
     def __init__(self, context: Any) -> None:
         self.context = context
+        self._recalls: dict[str, int] = {}
+
+    async def load_recalls(self, db: Database) -> tuple[str, ...]:
+        """Restore withdrawal timestamps before accepting any native history.
+
+        Args:
+            db: The installation database, including revocations preserved on restore.
+
+        Returns:
+            Recent message fingerprints, oldest first, to reject withdrawn quotes.
+        """
+
+        def read(c: DB):
+            # One timestamp per conversation, independent of message volume.
+            # Native conversations may still be selected after long inactivity.
+            cutoffs = {
+                row["subject"]: row["at"]
+                for row in c.execute(
+                    "SELECT subject,at FROM revocation WHERE action='history'"
+                )
+            }
+            sources = [
+                row["subject"]
+                for row in c.execute(
+                    "SELECT subject FROM revocation WHERE action='message' ORDER BY at DESC,rowid DESC LIMIT ?",
+                    (RECENT_WITHDRAWALS,),
+                )
+            ]
+            return cutoffs, tuple(reversed(sources))
+
+        self._recalls, sources = await db.read(read)
+        return sources
+
+    def note_recall(
+        self, umo: str, at: int, group_route: tuple[str, ...] = ()
+    ) -> tuple[str, ...]:
+        """Fence the native conversation and all isolated views of the group.
+
+        Args:
+            umo: Original AstrBot conversation.
+            at: Local time when the notice reached Yunqi.
+            group_route: Verified login and group, if present.
+
+        Returns:
+            Opaque keys for durable withdrawal records. No message content is retained.
+        """
+        keys = (digest("history", umo),)
+        if group_route:
+            keys += (digest("history", *group_route),)
+        for key in keys:
+            self._recalls[key] = max(at, self._recalls.get(key, 0))
+        return keys
+
+    def group_cutoff(self, adapter: str, account: str, group: str) -> int:
+        """Return the last verified withdrawal for this exact group and login."""
+        return self._recalls.get(digest("history", adapter, account, group), 0)
 
     async def proactive_destination(
         self, umo: str, persona: str
@@ -250,7 +310,13 @@ class HostHistory:
         ][-12:]
 
     async def recent(
-        self, umo: str, persona: str, *, limit: int = 8, allow_unassigned: bool = False
+        self,
+        umo: str,
+        persona: str,
+        *,
+        limit: int = 8,
+        allow_unassigned: bool = False,
+        after: int = 0,
     ) -> list[tuple[str, str]]:
         """Read a bounded, selected native dialogue tail for a single outreach generation."""
         if not umo or not persona or limit <= 0:
@@ -261,7 +327,8 @@ class HostHistory:
                 cid = await manager.get_curr_conversation_id(umo)
                 if not cid:
                     return []
-                snapshot = await self.context.get_db().conversation_store.read(cid)
+                store = self.context.get_db().conversation_store
+                snapshot = await store.read(cid)
                 if (
                     not snapshot
                     or snapshot.conversation.umo != umo
@@ -277,12 +344,41 @@ class HostHistory:
                     and not allow_unassigned
                 ):
                     return []
+                # Projected entries have neither platform IDs nor timestamps.
+                # Only after a recall, intersect them with verifiably newer
+                # native events. Unattributed rebases and old branches stay out.
+                key = digest("history", umo)
+                cutoff = max(after, self._recalls.get(key, 0))
+                newer: set[str] | None = None
+                if cutoff:
+                    events = await store.events(
+                        cid,
+                        event_type="message.appended",
+                        descending=True,
+                        limit=24,
+                        max_bytes=128 * 1024,
+                    )
+                    if (
+                        await manager.get_curr_conversation_id(umo) != cid
+                        or self._recalls.get(key, 0) > cutoff
+                    ):
+                        return []
+                    newer = set()
+                    for event in events:
+                        stamp = event.created_at
+                        if not stamp:
+                            continue
+                        if not stamp.tzinfo:
+                            stamp = stamp.replace(tzinfo=UTC)
+                        if int(stamp.timestamp()) > cutoff:
+                            newer.add(event.event_id)
             result: list[tuple[str, str]] = []
             remaining = 1400
             for entry in reversed(snapshot.entries[-24:]):
                 message = entry.get("message", {})
                 if (
-                    entry.get("status", "completed") != "completed"
+                    (newer is not None and entry.get("id") not in newer)
+                    or entry.get("status", "completed") != "completed"
                     or message.get("_no_save")
                     or message.get("tool_calls")
                 ):
