@@ -1,4 +1,4 @@
-"""SnowLuma's documented OneBot extension for a single image-and-text post."""
+"""SnowLuma OneBot actions for publishing, browsing and interacting with Qzone."""
 
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def _items(v: Any, limit: int) -> list[Row]:
 
 
 async def timeline(
-    client: Any, account: str, scope: str, qq: str = "", page: int = 1
+    client: Any, account: str, scope: str, qq: str = "", page: int = 1, cursor: str = ""
 ) -> Row:
     """Read one bounded page, discarding feed HTML and unsupported applications."""
     friends = scope == "friends"
@@ -135,8 +135,13 @@ async def timeline(
     if not re.fullmatch(r"[1-9][0-9]{4,11}", owner):
         raise Problem("请输入有效的 QQ 号。")
     if friends:
+        if page > 1 and not cursor:
+            raise Problem("好友动态翻页位置已失效，请刷新首页。")
         raw = await client.call_action(
-            "get_qzone_feeds", self_id=account, page_num=page, count=10
+            "get_qzone_feeds",
+            self_id=account,
+            count=10,
+            **({"cursor": cursor} if page > 1 else {"page_num": 1}),
         )
     else:
         raw = await client.call_action(
@@ -150,14 +155,22 @@ async def timeline(
     if not isinstance(raw, dict) or not isinstance(raw.get(key), list):
         raise Problem("未能读取动态，请检查 SnowLuma 接口及访问权限。")
     posts = []
+    seen = set()
     for r in _items(raw[key], 10):
         tid = _text(r.get("tid"))
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tid):
             continue
         if friends:
             owner = str(_number(r.get("uin")))
-            if r.get("appid") != 311 or owner in ("0", account):
+            if (
+                r.get("appid") != 311
+                or owner == account
+                or not re.fullmatch(r"[1-9][0-9]{4,11}", owner)
+            ):
                 continue
+        if (owner, tid) in seen:
+            continue
+        seen.add((owner, tid))
         images = (
             [
                 u
@@ -180,27 +193,68 @@ async def timeline(
                 "name": _text(r.get("nickname"), 80)
                 or ("我" if owner == account else owner),
                 "time": _number(r.get("time")),
-                "text": _text(r.get("content")),
+                "text": _text(r.get("content"), 10000),
+                "complete": not friends or r.get("content_complete") is True,
+                "likes": r["like_count"]
+                if type(r.get("like_count")) is int and r["like_count"] >= 0
+                else None,
                 "comments": _number(count) if type(count) is int else None,
                 "private": bool(r.get("is_private")),
                 "images": images,
             }
         )
+    continuation = raw.get("next_cursor")
+    if (
+        not friends
+        or not raw.get("has_more")
+        or not isinstance(continuation, str)
+        or len(continuation) > 8192
+        or continuation == cursor
+    ):
+        continuation = ""
     return {
         "items": posts,
-        "more": bool(raw.get("has_more"))
-        if friends
-        else _number(raw.get("total")) > page * 10,
+        "cursor": continuation,
+        "more": bool(continuation) if friends else _number(raw.get("total")) > page * 10,
     }
 
 
-def _comment(row: Row) -> Row:
+_MENTION = re.compile(
+    r"@\{uin:([1-9][0-9]{4,11}),nick:([^}\r\n]{0,256}?)(?:,who:\d+)?(?:,auto:(\d+))?\}"
+)
+
+
+def _comment(row: Row, *, nested: bool = False) -> Row:
+    # Mobile QQ inserts an optional who field. SnowLuma escapes delimiters in names.
+    content = _text(row.get("content"), 1200)
+    addressed = ""
+    recipient = ""
+
+    def render(match: re.Match[str]) -> str:
+        nonlocal addressed, recipient
+        label = (
+            match[2]
+            .replace("%2C", ",")
+            .replace("%2c", ",")
+            .replace("%7D", "}")
+            .replace("%7d", "}")
+            .replace("%25", "%")
+            .strip()[:80]
+        )
+        if nested and match.start() == 0 and match[3] == "1":
+            addressed, recipient = match[1], label or match[1]
+            return ""
+        return "@" + (label or "空间用户")
+
+    text = _MENTION.sub(render, content)
     return {
         "id": _text(row.get("comment_id"), 128),
         "author": str(_number(row.get("uin"))),
         "name": _text(row.get("name"), 80),
         "time": _number(row.get("time")),
-        "text": _text(row.get("content"), 800),
+        "text": _text(text, 800),
+        "reply_to": addressed,
+        "reply_name": recipient,
     }
 
 
@@ -217,6 +271,7 @@ async def detail(client: Any, account: str, owner: str, tid: str, page: int = 1)
     if (
         not isinstance(raw, dict)
         or raw.get("tid") != tid
+        or ("uin" in raw and str(raw["uin"]) != owner)
         or not isinstance(raw.get("comments"), list)
     ):
         raise Problem("未能读取这条动态的评论。")
@@ -224,17 +279,42 @@ async def detail(client: Any, account: str, owner: str, tid: str, page: int = 1)
     for row in _items(raw["comments"], 20):
         parent = _comment(row)
         parent["replies"] = [
-            _comment(r)
+            _comment(r, nested=True)
             for r in _items(row.get("replies"), 20)
             if r.get("parent_comment_id") == parent["id"]
             and str(r.get("parent_comment_uin")) == parent["author"]
         ]
         comments.append(parent)
     return {
-        "text": _text(raw.get("content")),
+        "text": _text(raw.get("content"), 10000),
+        "total": _number(raw["comment_num"])
+        if type(raw.get("comment_num")) is int
+        else None,
         "items": comments,
-        "more": len(comments) == 20 and _number(raw.get("comment_num")) > page * 20,
+        "more": _number(raw.get("comment_num")) > page * 20,
     }
+
+
+async def like(client: Any, account: str, post: Row, enabled: bool) -> bool:
+    """Send one routed reaction to the original post.
+
+    Args:
+        client: Verified SnowLuma client.
+        account: Acting QQ account.
+        post: Original owner, identifier and publication time.
+        enabled: Whether to like or withdraw the reaction.
+
+    Returns:
+        Whether the action acknowledged with its documented null payload.
+    """
+    result = await client.call_action(
+        "like_qzone" if enabled else "unlike_qzone",
+        self_id=account,
+        target_uin=int(post["owner"]),
+        tid=post["tid"],
+        abstime=post["time"],
+    )
+    return result is None
 
 
 async def comment(
@@ -252,9 +332,14 @@ async def comment(
         "target_uin": int(post["owner"]),
         "content": text,
     }
-    if parent:
+    if reply is not None and (not parent or not reply.get("name")):
+        raise Problem("无法确认被回复人，已取消本次回复。")
+    if parent is not None:
+        if not parent.get("id") or parent.get("author") in ("0", "", None):
+            raise Problem("原评论已失效，已取消本次回复。")
         params.update(comment_id=parent["id"], comment_uin=int(parent["author"]))
-        if reply:
-            params.update(reply_uin=int(reply["author"]), reply_name=reply["name"])
+        recipient = reply or parent
+        if recipient["name"]:
+            params.update(reply_uin=int(recipient["author"]), reply_name=recipient["name"])
     res = await client.call_action("comment_qzone", **params)
     return isinstance(res, dict) and bool(_text(res.get("comment_id")))

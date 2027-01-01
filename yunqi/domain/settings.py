@@ -560,6 +560,7 @@ class CreativePolicy(CreativeIntent):
     )
     space_interval: int = Field(30, ge=5, le=1440)
     space_reply_mode: Literal["off", "model", "probability"] = "off"
+    space_actions: Literal["comment", "like", "either"] = "comment"
     space_reply_probability: Count = 30
     space_reply_daily: int = Field(5, ge=1, le=50)
 

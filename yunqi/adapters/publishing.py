@@ -109,9 +109,15 @@ class Publisher:
                         True,
                         "public_wall" in cfg.features,
                         scope["pause_until"],
+                        cfg.creative.space_watch,
                     )
                 except Problem:
-                    flags[adapter] = (False, False, scope["pause_until"])
+                    flags[adapter] = (
+                        False,
+                        False,
+                        scope["pause_until"],
+                        cfg.creative.space_watch,
+                    )
             return routes, flags
 
         routes, flags = await self.db.read(inspect)
@@ -132,9 +138,11 @@ class Publisher:
                 "key": target.key,
                 "target": "qzone",
                 "adapter": target.adapter,
+                "qq": target.bot_account,
                 "permitted": flags[target.adapter][0],
                 "enabled": flags[target.adapter][1],
                 "pause_until": flags[target.adapter][2],
+                "watch": flags[target.adapter][3],
                 "title": f"{target.adapter} · {target.bot_account}",
                 "nickname": info[2],
                 "version": info[1],

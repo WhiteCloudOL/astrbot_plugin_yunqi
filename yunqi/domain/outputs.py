@@ -89,6 +89,17 @@ class Message(Form):
         return text
 
 
+class SpaceResponse(Message):
+    like: bool = False
+
+    @model_validator(mode="after")
+    def exclusive(self):
+        """Keep silent reactions separate from visible comments."""
+        if self.like and self.text:
+            raise ValueError("Choose a single Space action")
+        return self
+
+
 class Interest(Form):
     """A new interest must be grounded in the character, never in audience data."""
 
@@ -334,7 +345,7 @@ SCHEMAS = {
     "vision": Vision,
     "image_brief": Brief,
     "moment": Message,
-    "space_comment": Message,
+    "space_comment": SpaceResponse,
     "diary": Diary,
     "voice": Voice,
     "memory_followup": Message,

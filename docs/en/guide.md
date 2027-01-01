@@ -256,7 +256,13 @@ Timed posts and polling start off. Each enabled day reserves one slot in the rol
 
 Timed posts retry confirmed failures within the scheduled window. An activity post created while the publishing account is offline stays in **创作空间** for manual scheduling. If a submission has no receipt, check the platform before sending it again.
 
-Reading can continue with publishing off. Comments require publishing to be enabled. Model-assisted interaction sends relevant public text to the provider. Comments and replies share a default cap of five per role per day. See [QQ Space details](../zh/space.md).
+Select **好友动态** for the friends feed or **指定 QQ** to visit a specific account. Click the author to visit their Space, a picture to enlarge it, the thumb to like or undo, or the speech bubble to read and reply to comments. The arrow copies a link. The highlighted thumb reflects confirmations received by Yunqi in the last 30 days. Changes in other clients may differ.
+
+Browsing works with publishing off. Enable publishing on the selected platform for manual actions. Manual interactions use no model calls. If confirmation is missing, check QQ Space before trying again.
+
+Automatic interactions are off by default. Under **互动设置 → 互动方式**, select comments and replies, likes only, or either a like or a comment. Each automatic decision uses the relevant text and discussion. Automatic actions share a default cap of five per role per day. See [QQ Space details](../zh/space.md).
+
+Yunqi comments directly on new posts from friends or selected accounts. When someone comments on your post or replies to your comment, Yunqi addresses that person in the original thread. A stale reply is skipped without creating a new top-level comment.
 
 ## Upgrading
 

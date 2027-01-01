@@ -71,8 +71,13 @@ export const creativeTargets: Record<"drawing" | "space", Item[]> = {
       ["space-watch", "指定 QQ 的空间", "关注账号 读取名单"],
       ["space-interval", "读取间隔", "轮询 分钟"],
       ["space-reply", "自主互动", "只读 模型判断 评论 回复"],
+      ["space-like", "互动方式", "好友动态 指定 QQ 自动点赞 只点赞 评论回复"],
       ["space-reply-chance", "互动概率", "触发回复"],
-      ["space-reply-daily", "每天最多评论与回复", "空间互动上限 限次"],
+      [
+        "space-reply-daily",
+        "每日自主互动上限",
+        "空间互动上限 限次 点赞 评论 回复",
+      ],
     ]),
   ],
 };

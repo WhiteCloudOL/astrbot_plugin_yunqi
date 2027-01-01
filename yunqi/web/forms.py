@@ -365,12 +365,42 @@ class SpaceRead(Form):
     qq: str = Field("", pattern=r"^(?:[1-9][0-9]{4,11})?$")
     tid: str = Field("", pattern=r"^[a-zA-Z0-9_-]{0,128}$")
     page: int = Field(1, ge=1, le=50)
+    cursor: str = Field("", max_length=8192)
+
+
+class SpaceInteract(Form):
+    account: str = Field(pattern=r"^[0-9a-f]{64}$")
+    qq: str = Field(pattern=r"^[1-9][0-9]{4,11}$")
+    tid: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    action: Literal["like", "unlike", "comment", "reply"]
+    at: int = Field(0, ge=0, lt=10**13)
+    text: str = Field("", max_length=500)
+    page: int = Field(1, ge=1, le=50)
+    parent_id: str = Field("", max_length=128)
+    parent_author: str = Field("", pattern=r"^(?:[1-9][0-9]{4,11})?$")
+    reply_id: str = Field("", max_length=128)
+    reply_author: str = Field("", pattern=r"^(?:[1-9][0-9]{4,11})?$")
+
+    @model_validator(mode="after")
+    def target(self):
+        """Require complete reply identifiers and disallow implicit fallbacks."""
+        if bool(self.text) != (self.action in ("comment", "reply")):
+            raise ValueError("请检查评论内容。")
+        if (
+            bool(self.parent_id) != bool(self.parent_author)
+            or bool(self.reply_id) != bool(self.reply_author)
+            or bool(self.parent_id) != (self.action == "reply")
+            or (self.reply_id and not self.parent_id)
+        ):
+            raise ValueError("请重新选择要回复的评论。")
+        return self
 
 
 SCHEMAS: dict[str, type[Form]] = {
     "platforms": Form,
     "platforms_save": PlatformSave,
     "space_read": SpaceRead,
+    "space_interact": SpaceInteract,
     "output": output_settings.Selection,
     "output_save": output_settings.Change,
     "output_audition": output_settings.Audition,

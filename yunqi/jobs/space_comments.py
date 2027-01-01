@@ -7,7 +7,7 @@ from secrets import randbelow
 from astrbot.api import logger
 
 from ..adapters import qzone
-from ..domain.core import Problem, clock, day_bounds, digest
+from ..domain.core import Problem, Row, clock, day_bounds, digest
 from ..services import media
 from ..services.bindings import binding
 from ..services.prompts import public_voice
@@ -99,6 +99,44 @@ async def poll(rt) -> None:
         )
 
 
+def _incoming(root: Row, account: str, own: bool) -> tuple[Row, Row | None] | None:
+    """Find the newest direct turn and the account's preceding words in this thread."""
+    if not root["id"] or root["author"] == "0":
+        return None
+    mine = root["author"] == account
+    previous = max(
+        (x for x in root["replies"] if x["author"] == account),
+        key=lambda x: x["time"],
+        default=root if mine else None,
+    )
+    # An explicit nested recipient overrides the root author. Do not take part
+    # in a side conversation just because it is under our own comment.
+    incoming = max(
+        (
+            x
+            for x in root["replies"]
+            if x["author"] not in (account, "0")
+            and (
+                x["reply_to"] == account
+                or (mine and not x["reply_to"] and not x["text"].startswith("@"))
+            )
+        ),
+        key=lambda x: x["time"],
+        default=None,
+    )
+    if incoming and previous:
+        if (
+            not incoming["id"]
+            or not incoming["name"]
+            or (previous is not root and previous["time"] >= incoming["time"])
+        ):
+            return None
+        return incoming, previous
+    if own and not previous and not root["text"].startswith("@"):
+        return root, None
+    return None
+
+
 async def _scan(rt, w, epoch, p, since, stats):
     target, client = await rt.publisher.connect(w, epoch, p.space_account)
     account = target.bot_account
@@ -133,7 +171,7 @@ async def _scan(rt, w, epoch, p, since, stats):
             post["text"] = detail["text"] or post["text"]
             comments = detail["items"]
             stats["comments"] += sum(1 + len(r["replies"]) for r in comments)
-            if not post["text"] or media.SENSITIVE.search(post["text"]):
+            if media.SENSITIVE.search(post["text"]):
                 continue
             post["discussion"] = [
                 r["text"][:90]
@@ -142,25 +180,34 @@ async def _scan(rt, w, epoch, p, since, stats):
                 and r["author"] != account
                 and not media.SENSITIVE.search(r["text"])
             ][:3]
-            if not own and not any(r["author"] == account for r in comments):
-                candidates.append((post["time"], post, None, None))
+            if (
+                not own
+                and post["text"]
+                and not any(
+                    r["author"] == account
+                    or any(
+                        x["author"] == account or x["reply_to"] == account
+                        for x in r["replies"]
+                    )
+                    for r in comments
+                )
+            ):
+                candidates.append((post["time"], post, None, None, None))
+            if p.space_actions == "like":
+                continue
             for root in comments:
-                if not root["id"] or root["author"] == "0":
-                    continue
-                if (
-                    own
-                    and root["author"] != account
-                    and not any(r["author"] == account for r in root["replies"])
-                ):
-                    candidates.append((root["time"], post, root, None))
-                if root["author"] == account and root["replies"]:
-                    reply = max(root["replies"], key=lambda x: x["time"])
-                    if (
-                        reply["author"] not in (account, "0")
-                        and reply["id"]
-                        and reply["name"]
-                    ):
-                        candidates.append((reply["time"], post, root, reply))
+                turn = _incoming(root, account, own)
+                if turn:
+                    incoming, previous = turn
+                    candidates.append(
+                        (
+                            incoming["time"],
+                            post,
+                            root,
+                            None if incoming is root else incoming,
+                            previous,
+                        )
+                    )
     if p.space_reply_mode == "off" or rt.guard() or rt.model_guard():
         return
 
@@ -207,7 +254,9 @@ async def _scan(rt, w, epoch, p, since, stats):
     )
     calls = 0
     interacted = set()
-    for at, post, parent, reply in sorted(candidates, key=lambda x: x[0], reverse=True):
+    for at, post, parent, reply, previous in sorted(
+        candidates, key=lambda x: x[0], reverse=True
+    ):
         if (
             calls >= 3
             or at <= since
@@ -247,12 +296,18 @@ async def _scan(rt, w, epoch, p, since, stats):
         calls += 1
         thread = {
             "mode": "自主判断" if p.space_reply_mode == "model" else "概率抽中",
+            "allow_like": p.space_actions != "comment"
+            and not parent
+            and post["owner"] != account,
+            "allow_comment": p.space_actions != "like",
             "post": post["text"][:600],
             "author": "自己" if post["owner"] == account else "对方",
-            "target": "回复对方评论" if latest else "评论好友动态",
+            "target": "回复对方评论"
+            if latest
+            else ("仅考虑点赞" if p.space_actions == "like" else "回应好友动态"),
             "discussion": post["discussion"] if not latest else [],
-            "my_comment": parent["text"][:160]
-            if reply and not media.SENSITIVE.search(parent["text"])
+            "my_comment": previous["text"][:160]
+            if previous and not media.SENSITIVE.search(previous["text"])
             else "",
             "comment": latest["text"][:240] if latest else "",
         }
@@ -266,19 +321,45 @@ async def _scan(rt, w, epoch, p, since, stats):
                 check=check,
             )
             text = out["text"].strip()
+            like = thread["allow_like"] and out.get("like") is True and not text
             if (
-                not text
+                (not like and (not text or not thread["allow_comment"]))
                 or len(text) > 180
                 or media.SENSITIVE.search(text)
                 or re.search(r"@|\[CQ:|<at|https?://", text, re.I)
             ):
                 continue
+            if parent:
+                # Check again after generation. Never turn a stale reply into a post comment.
+                async with asyncio.timeout(10):
+                    fresh = await qzone.detail(client, account, post["owner"], post["tid"])
+                root = next(
+                    (
+                        r
+                        for r in fresh["items"]
+                        if r["id"] == parent["id"] and r["author"] == parent["author"]
+                    ),
+                    None,
+                )
+                turn = _incoming(root, account, post["owner"] == account) if root else None
+                if (
+                    not turn
+                    or turn[0] != latest
+                    or (fresh["text"] and fresh["text"] != post["text"])
+                ):
+                    continue
             current, verified = await rt.publisher.connect(w, epoch, p.space_account)
             if current != target or verified is not client:
                 return
 
-            def commit(c: DB, token=token):
+            like_key = digest("space_like", account, post["owner"], post["tid"])
+
+            def commit(c: DB, token=token, like=like, like_key=like_key):
                 check(c)
+                if like and value(
+                    c, "SELECT 1 FROM space_interaction WHERE token=?", (like_key,)
+                ):
+                    return False
                 return c.execute(
                     "UPDATE space_interaction SET state='sending',at=? WHERE token=? AND state='seen'",
                     (clock(), token),
@@ -290,18 +371,32 @@ async def _scan(rt, w, epoch, p, since, stats):
             interacted.add((post["owner"], post["tid"]))
             try:
                 async with asyncio.timeout(15):
-                    confirmed = await qzone.comment(
-                        client, account, post, text, parent, reply
+                    confirmed = (
+                        await qzone.like(client, account, post, True)
+                        if like
+                        else await qzone.comment(client, account, post, text, parent, reply)
                     )
             finally:
-                await rt.db.write(
-                    lambda c, confirmed=confirmed, token=token: (
-                        c.execute(
-                            "UPDATE space_interaction SET state=? WHERE token=?",
-                            ("submitted" if confirmed else "unknown", token),
-                        ).rowcount
+
+                def finish(
+                    c: DB, confirmed=confirmed, token=token, like=like, like_key=like_key
+                ):
+                    c.execute(
+                        "UPDATE space_interaction SET state=? WHERE token=?",
+                        ("submitted" if confirmed else "unknown", token),
                     )
-                )
+                    if like:
+                        c.execute(
+                            "INSERT OR IGNORE INTO space_interaction VALUES(?,?,?,?)",
+                            (
+                                like_key,
+                                w,
+                                clock(),
+                                "liked" if confirmed else "like_unknown",
+                            ),
+                        )
+
+                await rt.db.write(finish)
             if not confirmed:
                 stats["status"] = "partial"
         except Exception as exc:

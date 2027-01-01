@@ -22,6 +22,7 @@ from yunqi.jobs import background, space_comments
 from yunqi.services import bindings, creative, life, media, people, space
 from yunqi.services.clean_output import ModelFailure
 from yunqi.storage.database import Database, migrate, one, value
+from yunqi.web import control, forms
 
 
 class Peer:
@@ -269,6 +270,7 @@ class SpacePeer(Peer):
     def __init__(self):
         super().__init__(Target("source", "aiocqhttp", "instance", "10001", "stable", "云"))
         self.comments = []
+        self.reactions = []
         self.batch = ""
         self.at = clock()
         self.generated = []
@@ -343,6 +345,9 @@ class SpacePeer(Peer):
         if action == "comment_qzone":
             self.comments.append(params)
             return {"comment_id": "0"}
+        if action in ("like_qzone", "unlike_qzone"):
+            self.reactions.append((action, params))
+            return None
         return await super().call_action(action, **params)
 
     def setup(self, c):
@@ -393,6 +398,194 @@ class SpacePeer(Peer):
             session=self.session,
             wake=asyncio.Event(),
         )
+
+
+@pytest.mark.asyncio
+async def test_feed_interaction_routes_and_preserves_thread(tmp_path):
+    """Switch sources without moving likes or replies to a different login or post."""
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        w = await db.write(peer.setup)
+        epoch = await db.read(lambda c: bindings.binding(c, w)["epoch"])
+
+        async def call(op="space_interact", **params):
+            return await control.call(
+                rt,
+                op,
+                forms.Envelope(
+                    world=w, epoch=epoch, params={"account": peer.target.key, **params}
+                ),
+            )
+
+        post = (await call("space_read", scope="friends"))["items"][0]
+        target = dict(qq=post["owner"], tid=post["tid"], at=post["time"])
+        assert not post["liked"]
+        await call(action="like", **target)
+        await call(action="like", **target)
+        assert (await call("space_read", scope="qq", qq="10002"))["items"][0]["liked"]
+        await call(action="unlike", **target)
+        assert [x[0] for x in peer.reactions] == ["like_qzone", "unlike_qzone"]
+        assert peer.reactions[0][1] == {
+            "self_id": "10001",
+            "target_uin": 10002,
+            "tid": "other",
+            "abstime": peer.at,
+        }
+        await call(action="comment", text="真好看", **target)
+        with pytest.raises(Problem, match="刚刚"):
+            await call(action="comment", text="真好看", **target)
+        thread = dict(
+            action="reply",
+            qq="10001",
+            tid="own",
+            text="早呀",
+            parent_id="0",
+            parent_author="10001",
+        )
+        with pytest.raises(Problem, match="评论已变化"):
+            await call(**thread, reply_id="1", reply_author="10004")
+        await call(**thread, reply_id="1", reply_author="10003")
+        assert peer.comments == [
+            {"self_id": "10001", "target_uin": 10002, "tid": "other", "content": "真好看"},
+            {
+                "self_id": "10001",
+                "target_uin": 10001,
+                "tid": "own",
+                "content": "早呀",
+                "comment_id": "0",
+                "comment_uin": 10001,
+                "reply_uin": 10003,
+                "reply_name": "小满",
+            },
+        ]
+        rt.guard = lambda: True
+        with pytest.raises(Problem, match="暂停"):
+            await call(action="like", **target)
+        assert len(peer.reactions) == 2 and not peer.generated
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_manual_uncertain_comment_blocks_duplicate_and_background_reply(tmp_path):
+    """An unconfirmed manual action cannot be repeated by either writer."""
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        w = await db.write(peer.setup)
+        epoch = await db.read(lambda c: bindings.binding(c, w)["epoch"])
+        await space_comments.poll(rt)
+        send = peer.call_action
+
+        async def missing_ack(name, **params):
+            result = await send(name, **params)
+            if name == "comment_qzone" and params["tid"] == "other":
+                raise TimeoutError
+            return result
+
+        peer.call_action = missing_ack
+        selection = forms.Envelope(
+            world=w,
+            epoch=epoch,
+            params=dict(
+                action="comment",
+                account=peer.target.key,
+                qq="10002",
+                tid="other",
+                text="好天气！",
+            ),
+        )
+        for message in ("未收到空间确认", "刚刚已提交"):
+            with pytest.raises(Problem, match=message):
+                await control.call(rt, "space_interact", selection)
+        await db.write(
+            lambda c: (
+                c.execute(
+                    "UPDATE space_scan SET next_at=0,since=?", (peer.at - 10,)
+                ).rowcount
+            )
+        )
+        await space_comments.poll(rt)
+        assert [x["tid"] for x in peer.comments] == ["other", "own"]
+        assert len(peer.generated) == 1
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_friend_cursor_never_restarts_on_page_two():
+    """Use the opaque continuation even if no supported posts survived page one."""
+    from yunqi.adapters import qzone
+
+    async def feeds(action, **params):
+        assert action == "get_qzone_feeds" and params["self_id"] == "10001"
+        if "cursor" not in params:
+            assert params["page_num"] == 1
+            return {"feeds": [], "has_more": True, "next_cursor": "after/+==&"}
+        assert "page_num" not in params and params["cursor"] == "after/+==&"
+        item = {
+            "uin": 10003,
+            "tid": "a1",
+            "appid": 311,
+            "like_count": 6,
+            "content_complete": False,
+        }
+        return {"feeds": [item, item], "has_more": True, "next_cursor": "after/+==&"}
+
+    client = SimpleNamespace(call_action=feeds)
+    first = await qzone.timeline(client, "10001", "friends")
+    assert first["more"]
+    second = await qzone.timeline(
+        client, "10001", "friends", page=2, cursor=first["cursor"]
+    )
+    assert not second["more"] and len(second["items"]) == 1
+    assert second["items"][0]["likes"] == 6 and not second["items"][0]["complete"]
+
+
+@pytest.mark.asyncio
+async def test_space_like_opt_in_is_exclusive_and_budgeted(tmp_path):
+    """Only a permitted post can use a silent reaction, once across all sources."""
+    from yunqi.domain.outputs import parse
+
+    async def choose(*args, **kwargs):
+        if peer.batch == "silent":
+            return {"text": "This reply must not be sent."}
+        return parse("space_comment", '{"text":"","like":true}', {})
+
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        peer = SpacePeer()
+        rt = peer.runtime(db)
+        rt.providers = SimpleNamespace(run=choose)
+        await db.write(peer.setup)
+        await space_comments.poll(rt)
+        with pytest.raises(Problem):
+            parse("space_comment", '{"text":"ambiguous","like":true}', {})
+        for batch in ("off", "silent", "on", "again"):
+            peer.batch = batch
+
+            def ready(c, batch=batch):
+                c.execute("UPDATE space_scan SET next_at=0,since=?", (peer.at - 10,))
+                c.execute(
+                    """UPDATE world_settings SET settings=json_set(settings,
+                  '$.creative.space_reply_daily',1,'$.creative.space_actions',?)""",
+                    ({"off": "comment", "silent": "like"}.get(batch, "either"),),
+                )
+
+            await db.write(ready)
+            await space_comments.poll(rt)
+        assert not peer.comments
+        assert [(op, params["tid"]) for op, params in peer.reactions] == [
+            ("like_qzone", "otheron")
+        ]
+    finally:
+        await db.close()
 
 
 def test_space_schedule_and_scan_follow_selected_platform(tmp_path):
@@ -733,6 +926,119 @@ async def test_space_poll_survives_cancelled_ack_without_repeating_reply(
             )
             == 1
         )
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["root", "followup", "side", "removed", "friend"])
+async def test_space_auto_reply_addresses_the_original_speaker(tmp_path, scenario):
+    """Keep reply recipients distinct from the post owner and the root author."""
+    from yunqi.adapters import qzone
+
+    peer = SpacePeer()
+    peer.at -= 2
+    base = peer.call_action
+    root = {
+        "uin": 10002,
+        "name": "团子",
+        "comment_id": "0",
+        "time": peer.at,
+        "content": "成品好漂亮",
+        "replies": [],
+    }
+    if scenario in ("side", "friend"):
+        root.update(uin=10001, name="自己", time=peer.at - 70)
+    if scenario == "followup":
+        root["replies"].append(
+            {
+                "uin": 10001,
+                "name": "自己",
+                "comment_id": "1",
+                "time": peer.at - 5,
+                "content": "@{uin:10002,nick:团子,auto:1} 我用的青白釉",
+                "parent_comment_id": "0",
+                "parent_comment_uin": 10002,
+            }
+        )
+    if scenario in ("side", "friend", "followup"):
+        root["replies"].append(
+            {
+                "uin": 10003,
+                "name": "小满",
+                "comment_id": "2",
+                "time": peer.at,
+                "content": "@{uin:10001,nick:小栀%2C呀,who:1,auto:1}哪里能买到？"
+                if scenario != "side"
+                else "@{uin:10004,nick:阿澈,who:1,auto:1}下午找你",
+                "parent_comment_id": "0",
+                "parent_comment_uin": root["uin"],
+            }
+        )
+    if scenario == "followup":
+        root["replies"].append(
+            {
+                "uin": 10004,
+                "name": "阿澈",
+                "comment_id": "3",
+                "time": peer.at + 1,
+                "content": "@{uin:10003,nick:小满,auto:1}我刚下单了",
+                "parent_comment_id": "0",
+                "parent_comment_uin": 10002,
+            }
+        )
+    tid = "other" if scenario == "friend" else "own"
+
+    async def route(action, **params):
+        if action == "get_qzone_msg_detail":
+            visible = params["tid"] == tid and not (
+                scenario == "removed" and peer.generated
+            )
+            return {"tid": params["tid"], "comments": [root] if visible else []}
+        result = await base(action, **params)
+        if action in ("get_qzone_msg_list", "get_qzone_feeds"):
+            for item in result.get("msglist", result.get("feeds", [])):
+                item["time"] = peer.at - 100
+        return result
+
+    peer.call_action = route
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        rt = peer.runtime(db)
+        await db.write(peer.setup)
+        await space_comments.poll(rt)
+        await db.write(
+            lambda c: (
+                c.execute(
+                    "UPDATE space_scan SET next_at=0,since=?", (peer.at - 10,)
+                ).rowcount
+            )
+        )
+        await space_comments.poll(rt)
+        if scenario == "side":
+            assert not peer.generated and not peer.comments
+            return
+        assert len(peer.generated) == 1
+        thread = peer.generated[0][1]["thread"]
+        assert thread["target"] == "回复对方评论" and "@{" not in str(thread)
+        if scenario == "removed":
+            assert not peer.comments
+            return
+        assert len(peer.comments) == 1
+        sent = peer.comments[0]
+        assert sent["target_uin"] == (10002 if scenario == "friend" else 10001)
+        assert sent["comment_id"] == "0" and sent["comment_uin"] == root["uin"]
+        assert (sent["reply_uin"], sent["reply_name"]) == (
+            (10002, "团子") if scenario == "root" else (10003, "小满")
+        )
+        if scenario == "followup":
+            assert (
+                thread["my_comment"] == "我用的青白釉"
+                and thread["comment"] == "哪里能买到？"
+            )
+            detail = await qzone.detail(peer, peer.account, peer.account, tid)
+            assert detail["items"][0]["replies"][1]["reply_name"] == "小栀,呀"
     finally:
         await db.close()
 

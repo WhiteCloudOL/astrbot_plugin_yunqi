@@ -288,9 +288,10 @@ const titles: Record<string, string> = {
   space_read_friends: "查看好友动态",
   space_watch: "关注动态",
   space_interval: "查看间隔",
-  space_reply_mode: "回复方式",
-  space_reply_probability: "回复概率",
-  space_reply_daily: "每日回复",
+  space_reply_mode: "自主互动",
+  space_actions: "互动方式",
+  space_reply_probability: "互动概率",
+  space_reply_daily: "每日自主互动上限",
   presets: "场景预设",
 };
 const options: Record<string, Record<string, string>> = {
@@ -326,10 +327,15 @@ const options: Record<string, Record<string, string>> = {
   },
   plan_density: { relaxed: "舒缓", balanced: "均衡", full: "充实" },
   space_visibility: { private: "仅自己", friends: "好友", public: "公开" },
+  space_actions: {
+    comment: "评论与回复",
+    like: "只点赞",
+    either: "点赞或评论",
+  },
   space_reply_mode: {
-    off: "只读，不评论",
+    off: "只读，不自动互动",
     model: "由模型判断时机",
-    probability: "按概率触发回复",
+    probability: "按概率触发互动",
   },
   initiative_level: { quiet: "克制", natural: "自然", active: "活跃" },
   air: {

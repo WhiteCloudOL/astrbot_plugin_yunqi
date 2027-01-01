@@ -1,13 +1,14 @@
 # 设计参考与致谢
 
-[云栖首页](../../README.md) · [第三方许可](../../NOTICE.md)
+[云栖首页](../../README.md) · [联动插件](../../README.md#联动插件) · [第三方许可](../../NOTICE.md)
 
-感谢 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供插件、人设、平台、会话与模型接口。感谢云笺记忆、BreezeTTS 和 SnowLuma 提供联动能力。
+感谢 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 提供插件、人设、平台、会话与模型接口，感谢 SnowLuma 提供 [QQ 空间接入能力](space.md#接口要求)。
 
 ## 功能设计
 
 | 主题 | 参考资料 |
 | --- | --- |
+| 角色日常与陪伴互动 | [我会永远陪着你](https://github.com/menglimi/astrbot_plugin_private_companion) · menglimi |
 | 话题参与和表达学习 | [MaiBot](https://github.com/Mai-with-u/MaiBot) · [MaiBot 记忆管理](https://docs.maibot.chat/manual/webui/memory-management) |
 | 群聊场景与发言时机 | [MaiBot 群聊回复与防抖文档](https://docs.maibot.chat/faq/chat-and-reply) · [MaiBot 聊天场景](https://docs.maibot.chat/manual/chat-scenes) |
 | 身份与上下文 | [MaiBot 自身消息标注及会话上下文改进](https://github.com/Mai-with-u/MaiBot/blob/main/changelogs/changelog.md) |

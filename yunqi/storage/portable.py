@@ -342,6 +342,7 @@ def read(root: Path, token: str, *, retain_images: bool = False) -> Row:
         cfg.creative.space_read_own = False
         cfg.creative.space_read_friends = False
         cfg.creative.space_reply_mode = "off"
+        cfg.creative.space_actions = "comment"
         cfg.bots = []
         cfg.prices = {}
         cfg.plan_visibility = "character"

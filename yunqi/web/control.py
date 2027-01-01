@@ -460,6 +460,7 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
     if op in (
         "models",
         "space_read",
+        "space_interact",
         "drawing",
         "drawing_check",
         "drawing_save",
@@ -470,26 +471,21 @@ async def call(rt: Runtime, op: str, env: f.Envelope) -> Row:
         "enqueue",
     ):
         await rt.db.read(lambda c: bindings.binding(c, w, epoch))
-        if op == "space_read":
-            from ..adapters import qzone
+        if op in ("space_read", "space_interact"):
+            from . import space_feed
 
             try:
                 async with asyncio.timeout(25):
-                    target, client = await rt.publisher.connect(w, epoch, p.account)
-                    if p.tid:
-                        if not p.qq:
-                            raise Problem("缺少动态作者 QQ 号。")
-                        return await qzone.detail(
-                            client, target.bot_account, p.qq, p.tid, p.page
-                        )
-                    return await qzone.timeline(
-                        client, target.bot_account, p.scope, p.qq, p.page
-                    )
+                    if op == "space_interact":
+                        return await space_feed.interact(rt, w, epoch, p)
+                    return await space_feed.read(rt, w, epoch, p)
             except Problem:
                 raise
             except Exception as exc:
                 raise Problem(
-                    "空间读取失败，请检查账号访问权限和 SnowLuma 扩展接口。"
+                    "空间操作未确认，请先检查动态和账号连接。"
+                    if op == "space_interact"
+                    else "空间读取失败，请检查账号访问权限和 SnowLuma 扩展接口。"
                 ) from exc
         if op == "models":
             return {

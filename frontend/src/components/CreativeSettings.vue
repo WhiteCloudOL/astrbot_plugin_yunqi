@@ -113,6 +113,7 @@ const policyFields = space.value
       "space_watch",
       "space_interval",
       "space_reply_mode",
+      "space_actions",
       "space_reply_probability",
       "space_reply_daily",
     ]
@@ -635,7 +636,7 @@ defineExpose({
             <p v-if="session" class="muted">
               此处调整会话中的{{ space ? "发布" : "绘图" }}请求。{{
                 space
-                  ? "定时发布、配图、读取和评论由发布账号所在的平台决定。"
+                  ? "定时发布、配图、读取和互动由发布账号所在的平台决定。"
                   : "没有会话的创作按唯一启用的平台处理，启用多个平台时沿用全局。"
               }}
               <UiButton
@@ -650,7 +651,7 @@ defineExpose({
               id="space-enabled"
               tabindex="-1"
               v-bind="field('enabled', '启用空间发布')"
-              help="允许角色发布动态和评论。关闭后仍可浏览和定期读取。"
+              help="允许发布动态、点赞、评论和回复。关闭后仍可浏览和定期读取。"
             >
               <Toggle v-model="draft.form.enabled" label="启用空间发布" />
             </CreativeLabel>
@@ -735,7 +736,7 @@ defineExpose({
               "
               class="callout warn"
             >
-              空间发布已关闭，动态和评论都不会发出。
+              空间发布已关闭，不能发动态、点赞或评论。
             </p>
             <p v-if="accountPending" class="callout warn row between wrap">
               <span>发布和定期读取需要选择已连接的空间账号。</span>
@@ -893,20 +894,55 @@ defineExpose({
               </div>
             </section>
             <section class="card stack creative-card">
-              <h2 class="row"><MessageCircleHeart />评论与回复</h2>
+              <h2 class="row"><MessageCircleHeart />点赞、评论与回复</h2>
               <div class="field" id="space-reply" tabindex="-1">
                 <CreativeLabel v-bind="field('space_reply_mode', '自主互动')" />
                 <SearchSelect
                   label="自主互动"
                   v-model="v.space_reply_mode"
                   :options="{
-                    off: '只读，不评论',
+                    off: '只读，不自动互动',
                     model: '由模型判断时机',
-                    probability: '按概率触发回复',
+                    probability: '按概率触发互动',
                   }"
                 />
                 <small class="muted" v-if="v.space_reply_mode !== 'off'"
-                  >仅考虑开启后的新内容。模型会读取相关正文与评论，可能在对方空间公开留言，或回复收到的评论。</small
+                  >仅考虑开启后的新内容。模型会读取相关正文和评论，不合适时会跳过。</small
+                >
+              </div>
+              <div class="field" id="space-like" tabindex="-1">
+                <CreativeLabel v-bind="field('space_actions', '互动方式')" />
+                <div
+                  v-rail
+                  class="segmented space-actions"
+                  role="group"
+                  aria-label="互动方式"
+                >
+                  <UiButton
+                    v-for="(label, key) in {
+                      comment: '评论与回复',
+                      like: '只点赞',
+                      either: '点赞或评论',
+                    }"
+                    :key="key"
+                    :class="{ active: v.space_actions === key }"
+                    :aria-pressed="v.space_actions === key"
+                    @click="v.space_actions = key"
+                    >{{ label }}</UiButton
+                  >
+                </div>
+                <small
+                  >{{
+                    v.space_actions === "like"
+                      ? "仅考虑好友或指定 QQ 的新动态，不发表文字，也不回复评论。"
+                      : v.space_actions === "either"
+                        ? "好友或指定 QQ 的新动态可点赞或评论，二选一。收到评论时可回复。"
+                        : "可评论好友或指定 QQ 的新动态，也可回复收到的评论，不自动点赞。"
+                  }}{{
+                    v.space_reply_mode === "off"
+                      ? "当前为只读，手动操作不受此开关影响。"
+                      : ""
+                  }}</small
                 >
               </div>
               <div class="daily-setting" id="space-reply-chance" tabindex="-1">
@@ -923,16 +959,17 @@ defineExpose({
                   :steps="[0, 25, 50, 75, 100]"
                 />
                 <small v-if="v.space_reply_mode !== 'probability'"
-                  >仅在选择「按概率触发回复」时生效。</small
+                  >仅在选择「按概率触发互动」时生效。</small
                 >
               </div>
               <div class="daily-setting" id="space-reply-daily" tabindex="-1">
                 <CreativeLabel
-                  v-bind="field('space_reply_daily', '每天最多评论与回复')"
+                  v-bind="field('space_reply_daily', '每日自主互动上限')"
+                  help="点赞、评论与回复共用额度，手动操作不计入。"
                 />
                 <RangeField
                   v-model="v.space_reply_daily"
-                  label="每天最多评论与回复（次）"
+                  label="每日自主互动上限（次）"
                   required
                   :min="1"
                   :max="50"
@@ -1535,5 +1572,15 @@ defineExpose({
   .scene-form {
     padding: 13px;
   }
+}
+.space-actions {
+  width: 100%;
+  display: flex;
+}
+.space-actions button {
+  flex: 1 1 auto;
+  font-size: 13px;
+  padding-inline: 4px;
+  white-space: nowrap;
 }
 </style>

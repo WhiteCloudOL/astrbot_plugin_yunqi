@@ -44,6 +44,7 @@ import Feedback from "../components/Feedback.vue";
 import More from "../components/More.vue";
 import Filter from "../components/Filter.vue";
 import Thumb from "../components/Thumb.vue";
+import RoleAvatar from "../components/RoleAvatar.vue";
 import BatchRemove from "../components/BatchRemove.vue";
 import { useBatchRemove } from "../batchRemove";
 const EditWork = defineAsyncComponent(
@@ -60,6 +61,14 @@ const SpaceFeed = defineAsyncComponent(
 );
 const feed = ref("local");
 const browseAccount = ref("");
+const visiting = ref({ qq: "", name: "" });
+const sources = ref<HTMLElement>();
+function visit(qq: string, name: string) {
+  visiting.value = { qq, name: name === qq ? "" : name };
+  feed.value = "qq";
+  if (sources.value && sources.value.getBoundingClientRect().top < 64)
+    sources.value.scrollIntoView({ block: "start" });
+}
 const scopes = {
   local: "本地动态",
   own: "我的空间",
@@ -118,7 +127,17 @@ if (state.args.new)
     },
   };
 function newer() {
-  editor.value = { wall: true };
+  editor.value = {
+    wall: true,
+    seed:
+      feed.value !== "local" && browseAccount.value
+        ? {
+            target: "qzone",
+            publisher_key: browseAccount.value,
+            visibility: "private",
+          }
+        : undefined,
+  };
 }
 function queue(t: Row) {
   editor.value = undefined;
@@ -140,7 +159,10 @@ function switchTab(t: string) {
 }
 function save(id?: string) {
   if (editor.value?.wall && !wall.value) switchTab("moments");
-  else list.load();
+  else if (editor.value?.wall && feed.value !== "local") {
+    feed.value = "local";
+    list.load();
+  } else list.load();
   editor.value = undefined;
   if (id) openId.value = id;
 }
@@ -248,25 +270,13 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <Feedback v-if="error" :error="error" @retry="reload()" />
-    <div class="availability row between wrap" v-if="wall && data">
-      <span class="grow"
-        >{{ data.publisher.message
-        }}<small
-          v-if="data.publisher.available && data.publisher.enabled === false"
-        >
-          · 当前仅可起草</small
-        ></span
-      >
-      <UiButton class="link" @click="go('space')">
-        发布设置<ChevronRight />
-      </UiButton>
-    </div>
     <div v-if="pending.error.value" class="callout bad">
       {{ pending.error.value }}
       <UiButton class="link" @click="pending.reload()">重试</UiButton>
     </div>
     <div
       class="feeds segmented"
+      ref="sources"
       v-if="wall"
       v-rail
       role="group"
@@ -286,6 +296,22 @@ onBeforeUnmount(() => {
         {{ label }}
       </UiButton>
     </div>
+    <div
+      class="availability row between wrap"
+      v-if="wall && data && feed === 'local'"
+    >
+      <span class="grow"
+        >{{ data.publisher.message
+        }}<small
+          v-if="data.publisher.available && data.publisher.enabled === false"
+        >
+          · 当前仅可起草</small
+        ></span
+      >
+      <UiButton class="link" @click="go('space')">
+        空间与互动设置<ChevronRight />
+      </UiButton>
+    </div>
     <SpaceFeed
       v-if="wall && feed !== 'local' && data"
       :key="feed"
@@ -293,6 +319,9 @@ onBeforeUnmount(() => {
       v-model:account="browseAccount"
       :preferred="data.space_status?.account"
       :accounts="data.publisher.accounts"
+      :visiting="visiting"
+      @visit="visit"
+      @compose="newer"
     />
     <section v-else-if="!wall || feed === 'local'" class="stack library-main">
       <div class="card library-tools">
@@ -422,10 +451,24 @@ onBeforeUnmount(() => {
             </template>
             <template v-else>
               <span class="post-head">
+                <RoleAvatar
+                  :account="
+                    data?.publisher.accounts.find(
+                      (a: Row) => a.key === x.publisher_key,
+                    )?.avatar_key
+                  "
+                  :label="current?.persona_name || '我'"
+                />
+                <b class="post-author">{{
+                  data?.publisher.accounts.find(
+                    (a: Row) => a.key === x.publisher_key,
+                  )?.nickname ||
+                  current?.persona_name ||
+                  "我"
+                }}</b>
                 <span :class="['badge', tint(x.state)]">{{
                   x.state === "unknown" ? "发布结果未知" : status[x.state]
                 }}</span>
-                <time>{{ when(x.created_at) }}</time>
                 <Heart
                   v-if="x.favorite"
                   aria-label="已收藏"
@@ -452,9 +495,12 @@ onBeforeUnmount(() => {
                 >
               </span>
               <span class="post-meta"
-                >{{ postLabel(x)
-                }}<template v-if="x.image_items?.length">
-                  · {{ x.image_items.length }} 图</template
+                ><time>{{ when(x.created_at) }}</time
+                ><span
+                  >{{ postLabel(x)
+                  }}<template v-if="x.image_items?.length">
+                    · {{ x.image_items.length }} 图</template
+                  ></span
                 ><ChevronRight
               /></span>
             </template>
@@ -602,6 +648,7 @@ onBeforeUnmount(() => {
   height: 17px;
 }
 .feeds {
+  scroll-margin-top: 88px;
   width: fit-content;
   max-width: 100%;
   overflow-x: auto;
@@ -836,7 +883,19 @@ onBeforeUnmount(() => {
   gap: 14px;
 }
 .post-head {
-  gap: 13px;
+  gap: 10px;
+}
+.post-author {
+  flex: 1;
+  min-width: 0;
+  font-size: 15px;
+  color: var(--sky);
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.post-meta time {
+  margin-right: auto;
 }
 .tile-select + .post .post-head {
   padding-right: 40px;

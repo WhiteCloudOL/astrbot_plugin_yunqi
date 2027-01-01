@@ -513,7 +513,7 @@
   "space_comment": {
     "input": {
       "public_voice": "轻松，喜欢猫",
-      "thread": {"mode":"自主判断","post":"小猫又占了我的键盘","target":"评论好友动态"}
+      "thread": {"mode":"自主判断","post":"小猫又占了我的键盘","target":"回应好友动态","allow_like":false,"allow_comment":true}
     },
     "output": {"text":"它把键盘当成专属暖垫了呀"}
   },
