@@ -266,6 +266,8 @@ Yunqi comments directly on new posts from friends or selected accounts. When som
 
 ## Upgrading
 
+**From v1.2.7 to v1.2.8** · The database stays at schema 37. Check the active account in **创作空间 → 空间动态** before interacting. Browsing works with publishing off. Periodic polling starts off and defaults to read-only when enabled. If you already use automatic interactions, review the sources and actions in **设置 → 空间发布**. Comments and replies remain the default actions. Automatic likes require selecting **只点赞** or **点赞或评论**.
+
 **From v1.2.6 to v1.2.7** · Schema 37, platform selections, prompts and model settings stay in place. Review any YunJian follow-ups awaiting confirmation after a reload. If several accounts share a OneBot connection and the outbound API cannot select a sender, use separate platform instances for proactive messages. Replies to incoming events with a verified account still work.
 
 **From v1.2.5 to v1.2.6** · No database migration is needed. Built-in learning prompts update automatically. Saved overrides remain in effect. Expression learning optimizations leave group participation and chat reasoning settings unchanged.
